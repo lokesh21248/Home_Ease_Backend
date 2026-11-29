@@ -19,9 +19,9 @@ import org.springframework.core.env.ConfigurableEnvironment;
  * <p>Secrets must come from the environment (systemd {@code EnvironmentFile=/etc/homeease/backend.env}); the
  * committed YAML deliberately has no defaults for them. The message names variables only, never values.
  *
- * <p>Relaxed (no check) only under the {@code dev} or {@code test} profile, which use throw-away local values.
- * Combining {@code dev}/{@code test} with {@code prod}/{@code production} is itself rejected, so a development
- * profile can never silently run in production.
+ * <p>Relaxed (no check) only under the {@code dev}, {@code test}, or {@code local} profile, which use throw-away local values.
+ * Combining {@code dev}/{@code test}/{@code local} with {@code prod}/{@code production} is itself rejected, so a
+ * development profile can never silently run in production.
  */
 public class RequiredSecretsEnvironmentPostProcessor implements EnvironmentPostProcessor, Ordered {
 
@@ -56,10 +56,10 @@ public class RequiredSecretsEnvironmentPostProcessor implements EnvironmentPostP
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
         List<String> profiles = Arrays.asList(environment.getActiveProfiles());
-        boolean relaxed = profiles.contains("dev") || profiles.contains("test");
+        boolean relaxed = profiles.contains("dev") || profiles.contains("test") || profiles.contains("local");
         boolean production = profiles.contains("prod") || profiles.contains("production");
         if (relaxed && production) {
-            throw new IllegalStateException("Refusing to start: the 'dev'/'test' profile must not be combined with "
+            throw new IllegalStateException("Refusing to start: the 'dev'/'test'/'local' profile must not be combined with "
                     + "'prod'/'production'. Development profiles contain throw-away credentials.");
         }
         if (relaxed) {

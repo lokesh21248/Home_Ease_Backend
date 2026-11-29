@@ -74,7 +74,7 @@ class RequiredSecretsEnvironmentPostProcessorTest {
     }
 
     @Test
-    void dev_and_test_profiles_skip_the_check_but_never_alongside_prod() {
+    void dev_test_and_local_profiles_skip_the_check_but_never_alongside_prod() {
         MockEnvironment dev = new MockEnvironment();
         dev.setActiveProfiles("dev");
         assertThatCode(() -> run(new RequiredSecretsEnvironmentPostProcessor(), dev)).doesNotThrowAnyException();
@@ -83,9 +83,18 @@ class RequiredSecretsEnvironmentPostProcessorTest {
         test.setActiveProfiles("test");
         assertThatCode(() -> run(new RequiredSecretsEnvironmentPostProcessor(), test)).doesNotThrowAnyException();
 
+        MockEnvironment local = new MockEnvironment();
+        local.setActiveProfiles("local");
+        assertThatCode(() -> run(new RequiredSecretsEnvironmentPostProcessor(), local)).doesNotThrowAnyException();
+
         MockEnvironment both = new MockEnvironment();
         both.setActiveProfiles("dev", "prod");
         assertThatThrownBy(() -> run(new RequiredSecretsEnvironmentPostProcessor(), both))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("must not be combined");
+
+        MockEnvironment localAndProd = new MockEnvironment();
+        localAndProd.setActiveProfiles("local", "prod");
+        assertThatThrownBy(() -> run(new RequiredSecretsEnvironmentPostProcessor(), localAndProd))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("must not be combined");
     }
 

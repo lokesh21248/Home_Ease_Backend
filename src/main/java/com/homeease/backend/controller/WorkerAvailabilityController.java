@@ -8,11 +8,15 @@ import com.homeease.backend.repository.WorkerRepository;
 import com.homeease.backend.security.JwtService;
 import com.homeease.backend.security.SecurityUtils;
 import com.homeease.backend.service.WorkerAvailabilityService;
+import com.homeease.backend.service.WorkerService;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDate;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 @RestController
@@ -23,13 +27,47 @@ public class WorkerAvailabilityController {
     private final WorkerAvailabilityService availabilityService;
     private final WorkerRepository workerRepository;
     private final JwtService jwtService;
+    private final WorkerService workerService;
 
     public WorkerAvailabilityController(WorkerAvailabilityService availabilityService,
                                         WorkerRepository workerRepository,
                                         JwtService jwtService) {
+        this(availabilityService, workerRepository, jwtService, null);
+    }
+
+    @Autowired
+    public WorkerAvailabilityController(WorkerAvailabilityService availabilityService,
+                                        WorkerRepository workerRepository,
+                                        JwtService jwtService,
+                                        WorkerService workerService) {
         this.availabilityService = availabilityService;
         this.workerRepository = workerRepository;
         this.jwtService = jwtService;
+        this.workerService = workerService;
+    }
+
+    private Optional<UUID> findExistingWorkerId(UUID headerUserId, UUID queryUserId) {
+        UUID finalUserId = SecurityUtils.resolveAuthenticatedUserId(
+                queryUserId,
+                headerUserId != null ? headerUserId.toString() : null
+        );
+        return workerRepository.findByUser_UserId(finalUserId)
+                .or(() -> workerRepository.findById(finalUserId))
+                .map(Worker::getWorkerId);
+    }
+
+    private UUID resolveOrEnsureWorkerId(UUID headerUserId, UUID queryUserId) {
+        UUID finalUserId = SecurityUtils.resolveAuthenticatedUserId(
+                queryUserId,
+                headerUserId != null ? headerUserId.toString() : null
+        );
+        if (workerService != null) {
+            return workerService.ensureWorkerProfileExists(finalUserId).getWorkerId();
+        }
+        return workerRepository.findByUser_UserId(finalUserId)
+                .or(() -> workerRepository.findById(finalUserId))
+                .map(Worker::getWorkerId)
+                .orElseThrow(() -> new ResourceNotFoundException("Worker profile not found for user: " + finalUserId));
     }
 
     private UUID resolveWorkerId(String authHeader, UUID headerUserId, UUID queryUserId) {
@@ -52,8 +90,10 @@ public class WorkerAvailabilityController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
             @RequestParam(value = "userId", required = false) UUID queryUserId) {
-        UUID workerId = resolveWorkerId(authHeader, headerUserId, queryUserId);
-        List<DayScheduleDto> schedule = availabilityService.getWorkerAvailability(workerId);
+        Optional<UUID> workerIdOpt = findExistingWorkerId(headerUserId, queryUserId);
+        List<DayScheduleDto> schedule = workerIdOpt
+                .map(availabilityService::getWorkerAvailability)
+                .orElseGet(List::of);
         return ResponseEntity.ok(ApiResponse.<List<DayScheduleDto>>builder()
                 .status("SUCCESS")
                 .data(schedule)
@@ -70,7 +110,7 @@ public class WorkerAvailabilityController {
             @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
             @RequestParam(value = "userId", required = false) UUID queryUserId,
             @Valid @RequestBody SaveWeeklyAvailabilityRequest request) {
-        UUID workerId = resolveWorkerId(authHeader, headerUserId, queryUserId);
+        UUID workerId = resolveOrEnsureWorkerId(headerUserId, queryUserId);
         List<DayScheduleDto> updated = availabilityService.saveWorkerAvailability(workerId, request.getSchedule());
         return ResponseEntity.ok(ApiResponse.<List<DayScheduleDto>>builder()
                 .status("SUCCESS")
@@ -88,8 +128,10 @@ public class WorkerAvailabilityController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
             @RequestParam(value = "userId", required = false) UUID queryUserId) {
-        UUID workerId = resolveWorkerId(authHeader, headerUserId, queryUserId);
-        List<TimeOffResponse> timeOffList = availabilityService.getWorkerTimeOff(workerId);
+        Optional<UUID> workerIdOpt = findExistingWorkerId(headerUserId, queryUserId);
+        List<TimeOffResponse> timeOffList = workerIdOpt
+                .map(availabilityService::getWorkerTimeOff)
+                .orElseGet(List::of);
         return ResponseEntity.ok(ApiResponse.<List<TimeOffResponse>>builder()
                 .status("SUCCESS")
                 .data(timeOffList)
@@ -106,7 +148,7 @@ public class WorkerAvailabilityController {
             @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
             @RequestParam(value = "userId", required = false) UUID queryUserId,
             @Valid @RequestBody TimeOffRequest request) {
-        UUID workerId = resolveWorkerId(authHeader, headerUserId, queryUserId);
+        UUID workerId = resolveOrEnsureWorkerId(headerUserId, queryUserId);
         TimeOffResponse created = availabilityService.addWorkerTimeOff(workerId, request);
         return ResponseEntity.ok(ApiResponse.<TimeOffResponse>builder()
                 .status("SUCCESS")
@@ -142,8 +184,15 @@ public class WorkerAvailabilityController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
             @RequestParam(value = "userId", required = false) UUID queryUserId) {
-        UUID workerId = resolveWorkerId(authHeader, headerUserId, queryUserId);
-        WorkerTodayScheduleResponse schedule = availabilityService.getTodaySchedule(workerId);
+        Optional<UUID> workerIdOpt = findExistingWorkerId(headerUserId, queryUserId);
+        WorkerTodayScheduleResponse schedule = workerIdOpt
+                .map(availabilityService::getTodaySchedule)
+                .orElseGet(() -> WorkerTodayScheduleResponse.builder()
+                        .date(LocalDate.now().toString())
+                        .totalJobsToday(0)
+                        .completedCount(0)
+                        .schedule(List.of())
+                        .build());
         return ResponseEntity.ok(ApiResponse.<WorkerTodayScheduleResponse>builder()
                 .status("SUCCESS")
                 .data(schedule)
@@ -159,8 +208,10 @@ public class WorkerAvailabilityController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
             @RequestParam(value = "userId", required = false) UUID queryUserId) {
-        UUID workerId = resolveWorkerId(authHeader, headerUserId, queryUserId);
-        List<WorkerScheduleSlotDto> upcoming = availabilityService.getUpcomingSchedule(workerId);
+        Optional<UUID> workerIdOpt = findExistingWorkerId(headerUserId, queryUserId);
+        List<WorkerScheduleSlotDto> upcoming = workerIdOpt
+                .map(availabilityService::getUpcomingSchedule)
+                .orElseGet(List::of);
         return ResponseEntity.ok(ApiResponse.<List<WorkerScheduleSlotDto>>builder()
                 .status("SUCCESS")
                 .data(upcoming)

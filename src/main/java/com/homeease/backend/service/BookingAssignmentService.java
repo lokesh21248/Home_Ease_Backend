@@ -327,6 +327,87 @@ public class BookingAssignmentService {
      * after the creating transaction
      * has committed.
      */
+    private double distanceFromBooking(Booking booking, Worker w) {
+        return calculateHaversineDistance(
+                booking.getUserLat(),
+                booking.getUserLng(),
+                w.getCurrentLat() != null ? w.getCurrentLat() : booking.getUserLat(),
+                w.getCurrentLng() != null ? w.getCurrentLng() : booking.getUserLng());
+    }
+
+    private double findMatchingCandidates(Booking booking, UUID serviceId, UUID targetSubServiceId,
+            String servicePincode, Set<UUID> alreadyOffered, boolean enforceWorkingHours,
+            List<Worker> outCandidates, Map<String, String> rejectionReasons) {
+        double usedRadius = radiusMeters;
+
+        // -------------------------------------------------------------
+        // STRATEGY 1: PINCODE-FIRST MATCHING
+        // -------------------------------------------------------------
+        if (servicePincode != null && !servicePincode.isBlank()) {
+            List<Worker> pincodeWorkers = workerRepository.findByIsOnlineTrueAndIsVerifiedTrue();
+            List<Worker> samePincodeWorkers = pincodeWorkers.stream()
+                    .filter(w -> matchesWorkingPincode(w, servicePincode))
+                    .filter(w -> !alreadyOffered.contains(w.getWorkerId()))
+                    .filter(w -> {
+                        boolean eligible = isCandidateEligibleInternal(w, serviceId, targetSubServiceId,
+                                servicePincode, enforceWorkingHours, rejectionReasons);
+                        double dist = distanceFromBooking(booking, w);
+
+                        logger.info("[WORKER_PINCODE_MATCH] bookingId={}, workerId={}, workingPincodes={}",
+                                booking.getBookingId(), w.getWorkerId(), w.getWorkingPincodes());
+                        logger.info("[WORKER_SERVICE_MATCH] bookingId={}, workerId={}, subServiceId={}",
+                                booking.getBookingId(), w.getWorkerId(), targetSubServiceId);
+                        logger.info("[WORKER_ONLINE_CHECK] bookingId={}, workerId={}, isOnline={}",
+                                booking.getBookingId(), w.getWorkerId(), w.getIsOnline());
+                        logger.info("[WORKER_GEO_DISTANCE] bookingId={}, workerId={}, distanceMeters={}",
+                                booking.getBookingId(), w.getWorkerId(), Math.round(dist));
+                        logger.info("[WORKER_ELIGIBILITY] bookingId={}, workerId={}, eligible={}, reason={}",
+                                booking.getBookingId(), w.getWorkerId(), eligible,
+                                eligible ? "OK" : rejectionReasons.getOrDefault(w.getWorkerId().toString(), "UNKNOWN"));
+                        return eligible;
+                    })
+                    .sorted(Comparator.comparingDouble(w -> distanceFromBooking(booking, w)))
+                    .toList();
+
+            if (!samePincodeWorkers.isEmpty()) {
+                outCandidates.addAll(samePincodeWorkers);
+                usedRadius = 5000.0;
+                logger.info("Found {} eligible workers matching pincode {} for booking {} (enforceHours={})",
+                        outCandidates.size(), servicePincode, booking.getBookingId(), enforceWorkingHours);
+                return usedRadius;
+            }
+        }
+
+        // -------------------------------------------------------------
+        // STRATEGY 2: RADIUS EXPANSION TIERS (If no candidates in same pincode)
+        // Preserve Strategy 1 rejectionReasons so dispatch audit logs retain why
+        // pincode workers were ineligible.
+        // -------------------------------------------------------------
+        for (double tier : RADIUS_EXPANSION_TIERS) {
+            List<Worker> tierCandidates = findEligibleCandidateWorkers(
+                    serviceId,
+                    targetSubServiceId,
+                    booking.getUserLat(),
+                    booking.getUserLng(),
+                    tier,
+                    servicePincode,
+                    enforceWorkingHours,
+                    rejectionReasons).stream().filter(w -> !alreadyOffered.contains(w.getWorkerId())).toList();
+            usedRadius = tier;
+            if (!tierCandidates.isEmpty()) {
+                outCandidates.addAll(tierCandidates);
+                logger.info("Found {} eligible workers within {} m for booking {} (enforceHours={})",
+                        outCandidates.size(), tier, booking.getBookingId(), enforceWorkingHours);
+                return usedRadius;
+            }
+            if (enforceWorkingHours) {
+                logger.info("No workers found within {} m for booking {}, expanding radius...", tier,
+                        booking.getBookingId());
+            }
+        }
+        return usedRadius;
+    }
+
     @Transactional
     public void dispatchInstantBooking(Booking booking, UUID targetSubServiceId) {
         if (booking == null)
@@ -338,7 +419,6 @@ public class BookingAssignmentService {
                 booking.getBookingId(), servicePincode, serviceId, targetSubServiceId);
 
         List<Worker> eligibleCandidates = new ArrayList<>();
-        double usedRadius = radiusMeters;
         Map<String, String> rejectionReasons = new LinkedHashMap<>();
 
         // A worker who already holds (or answered, or ignored) an offer for this
@@ -356,73 +436,32 @@ public class BookingAssignmentService {
             }
         }
 
-        // -------------------------------------------------------------
-        // STRATEGY 1: PINCODE-FIRST MATCHING
-        // -------------------------------------------------------------
-        if (servicePincode != null && !servicePincode.isBlank()) {
-            List<Worker> pincodeWorkers = workerRepository.findByIsOnlineTrueAndIsVerifiedTrue();
-            List<Worker> samePincodeWorkers = pincodeWorkers.stream()
-                    .filter(w -> matchesWorkingPincode(w, servicePincode))
-                    .filter(w -> !alreadyOffered.contains(w.getWorkerId()))
-                    .filter(w -> {
-                        boolean eligible = isCandidateEligible(w, serviceId, targetSubServiceId, servicePincode,
-                                rejectionReasons);
-                        double dist = calculateHaversineDistance(booking.getUserLat(), booking.getUserLng(),
-                                w.getCurrentLat() != null ? w.getCurrentLat() : booking.getUserLat(),
-                                w.getCurrentLng() != null ? w.getCurrentLng() : booking.getUserLng());
+        double usedRadius = findMatchingCandidates(
+                booking, serviceId, targetSubServiceId, servicePincode, alreadyOffered, true,
+                eligibleCandidates, rejectionReasons);
 
-                        logger.info("[WORKER_PINCODE_MATCH] bookingId={}, workerId={}, workingPincodes={}",
-                                booking.getBookingId(), w.getWorkerId(), w.getWorkingPincodes());
-                        logger.info("[WORKER_SERVICE_MATCH] bookingId={}, workerId={}, subServiceId={}",
-                                booking.getBookingId(), w.getWorkerId(), targetSubServiceId);
-                        logger.info("[WORKER_ONLINE_CHECK] bookingId={}, workerId={}, isOnline={}",
-                                booking.getBookingId(), w.getWorkerId(), w.getIsOnline());
-                        logger.info("[WORKER_GEO_DISTANCE] bookingId={}, workerId={}, distanceMeters={}",
-                                booking.getBookingId(), w.getWorkerId(), Math.round(dist));
-                        logger.info("[WORKER_ELIGIBILITY] bookingId={}, workerId={}, eligible={}, reason={}",
-                                booking.getBookingId(), w.getWorkerId(), eligible,
-                                eligible ? "OK" : rejectionReasons.getOrDefault(w.getWorkerId().toString(), "UNKNOWN"));
-                        return eligible;
-                    })
-                    .sorted(Comparator
-                            .comparingDouble(w -> calculateHaversineDistance(booking.getUserLat(), booking.getUserLng(),
-                                    w.getCurrentLat() != null ? w.getCurrentLat() : booking.getUserLat(),
-                                    w.getCurrentLng() != null ? w.getCurrentLng() : booking.getUserLng())))
-                    .toList();
-
-            if (!samePincodeWorkers.isEmpty()) {
-                eligibleCandidates = new ArrayList<>(samePincodeWorkers);
-                usedRadius = 5000.0;
-                logger.info("Found {} eligible workers matching pincode {} for booking {}",
-                        eligibleCandidates.size(), servicePincode, booking.getBookingId());
+        // When no in-schedule worker is available, allow partners who are explicitly ONLINE now
+        // (even outside configured static working hours/break/day-off), while keeping all other
+        // gates (verified, leave, busy, presence, GPS, service skill, working pincodes) intact.
+        if (eligibleCandidates.isEmpty() && !hasLiveOffer(booking.getBookingId())
+                && rejectionReasons.containsValue("OUTSIDE_WORKING_HOURS")) {
+            Map<String, String> fallbackReasons = new LinkedHashMap<>();
+            usedRadius = findMatchingCandidates(
+                    booking, serviceId, targetSubServiceId, servicePincode, alreadyOffered, false,
+                    eligibleCandidates, fallbackReasons);
+            if (!eligibleCandidates.isEmpty()) {
+                logger.info("[ONLINE_OVERRIDE_HOURS] bookingId={} matched {} explicitly-online workers outside schedule hours",
+                        booking.getBookingId(), eligibleCandidates.size());
             }
         }
 
-        // -------------------------------------------------------------
-        // STRATEGY 2: RADIUS EXPANSION TIERS (If no candidates in same pincode)
-        // Preserve Strategy 1 rejectionReasons so dispatch audit logs retain why
-        // pincode workers were ineligible.
-        // -------------------------------------------------------------
-        if (eligibleCandidates.isEmpty()) {
-            for (double tier : RADIUS_EXPANSION_TIERS) {
-                eligibleCandidates = new ArrayList<>(findEligibleCandidateWorkers(
-                        serviceId,
-                        targetSubServiceId,
-                        booking.getUserLat(),
-                        booking.getUserLng(),
-                        tier,
-                        servicePincode,
-                        rejectionReasons).stream().filter(w -> !alreadyOffered.contains(w.getWorkerId())).toList());
-                usedRadius = tier;
-                if (!eligibleCandidates.isEmpty()) {
-                    logger.info("Found {} eligible workers within {} m for booking {}", eligibleCandidates.size(), tier,
-                            booking.getBookingId());
-                    break;
-                }
-                logger.info("No workers found within {} m for booking {}, expanding radius...", tier,
-                        booking.getBookingId());
-            }
-        }
+        // A later slot additionally excludes partners already holding an overlapping one.
+        eligibleCandidates.removeIf(w -> {
+            boolean clash = holdsOverlappingSlot(w, booking);
+            if (clash)
+                rejectionReasons.put(String.valueOf(w.getWorkerId()), "WORKER_BUSY");
+            return clash;
+        });
 
         logger.info("PARTNER_MATCHING: bookingId={}, pincode={}, eligiblePartnerCount={}",
                 booking.getBookingId(), servicePincode, eligibleCandidates.size());
@@ -523,6 +562,20 @@ public class BookingAssignmentService {
 
         // Dispatch to first batch of size dispatchBatchSize
         dispatchToBatch(booking, eligibleCandidates, 1);
+    }
+
+    /** For a booking that starts later than now: does the partner already hold a slot at that time? */
+    private boolean holdsOverlappingSlot(Worker worker, Booking target) {
+        if (target.getScheduledAt() == null
+                || !target.getScheduledAt().isAfter(Instant.now().plus(WorkerBusyRules.SCHEDULED_LOOKAHEAD))) {
+            return false;
+        }
+        return bookingRepository.findByWorker_WorkerIdAndStatusInOrderByScheduledAtAsc(worker.getWorkerId(),
+                List.of(BookingStage.ACCEPTED, BookingStage.CONFIRMED, BookingStage.ON_THE_WAY,
+                        BookingStage.ARRIVED, BookingStage.IN_PROGRESS))
+                .stream()
+                .anyMatch(held -> !Objects.equals(held.getBookingId(), target.getBookingId())
+                        && WorkerBusyRules.slotsOverlap(held, target));
     }
 
     /**
@@ -985,6 +1038,7 @@ public class BookingAssignmentService {
                     servicePincode,
                     new LinkedHashMap<>()).stream()
                     .filter(w -> !attemptedWorkerIds.contains(w.getWorkerId()))
+                    .filter(w -> !holdsOverlappingSlot(w, booking))
                     .toList();
             if (!nextCandidates.isEmpty())
                 break;
@@ -1037,6 +1091,16 @@ public class BookingAssignmentService {
             double effectiveRadius,
             String servicePincode,
             Map<String, String> rejectionReasons) {
+        return findEligibleCandidateWorkers(
+                serviceId, subServiceId, userLat, userLng, effectiveRadius, servicePincode, true, rejectionReasons);
+    }
+
+    private List<Worker> findEligibleCandidateWorkers(UUID serviceId, UUID subServiceId,
+            double userLat, double userLng,
+            double effectiveRadius,
+            String servicePincode,
+            boolean enforceWorkingHours,
+            Map<String, String> rejectionReasons) {
         List<Worker> candidates = new ArrayList<>();
         Set<UUID> workerIds = new HashSet<>();
 
@@ -1069,7 +1133,8 @@ public class BookingAssignmentService {
                                     && rejectionReasons.containsKey(workerKey))
                                             ? null
                                             : rejectionReasons;
-                            if (isCandidateEligible(worker, serviceId, subServiceId, servicePincode, targetReasons)
+                            if (isCandidateEligibleInternal(worker, serviceId, subServiceId, servicePincode,
+                                    enforceWorkingHours, targetReasons)
                                     && workerIds.add(worker.getWorkerId())) {
                                 candidates.add(worker);
                             }
@@ -1112,7 +1177,8 @@ public class BookingAssignmentService {
                                 && rejectionReasons.containsKey(wkKey))
                                         ? null
                                         : rejectionReasons;
-                        return isCandidateEligible(w, serviceId, subServiceId, servicePincode, targetReasons);
+                        return isCandidateEligibleInternal(w, serviceId, subServiceId, servicePincode,
+                                enforceWorkingHours, targetReasons);
                     })
                     .sorted(Comparator.comparingDouble(
                             w -> calculateHaversineDistance(userLat, userLng, w.getCurrentLat(), w.getCurrentLng())))
@@ -1143,6 +1209,11 @@ public class BookingAssignmentService {
 
     public boolean isCandidateEligible(Worker worker, UUID serviceId, UUID targetSubServiceId, String servicePincode,
             Map<String, String> rejectionReasons) {
+        return isCandidateEligibleInternal(worker, serviceId, targetSubServiceId, servicePincode, true, rejectionReasons);
+    }
+
+    private boolean isCandidateEligibleInternal(Worker worker, UUID serviceId, UUID targetSubServiceId,
+            String servicePincode, boolean enforceWorkingHours, Map<String, String> rejectionReasons) {
         if (worker == null)
             return false;
         String wId = worker.getWorkerId() != null ? worker.getWorkerId().toString() : "unknown";
@@ -1187,13 +1258,11 @@ public class BookingAssignmentService {
                 BookingStage.ON_THE_WAY,
                 BookingStage.ARRIVED,
                 BookingStage.IN_PROGRESS);
-        Instant staleThreshold = Instant.now().minus(12, ChronoUnit.HOURS);
+        Instant busyCheckAt = Instant.now();
         List<Booking> activeBookings = bookingRepository.findByWorker_WorkerIdAndStatusInOrderByScheduledAtAsc(
                 worker.getWorkerId(), activeStages);
-        boolean hasGenuineActiveJob = activeBookings.stream().anyMatch(b -> {
-            Instant jobTime = b.getScheduledAt() != null ? b.getScheduledAt() : b.getCreatedAt();
-            return jobTime == null || jobTime.isAfter(staleThreshold);
-        });
+        boolean hasGenuineActiveJob = activeBookings.stream()
+                .anyMatch(b -> WorkerBusyRules.blocksInstantWork(b, busyCheckAt));
         if (hasGenuineActiveJob) {
             if (rejectionReasons != null)
                 rejectionReasons.put(wId, "WORKER_BUSY");
@@ -1203,13 +1272,8 @@ public class BookingAssignmentService {
         List<BookingAssignment> activeAssignments = assignmentRepository.findByWorker_WorkerIdAndStatus(
                 worker.getWorkerId(), AssignmentStatus.ACCEPTED);
         boolean hasActiveAcceptedJob = activeAssignments.stream()
-                .anyMatch(a -> {
-                    if (a.getBooking() == null || !activeStages.contains(a.getBooking().getStatus()))
-                        return false;
-                    Instant jobTime = a.getBooking().getScheduledAt() != null ? a.getBooking().getScheduledAt()
-                            : a.getBooking().getCreatedAt();
-                    return jobTime == null || jobTime.isAfter(staleThreshold);
-                });
+                .anyMatch(a -> a.getBooking() != null && activeStages.contains(a.getBooking().getStatus())
+                        && WorkerBusyRules.blocksInstantWork(a.getBooking(), busyCheckAt));
         if (hasActiveAcceptedJob) {
             if (rejectionReasons != null)
                 rejectionReasons.put(wId, "WORKER_BUSY");
@@ -1227,7 +1291,7 @@ public class BookingAssignmentService {
                 return false;
             }
         }
-        if (availabilityRepository != null && worker.getWorkerId() != null) {
+        if (enforceWorkingHours && availabilityRepository != null && worker.getWorkerId() != null) {
             Optional<WorkerAvailability> waOpt = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(
                     worker.getWorkerId(), nowIst.getDayOfWeek().getValue());
             if (waOpt.isPresent()) {

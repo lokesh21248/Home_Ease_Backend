@@ -711,13 +711,10 @@ public class BookingController {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
 
-        UUID userId = null;
-        try {
-            userId = resolveUserId(authHeader, headerUserId, queryUserId);
-        } catch (Exception ignored) {
-            if (booking.getUser() != null) {
-                userId = booking.getUser().getUserId();
-            }
+        // Only the customer who owns the booking (or an admin) may re-dispatch it.
+        VerifiedCaller caller = VerifiedCaller.current();
+        if (!caller.isAdmin() && (booking.getUser() == null || !caller.userId().equals(booking.getUser().getUserId()))) {
+            throw new SecurityException("Unauthorized: Only the booking's customer can retry partner matching.");
         }
 
         // Only retry if in a retryable state
@@ -744,10 +741,17 @@ public class BookingController {
         // The reset to REQUESTED above is already committed; dispatch loads and locks the booking in its own transaction.
         assignmentService.dispatchInstantBookingById(bookingId, targetSubServiceId);
 
+        // Report what dispatch actually did rather than always claiming partners were alerted.
+        boolean nobodyFound = bookingRepository.findById(bookingId)
+                .map(b -> b.getStatus() == BookingStage.WORKER_NOT_FOUND)
+                .orElse(false);
+
         Map<String, String> resp = new LinkedHashMap<>();
-        resp.put("status", "CANDIDATES_ALERTED");
+        resp.put("status", nobodyFound ? "NO_PARTNER_AVAILABLE" : "CANDIDATES_ALERTED");
         resp.put("bookingId", bookingId.toString());
-        resp.put("message", "Retry dispatch initiated for booking " + bookingId);
+        resp.put("message", nobodyFound
+                ? "No partner is available near this address right now. Please try again shortly."
+                : "Retry dispatch initiated for booking " + bookingId);
         return ResponseEntity.ok(resp);
     }
 

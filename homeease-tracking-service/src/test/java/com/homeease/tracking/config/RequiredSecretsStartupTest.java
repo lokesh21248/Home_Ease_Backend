@@ -48,12 +48,17 @@ class RequiredSecretsStartupTest {
     }
 
     @Test
-    void the_dev_profile_starts_without_environment_secrets_but_never_with_prod() {
+    void the_dev_and_local_profiles_start_without_environment_secrets_but_never_with_prod() {
         try (ConfigurableApplicationContext ctx = start("--spring.profiles.active=dev")) {
             assertThat(ctx.getEnvironment().getProperty("homeease.jwt.secret")).hasSizeGreaterThanOrEqualTo(32);
         }
-        assertThatThrownBy(() -> start("--spring.profiles.active=dev,prod"))
-                .satisfies(e -> assertThat(chain(e)).contains("must not be combined"));
+        try (ConfigurableApplicationContext ctx = start("--spring.profiles.active=local")) {
+            assertThat(ctx.isActive()).isTrue();
+        }
+        for (String profile : new String[]{"dev", "local"}) {
+            assertThatThrownBy(() -> start("--spring.profiles.active=" + profile + ",prod"))
+                    .satisfies(e -> assertThat(chain(e)).contains("must not be combined"));
+        }
     }
 
     @Test

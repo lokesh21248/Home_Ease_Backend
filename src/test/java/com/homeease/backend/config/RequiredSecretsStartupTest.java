@@ -12,14 +12,17 @@ import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 
 /**
- * Real Spring Boot startups (no web server, no database, no auto-configuration) proving the secrets check runs in
- * the actual application lifecycle against the real committed application.yml: command-line arguments override the
+ * Real Spring Boot startups (no web server, no database, no auto-configuration)
+ * proving the secrets check runs in
+ * the actual application lifecycle against the real committed application.yml:
+ * command-line arguments override the
  * surefire "test" profile so the production code path is exercised.
  */
 class RequiredSecretsStartupTest {
 
     @Configuration
-    static class Minimal { }
+    static class Minimal {
+    }
 
     private ConfigurableApplicationContext start(String... args) {
         return new SpringApplicationBuilder(Minimal.class)
@@ -55,8 +58,10 @@ class RequiredSecretsStartupTest {
 
     @Test
     void the_standard_spring_env_var_names_for_the_database_also_satisfy_the_check() {
-        // Real OS environment variables are exposed through a SystemEnvironmentPropertySource, which is what gives
-        // SPRING_DATASOURCE_PASSWORD its relaxed mapping to spring.datasource.password (command-line args do not).
+        // Real OS environment variables are exposed through a
+        // SystemEnvironmentPropertySource, which is what gives
+        // SPRING_DATASOURCE_PASSWORD its relaxed mapping to spring.datasource.password
+        // (command-line args do not).
         StandardEnvironment env = new StandardEnvironment();
         env.getPropertySources().addFirst(new SystemEnvironmentPropertySource("fakeOsEnv", java.util.Map.of(
                 "SPRING_DATASOURCE_USERNAME", "app_user",
@@ -70,16 +75,20 @@ class RequiredSecretsStartupTest {
     }
 
     @Test
-    void the_dev_profile_starts_without_any_secrets_from_the_environment() {
-        try (ConfigurableApplicationContext ctx = start("--spring.profiles.active=dev")) {
-            assertThat(ctx.isActive()).isTrue();
-            assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("localhost");
+    void the_dev_and_local_profiles_start_without_any_secrets_from_the_environment() {
+        for (String profile : new String[] { "dev", "local" }) {
+            try (ConfigurableApplicationContext ctx = start("--spring.profiles.active=" + profile)) {
+                assertThat(ctx.isActive()).isTrue();
+                assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("localhost");
+            }
         }
     }
 
     @Test
-    void dev_combined_with_prod_is_refused() {
+    void dev_or_local_combined_with_prod_is_refused() {
         assertThatThrownBy(() -> start("--spring.profiles.active=dev,prod"))
+                .satisfies(e -> assertThat(rootMessage(e)).contains("must not be combined"));
+        assertThatThrownBy(() -> start("--spring.profiles.active=local,prod"))
                 .satisfies(e -> assertThat(rootMessage(e)).contains("must not be combined"));
     }
 

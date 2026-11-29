@@ -352,6 +352,20 @@ public class ScheduledBookingService {
                     eligibleWorkers.add(w);
                 }
             }
+            if (eligibleWorkers.isEmpty()) {
+                UUID serviceId = subServiceRepository.findById(subServiceId)
+                        .map(s -> s.getService() != null ? s.getService().getServiceId() : null)
+                        .orElse(null);
+                if (serviceId != null) {
+                    for (Worker w : workerRepository.findAll()) {
+                        if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())
+                                && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(Instant.now()))
+                                && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), serviceId)) {
+                            eligibleWorkers.add(w);
+                        }
+                    }
+                }
+            }
         } else {
             eligibleWorkers = workerRepository.findAll().stream()
                     .filter(w -> Boolean.TRUE.equals(w.getIsVerified())

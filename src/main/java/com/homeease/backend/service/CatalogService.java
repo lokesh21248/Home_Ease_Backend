@@ -65,7 +65,7 @@ public class CatalogService {
             return false;
         }
         String imageUrl = service.getImageUrl();
-        if (imageUrl == null || imageUrl.trim().isEmpty() || imageUrl.contains("example.com")) {
+        if (imageUrl != null && imageUrl.contains("example.com")) {
             return false;
         }
         return true;

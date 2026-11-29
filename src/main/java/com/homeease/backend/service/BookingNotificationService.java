@@ -4,8 +4,10 @@ import com.homeease.backend.model.entity.Booking;
 import com.homeease.backend.model.entity.Worker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.Instant;
 import java.time.ZoneId;
@@ -23,10 +25,54 @@ public class BookingNotificationService {
     private final FcmNotificationService fcmNotificationService;
     private final SimpMessagingTemplate messagingTemplate;
 
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
     public BookingNotificationService(FcmNotificationService fcmNotificationService,
                                       SimpMessagingTemplate messagingTemplate) {
         this.fcmNotificationService = fcmNotificationService;
         this.messagingTemplate = messagingTemplate;
+    }
+
+    private Map<String, Object> buildWorkerBookingPayload(Booking booking, String eventType) {
+        String serviceName = booking.getService() != null ? booking.getService().getName() : "Home Service";
+        String customerName = booking.getRecipientName() != null && !booking.getRecipientName().isBlank()
+                ? booking.getRecipientName()
+                : (booking.getUser() != null ? booking.getUser().getFullName() : "Customer");
+        String customerPhone = booking.getRecipientPhone() != null && !booking.getRecipientPhone().isBlank()
+                ? booking.getRecipientPhone()
+                : (booking.getUser() != null ? booking.getUser().getPhoneNumber() : "");
+        String customerAddress = booking.getRecipientAddress() != null && !booking.getRecipientAddress().isBlank()
+                ? booking.getRecipientAddress()
+                : "Customer Location";
+
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("type", eventType);
+        payload.put("bookingId", booking.getBookingId().toString());
+        payload.put("serviceName", serviceName);
+        payload.put("subServiceName", serviceName);
+        payload.put("bookingType", booking.getBookingType() != null ? booking.getBookingType().name() : "INSTANT");
+        payload.put("totalAmount", booking.getTotalAmount());
+        payload.put("customerName", customerName);
+        payload.put("customerPhone", customerPhone);
+        payload.put("customerAddress", customerAddress);
+        payload.put("pincode", booking.getServicePincode());
+        payload.put("servicePincode", booking.getServicePincode());
+        payload.put("customerLat", booking.getUserLat());
+        payload.put("customerLng", booking.getUserLng());
+        payload.put("userLat", booking.getUserLat());
+        payload.put("userLng", booking.getUserLng());
+        payload.put("status", booking.getStatus() != null ? booking.getStatus().name() : "REQUESTED");
+        if (booking.getScheduledAt() != null) {
+            payload.put("scheduledAt", booking.getScheduledAt().toString());
+        }
+        if (booking.getScheduledEndAt() != null) {
+            payload.put("scheduledEndAt", booking.getScheduledEndAt().toString());
+        }
+        if (booking.getCreatedAt() != null) {
+            payload.put("createdAt", booking.getCreatedAt().toString());
+        }
+        return payload;
     }
 
     public void notifyNewBookingRequest(Worker candidate, Booking booking) {
@@ -41,37 +87,7 @@ public class BookingNotificationService {
 
         // Also broadcast WebSocket event for real-time mobile app push
         try {
-            String customerName = booking.getRecipientName() != null && !booking.getRecipientName().isBlank()
-                    ? booking.getRecipientName()
-                    : (booking.getUser() != null ? booking.getUser().getFullName() : "Customer");
-            String customerPhone = booking.getRecipientPhone() != null && !booking.getRecipientPhone().isBlank()
-                    ? booking.getRecipientPhone()
-                    : (booking.getUser() != null ? booking.getUser().getPhoneNumber() : "");
-            String customerAddress = booking.getRecipientAddress() != null && !booking.getRecipientAddress().isBlank()
-                    ? booking.getRecipientAddress()
-                    : "Customer Location";
-
-            Map<String, Object> payload = new HashMap<>();
-            payload.put("type", "NEW_JOB_REQUEST");
-            payload.put("bookingId", booking.getBookingId().toString());
-            payload.put("serviceName", serviceName);
-            payload.put("subServiceName", serviceName);
-            payload.put("bookingType", booking.getBookingType().name());
-            payload.put("totalAmount", booking.getTotalAmount());
-            payload.put("customerName", customerName);
-            payload.put("customerPhone", customerPhone);
-            payload.put("customerAddress", customerAddress);
-            payload.put("customerLat", booking.getUserLat());
-            payload.put("customerLng", booking.getUserLng());
-            payload.put("userLat", booking.getUserLat());
-            payload.put("userLng", booking.getUserLng());
-            payload.put("status", booking.getStatus() != null ? booking.getStatus().name() : "REQUESTED");
-            if (booking.getScheduledAt() != null) {
-                payload.put("scheduledAt", booking.getScheduledAt().toString());
-            }
-            if (booking.getCreatedAt() != null) {
-                payload.put("createdAt", booking.getCreatedAt().toString());
-            }
+            Map<String, Object> payload = buildWorkerBookingPayload(booking, "NEW_JOB_REQUEST");
 
             // Broadcast on workerId channel
             messagingTemplate.convertAndSend("/topic/worker/" + candidate.getWorkerId() + "/requests", payload);
@@ -123,11 +139,31 @@ public class BookingNotificationService {
         fcmNotificationService.sendPushNotification(booking.getUser().getUserId(), title, body);
 
         if (booking.getWorker() != null && booking.getWorker().getUser() != null) {
+            java.util.UUID workerId = booking.getWorker().getWorkerId();
+            java.util.UUID workerUserId = booking.getWorker().getUser().getUserId();
+            Map<String, Object> wsPayload = buildWorkerBookingPayload(booking, "SCHEDULED_BOOKING_CONFIRMED");
+
             fcmNotificationService.sendPushNotification(
-                    booking.getWorker().getUser().getUserId(),
+                    workerUserId,
                     "Scheduled Booking Confirmed",
                     "You have a confirmed job scheduled for " + timeStr + "."
             );
+
+            AfterCommit.run(transactionManager, "scheduled booking WS alert " + booking.getBookingId(), () -> {
+                try {
+                    if (workerId != null) {
+                        messagingTemplate.convertAndSend("/topic/worker/" + workerId + "/requests", wsPayload);
+                        messagingTemplate.convertAndSend("/topic/worker/" + workerId + "/stream", wsPayload);
+                        messagingTemplate.convertAndSend("/topic/workers/" + workerId + "/bookings", wsPayload);
+                    }
+                    if (workerUserId != null) {
+                        messagingTemplate.convertAndSend("/topic/worker/" + workerUserId + "/requests", wsPayload);
+                        messagingTemplate.convertAndSend("/topic/worker/" + workerUserId + "/stream", wsPayload);
+                    }
+                } catch (Exception e) {
+                    logger.debug("Scheduled WebSocket broadcast skipped: {}", e.getMessage());
+                }
+            });
         }
     }
 

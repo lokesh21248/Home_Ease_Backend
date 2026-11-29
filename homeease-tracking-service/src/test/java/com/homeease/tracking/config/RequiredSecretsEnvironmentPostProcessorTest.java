@@ -53,13 +53,23 @@ class RequiredSecretsEnvironmentPostProcessorTest {
     }
 
     @Test
-    void dev_profile_skips_but_never_with_prod() {
+    void dev_and_local_profiles_skip_but_never_with_prod() {
         MockEnvironment dev = new MockEnvironment();
         dev.setActiveProfiles("dev");
         assertThatCode(() -> run(new RequiredSecretsEnvironmentPostProcessor(), dev)).doesNotThrowAnyException();
+
+        MockEnvironment local = new MockEnvironment();
+        local.setActiveProfiles("local");
+        assertThatCode(() -> run(new RequiredSecretsEnvironmentPostProcessor(), local)).doesNotThrowAnyException();
+
         MockEnvironment both = new MockEnvironment();
         both.setActiveProfiles("dev", "production");
         assertThatThrownBy(() -> run(new RequiredSecretsEnvironmentPostProcessor(), both))
+                .hasMessageContaining("must not be combined");
+
+        MockEnvironment localProd = new MockEnvironment();
+        localProd.setActiveProfiles("local", "prod");
+        assertThatThrownBy(() -> run(new RequiredSecretsEnvironmentPostProcessor(), localProd))
                 .hasMessageContaining("must not be combined");
     }
 

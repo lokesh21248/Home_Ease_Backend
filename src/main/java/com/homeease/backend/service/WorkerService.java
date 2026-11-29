@@ -268,6 +268,38 @@ public class WorkerService {
         return mapToProfileResponse(worker);
     }
 
+    /**
+     * Returns the {@link Worker} profile for {@code userId}, creating an initial unverified
+     * worker record if {@code userId} belongs to an existing {@link User} that has not
+     * completed KYC yet. Throws {@link UserNotFoundException} when no {@link User} exists.
+     */
+    @Transactional
+    public Worker ensureWorkerProfileExists(UUID userId) {
+        Optional<Worker> existing = workerRepository.findByUser_UserId(userId)
+                .or(() -> workerRepository.findById(userId));
+        if (existing.isPresent()) {
+            return existing.get();
+        }
+
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new UserNotFoundException("USER_NOT_FOUND: User profile not found for ID: " + userId));
+
+        if (user.getRole() == null || user.getRole() == UserRole.CUSTOMER) {
+            user.setRole(UserRole.WORKER);
+            userRepository.save(user);
+        }
+
+        Worker initialized = Worker.builder()
+                .user(user)
+                .isVerified(false)
+                .isOnline(false)
+                .kycStatus("NOT_UPLOADED")
+                .build();
+        Worker saved = workerRepository.save(initialized);
+        logger.info("[WorkerService] Initialized Worker profile {} for existing user {}", saved.getWorkerId(), user.getUserId());
+        return saved;
+    }
+
     @Transactional
     public WorkerProfileResponse updateWorkerServices(UUID userId, List<String> serviceOrSubServiceIds) {
         return updateWorkerServices(userId, serviceOrSubServiceIds, null);
@@ -275,9 +307,7 @@ public class WorkerService {
 
     @Transactional
     public WorkerProfileResponse updateWorkerServices(UUID userId, List<String> serviceOrSubServiceIds, String workingPincodes) {
-        Worker worker = workerRepository.findByUser_UserId(userId)
-                .or(() -> workerRepository.findById(userId))
-                .orElseThrow(() -> new ResourceNotFoundException("Worker profile not found for user ID: " + userId));
+        Worker worker = ensureWorkerProfileExists(userId);
 
         if (workingPincodes != null) {
             worker.setWorkingPincodes(workingPincodes);

@@ -74,6 +74,16 @@ public class AuthService {
         return Optional.empty();
     }
 
+    private static final class OtpRateLimitException extends RuntimeException {
+        OtpRateLimitException(String message) {
+            super(message);
+        }
+    }
+
+    private boolean isLocalOrDevProfile() {
+        return environment != null && environment.acceptsProfiles(Profiles.of("dev", "test", "local"));
+    }
+
     /**
      * POST /api/v1/auth/otp/send
      * Generates a 6-digit OTP, saves in Redis (5 min TTL), and returns whether user exists.
@@ -92,10 +102,10 @@ public class AuthService {
             }
             if (attempts != null && attempts > 5) {
                 logger.warn("OTP rate limit exceeded for phone: {}", phone);
-                throw new RuntimeException("Too many OTP requests. Please wait 10 minutes before requesting again.");
+                throw new OtpRateLimitException("Too many OTP requests. Please wait 10 minutes before requesting again.");
             }
-        } catch (RuntimeException re) {
-            throw re;
+        } catch (OtpRateLimitException rateEx) {
+            throw rateEx;
         } catch (Exception e) {
             logger.warn("Redis unavailable for OTP rate limiting: {}", e.getMessage());
         }
@@ -112,6 +122,10 @@ public class AuthService {
             logger.info("Saved OTP for {} to Redis (TTL 5 mins).", phone);
         } catch (Exception e) {
             logger.warn("Redis unavailable for OTP storage: {}", e.getMessage());
+        }
+
+        if (isLocalOrDevProfile()) {
+            logger.info("[LOCAL/DEV] Test OTP 123456 is enabled for phone {}", phone);
         }
 
         return SendOtpResponse.builder()
@@ -135,7 +149,7 @@ public class AuthService {
         String code = request.getOtpCode() != null ? request.getOtpCode().trim() : "";
         logger.info("Verifying OTP for phone: {}", phone);
 
-        // 1. Verify OTP against Redis. Master testing code (123456) is strictly restricted to dev/test profiles.
+        // 1. Verify OTP against Redis. Master testing code (123456) is strictly restricted to dev/test/local profiles.
         String cachedOtp = null;
         try {
             cachedOtp = redisTemplate.opsForValue().get("auth:otp:" + phone);
@@ -143,8 +157,7 @@ public class AuthService {
             logger.warn("Redis error while retrieving OTP: {}", e.getMessage());
         }
 
-        boolean isDevOrTest = environment != null && environment.acceptsProfiles(Profiles.of("dev", "test", "local"));
-        boolean isValid = (cachedOtp != null && cachedOtp.equals(code)) || (isDevOrTest && "123456".equals(code));
+        boolean isValid = (cachedOtp != null && cachedOtp.equals(code)) || (isLocalOrDevProfile() && "123456".equals(code));
 
         if (!isValid) {
             throw new InvalidOtpException("INVALID_OTP: The OTP code is invalid or has expired.");

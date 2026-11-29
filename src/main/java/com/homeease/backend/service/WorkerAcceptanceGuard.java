@@ -6,6 +6,7 @@ import com.homeease.backend.model.enums.BookingStage;
 import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.repository.BookingRepository;
 import com.homeease.backend.repository.WorkerRepository;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -72,7 +73,9 @@ public class WorkerAcceptanceGuard {
 
         List<Booking> inFlight = bookingRepository
                 .findByWorker_WorkerIdAndStatusInOrderByScheduledAtAsc(workerId, IN_FLIGHT_STAGES);
-        boolean busy = inFlight.stream().anyMatch(b -> !b.getBookingId().equals(booking.getBookingId()));
+        Instant now = Instant.now();
+        boolean busy = inFlight.stream().anyMatch(b -> !b.getBookingId().equals(booking.getBookingId())
+                && !WorkerBusyRules.isUpcomingSlot(b, now));
         if (busy) {
             logger.warn("[WORKER_BUSY] worker {} tried to accept booking {} while holding {} in-flight job(s)",
                     workerId, booking.getBookingId(), inFlight.size());
