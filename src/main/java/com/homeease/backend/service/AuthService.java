@@ -85,6 +85,22 @@ public class AuthService {
     }
 
     /**
+     * Opt-in OTP for a single, explicitly configured test phone.
+     * This is disabled by default and MUST NEVER authenticate on prod/production.
+     * For a local backend set HOMEEASE_AUTH_TEST_OTP_PHONE=9876543210.
+     */
+    private boolean isAllowedLocalTestOtp(String phone, String code) {
+        if (!isLocalOrDevProfile()
+                || environment.acceptsProfiles(Profiles.of("prod", "production"))
+                || !"123456".equals(code)) {
+            return false;
+        }
+        String configuredPhone = environment.getProperty("homeease.auth.test-otp-phone", "");
+        return !configuredPhone.isBlank()
+                && phone.equals(normalizePhone(configuredPhone));
+    }
+
+    /**
      * POST /api/v1/auth/otp/send
      * Generates a 6-digit OTP, saves in Redis (5 min TTL), and returns whether user exists.
      * Rate-limited to 5 OTP requests per phone per 10-minute window to prevent SMS abuse.
@@ -124,8 +140,8 @@ public class AuthService {
             logger.warn("Redis unavailable for OTP storage: {}", e.getMessage());
         }
 
-        if (isLocalOrDevProfile()) {
-            logger.info("[LOCAL/DEV] Test OTP 123456 is enabled for phone {}", phone);
+        if (isAllowedLocalTestOtp(phone, "123456")) {
+            logger.info("[LOCAL/DEV] Fixed test OTP enabled for the explicitly allowlisted phone.");
         }
 
         return SendOtpResponse.builder()
@@ -149,7 +165,8 @@ public class AuthService {
         String code = request.getOtpCode() != null ? request.getOtpCode().trim() : "";
         logger.info("Verifying OTP for phone: {}", phone);
 
-        // 1. Verify OTP against Redis. Master testing code (123456) is strictly restricted to dev/test/local profiles.
+        // 1. Verify OTP against Redis. Fixed test OTP is opt-in, restricted to one
+        // configured phone, and never enabled for production profiles.
         String cachedOtp = null;
         try {
             cachedOtp = redisTemplate.opsForValue().get("auth:otp:" + phone);
@@ -157,7 +174,8 @@ public class AuthService {
             logger.warn("Redis error while retrieving OTP: {}", e.getMessage());
         }
 
-        boolean isValid = (cachedOtp != null && cachedOtp.equals(code)) || (isLocalOrDevProfile() && "123456".equals(code));
+        boolean isValid = (cachedOtp != null && cachedOtp.equals(code))
+                || isAllowedLocalTestOtp(phone, code);
 
         if (!isValid) {
             throw new InvalidOtpException("INVALID_OTP: The OTP code is invalid or has expired.");
