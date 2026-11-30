@@ -39,6 +39,7 @@ class AuthServiceOtpTest {
         JwtService jwtService = new JwtService(new ObjectMapper(), TEST_SECRET);
         MockEnvironment env = new MockEnvironment();
         env.setActiveProfiles(profile);
+        env.setProperty("homeease.auth.test-otp-phone", "9876543210");
         return new AuthService(userRepo, workerRepo, jwtService, redisTemplate, env);
     }
 
@@ -88,6 +89,39 @@ class AuthServiceOtpTest {
         AuthService prodSvc = buildService("prod", redis, userRepo);
 
         assertThatThrownBy(() -> prodSvc.verifyOtp(VerifyOtpRequest.builder()
+                .phoneNumber("9876543210")
+                .otpCode("123456")
+                .build()))
+                .isInstanceOf(InvalidOtpException.class);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void local_fixed_code_is_rejected_for_any_other_phone() {
+        RedisTemplate<String, String> redis = mock(RedisTemplate.class);
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        UserRepository users = mock(UserRepository.class);
+        when(users.findByPhoneNumber(anyString())).thenReturn(Optional.empty());
+
+        AuthService service = buildService("local", redis, users);
+        assertThatThrownBy(() -> service.verifyOtp(VerifyOtpRequest.builder()
+                .phoneNumber("9123456789")
+                .otpCode("123456")
+                .build()))
+                .isInstanceOf(InvalidOtpException.class);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void prod_profile_rejects_allowlisted_fixed_code() {
+        RedisTemplate<String, String> redis = mock(RedisTemplate.class);
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        UserRepository users = mock(UserRepository.class);
+
+        AuthService service = buildService("prod", redis, users);
+        assertThatThrownBy(() -> service.verifyOtp(VerifyOtpRequest.builder()
                 .phoneNumber("9876543210")
                 .otpCode("123456")
                 .build()))
