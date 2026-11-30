@@ -185,12 +185,16 @@ public class BookingController {
         map.put("pinCode", pinForCustomer);
         map.put("scheduledAt", resp.getScheduledAt());
         map.put("estimatedArrivalMinutes", resp.getEstimatedArrivalMinutes());
-        map.put("trackingActive", resp.getStatus() != null &&
-                (resp.getStatus().name().equals("ACCEPTED") ||
-                 resp.getStatus().name().equals("ON_THE_WAY") ||
-                 resp.getStatus().name().equals("ARRIVED") ||
-                 resp.getStatus().name().equals("IN_PROGRESS")));
+        // Travel GPS is active only after Start Travelling has activated a server
+        // session. Arrival terminates location sharing: ARRIVED and IN_PROGRESS
+        // must not advertise active tracking, even though the booking continues.
+        map.put("trackingActive", isTravelTrackingActive(resp.getStatus()));
         return ResponseEntity.ok(map);
+    }
+
+    /** Live GPS is not the same as an active booking: it is strictly a travelling state. */
+    static boolean isTravelTrackingActive(BookingStage status) {
+        return status == BookingStage.ON_THE_WAY;
     }
 
     /**
