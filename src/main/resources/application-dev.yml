@@ -12,5 +12,9 @@ spring:
     username: homeease_dev
     password: homeease_dev_local_only
 homeease:
+  # Only the dev backend allows OTP-free booking using an isolated guest CUSTOMER JWT.
+  # Production defaults to false and remains gated by backend authorization.
+  auth:
+    guest-booking-enabled: true
   jwt:
     secret: 8ba50161402fd08abb075cd61dfe6c2e0a0a5f2177309b895f65e1c5e9f8557c
