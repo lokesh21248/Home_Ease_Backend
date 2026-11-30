@@ -94,6 +94,33 @@ public class BookingController {
         return com.homeease.backend.security.SecurityUtils.resolveAuthenticatedUserId(queryUserId, headerUserIdStr);
     }
 
+    private boolean isGuest() {
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        return auth != null && auth.getPrincipal() instanceof com.homeease.backend.security.UserPrincipal p
+                && p.getPhoneNumber() != null && p.getPhoneNumber().startsWith("g:");
+    }
+
+    private void validateGuestBooking(Object payment, String name, String phone) {
+        if (!isGuest()) return;
+        if (!"COD".equals(String.valueOf(payment))) {
+            throw new IllegalArgumentException("Guest bookings require cash on delivery.");
+        }
+        if (name == null || name.isBlank() || phone == null ||
+                !phone.replaceAll("[\\s-]", "").matches("(?:\\+91|0)?[6-9][0-9]{9}")) {
+            throw new IllegalArgumentException("Enter a contact name and valid mobile number for guest booking.");
+        }
+    }
+
+    private void requireGuestOwner(UUID bookingId) {
+        if (!isGuest()) return;
+        UUID caller = VerifiedCaller.current().userId();
+        Booking booking = bookingRepository.findById(bookingId)
+                .orElseThrow(() -> new SecurityException("Booking access denied."));
+        if (booking.getUser() == null || !caller.equals(booking.getUser().getUserId())) {
+            throw new SecurityException("Booking access denied.");
+        }
+    }
+
     // ─────────────────────────────────────────────────────────────────
     // DUAL BOOKING SYSTEM ENDPOINTS
     // ─────────────────────────────────────────────────────────────────
@@ -106,6 +133,7 @@ public class BookingController {
             @RequestHeader(value = "X-Idempotency-Key", required = false) String idempotencyKey,
             @Valid @RequestBody InstantBookingRequest request) {
         UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
+        validateGuestBooking(request.getPaymentMethod(), request.getRecipientName(), request.getRecipientPhone());
         return ResponseEntity.ok(instantBookingService.createInstantBooking(userId, request, idempotencyKey));
     }
 
@@ -117,6 +145,7 @@ public class BookingController {
             @RequestHeader(value = "X-Idempotency-Key", required = false) String idempotencyKey,
             @Valid @RequestBody ScheduledBookingRequest request) {
         UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
+        validateGuestBooking(request.getPaymentMethod(), request.getRecipientName(), request.getRecipientPhone());
         return ResponseEntity.ok(scheduledBookingService.createScheduledBooking(userId, request, idempotencyKey));
     }
 
@@ -156,6 +185,7 @@ public class BookingController {
             @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestParam(value = "userId", required = false) UUID queryUserId) {
+        requireGuestOwner(bookingId);
         BookingResponse resp = bookingStateMachine.getBookingById(bookingId);
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("bookingId", resp.getBookingId());
@@ -265,6 +295,7 @@ public class BookingController {
             @Valid @RequestBody CreateBookingRequest request) {
         UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
 
+        validateGuestBooking(request.getPaymentMethod(), request.getRecipientName(), request.getRecipientPhone());
         if (request.getBookingType() == BookingType.SCHEDULED ||
             (request.getScheduledAt() != null && request.getScheduledAt().isAfter(java.time.Instant.now().plus(45, java.time.temporal.ChronoUnit.MINUTES)))) {
             LocalDate date = request.getScheduledDate() != null
@@ -388,6 +419,7 @@ public class BookingController {
 
     @GetMapping("/bookings/{id}")
     public ResponseEntity<BookingResponse> getBookingById(@PathVariable("id") UUID bookingId) {
+        requireGuestOwner(bookingId);
         return ResponseEntity.ok(bookingStateMachine.getBookingById(bookingId));
     }
 

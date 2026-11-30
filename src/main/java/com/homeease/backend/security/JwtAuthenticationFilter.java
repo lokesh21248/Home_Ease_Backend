@@ -46,6 +46,25 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         this.workerRepository = workerRepository;
     }
 
+    // Restrict anonymous customer tokens to the booking workflow. OTP login remains independent.
+    private boolean guestPathAllowed(HttpServletRequest request) {
+        String path = request.getServletPath().replaceFirst("^/api(?:/v1)?", "");
+        String method = request.getMethod();
+        if ("GET".equals(method)) {
+            return path.equals("/bookings/my-bookings")
+                    || path.matches("/bookings/[0-9a-fA-F-]{36}(/(status|pin|service-pin|events|session))?")
+                    || path.startsWith("/tracking/")
+                    || path.equals("/user/addresses") || path.equals("/users/me/addresses")
+                    || path.equals("/user/me/addresses") || path.equals("/users/addresses");
+        }
+        if ("POST".equals(method)) {
+            return path.equals("/bookings") || path.equals("/bookings/instant")
+                    || path.equals("/bookings/scheduled")
+                    || path.matches("/bookings/[0-9a-fA-F-]{36}/(cancel|retry-dispatch|retry-matching|rating)");
+        }
+        return false;
+    }
+
     @Override
     protected void doFilterInternal(HttpServletRequest request,
                                     HttpServletResponse response,
@@ -70,6 +89,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                         }
 
                         String phoneNumber = claims.get("phoneNumber") != null ? claims.get("phoneNumber").toString() : "";
+                        if (phoneNumber.startsWith("g:") && !guestPathAllowed(request)) {
+                            response.sendError(403, "Guest sessions are limited to customer booking.");
+                            return;
+                        }
                         String fullName = claims.get("fullName") != null ? claims.get("fullName").toString() : "";
                         String email = claims.get("email") != null ? claims.get("email").toString() : null;
 
