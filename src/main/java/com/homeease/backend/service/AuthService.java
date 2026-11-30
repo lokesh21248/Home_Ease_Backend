@@ -35,11 +35,21 @@ public class AuthService {
     @Value("${homeease.admin.password:AdminPassword123!}")
     private String adminPassword;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public AuthService(UserRepository userRepository,
                        WorkerRepository workerRepository,
                        JwtService jwtService,
                        RedisTemplate<String, String> redisTemplate,
                        Environment environment) {
+        this(userRepository, workerRepository, jwtService, redisTemplate, environment,
+                java.net.http.HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build());
+    }
+
+    // Package-private constructor for deterministic provider tests; no real SMS in CI.
+    AuthService(UserRepository userRepository, WorkerRepository workerRepository,
+                JwtService jwtService, RedisTemplate<String, String> redisTemplate,
+                Environment environment, java.net.http.HttpClient otpHttp) {
+        this.otpHttp = java.util.Objects.requireNonNull(otpHttp);
         this.userRepository = userRepository;
         this.workerRepository = workerRepository;
         this.jwtService = jwtService;
@@ -86,8 +96,7 @@ public class AuthService {
         public String getCode() { return code; }
     }
 
-    private final java.net.http.HttpClient otpHttp = java.net.http.HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(4)).build();
+    private final java.net.http.HttpClient otpHttp;
     private final com.fasterxml.jackson.databind.ObjectMapper otpJson = new com.fasterxml.jackson.databind.ObjectMapper();
 
     private boolean isLocalOrDevProfile() {
@@ -152,7 +161,9 @@ public class AuthService {
                 logger.warn("OTP provider operation {} failed with HTTP {}", operation, status);
                 throw otpUnavailable();
             }
-            return otpJson.readTree(response.body());
+            com.fasterxml.jackson.databind.JsonNode result = otpJson.readTree(response.body());
+            if (result == null || !result.isObject()) throw otpUnavailable();
+            return result;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw otpUnavailable();
