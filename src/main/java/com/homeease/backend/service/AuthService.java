@@ -35,11 +35,21 @@ public class AuthService {
     @Value("${homeease.admin.password:AdminPassword123!}")
     private String adminPassword;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public AuthService(UserRepository userRepository,
                        WorkerRepository workerRepository,
                        JwtService jwtService,
                        RedisTemplate<String, String> redisTemplate,
                        Environment environment) {
+        this(userRepository, workerRepository, jwtService, redisTemplate, environment,
+                java.net.http.HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build());
+    }
+
+    // Package-private constructor for deterministic provider tests; no real SMS in CI.
+    AuthService(UserRepository userRepository, WorkerRepository workerRepository,
+                JwtService jwtService, RedisTemplate<String, String> redisTemplate,
+                Environment environment, java.net.http.HttpClient otpHttp) {
+        this.otpHttp = java.util.Objects.requireNonNull(otpHttp);
         this.userRepository = userRepository;
         this.workerRepository = workerRepository;
         this.jwtService = jwtService;
@@ -74,21 +84,25 @@ public class AuthService {
         return Optional.empty();
     }
 
-    private static final class OtpRateLimitException extends RuntimeException {
-        OtpRateLimitException(String message) {
+    public static final class OtpApiException extends RuntimeException {
+        private final int status;
+        private final String code;
+        public OtpApiException(int status, String code, String message) {
             super(message);
+            this.status = status;
+            this.code = code;
         }
+        public int getStatus() { return status; }
+        public String getCode() { return code; }
     }
+
+    private final java.net.http.HttpClient otpHttp;
+    private final com.fasterxml.jackson.databind.ObjectMapper otpJson = new com.fasterxml.jackson.databind.ObjectMapper();
 
     private boolean isLocalOrDevProfile() {
         return environment != null && environment.acceptsProfiles(Profiles.of("dev", "test", "local"));
     }
 
-    /**
-     * Opt-in OTP for a single, explicitly configured test phone.
-     * This is disabled by default and MUST NEVER authenticate on prod/production.
-     * For a local backend set HOMEEASE_AUTH_TEST_OTP_PHONE=9876543210.
-     */
     private boolean isAllowedLocalTestOtp(String phone, String code) {
         if (!isLocalOrDevProfile()
                 || environment.acceptsProfiles(Profiles.of("prod", "production"))
@@ -96,95 +110,126 @@ public class AuthService {
             return false;
         }
         String configuredPhone = environment.getProperty("homeease.auth.test-otp-phone", "");
-        return !configuredPhone.isBlank()
-                && phone.equals(normalizePhone(configuredPhone));
+        return !configuredPhone.isBlank() && phone.equals(normalizePhone(configuredPhone));
     }
 
-    /**
-     * POST /api/v1/auth/otp/send
-     * Generates a 6-digit OTP, saves in Redis (5 min TTL), and returns whether user exists.
-     * Rate-limited to 5 OTP requests per phone per 10-minute window to prevent SMS abuse.
-     */
-    public SendOtpResponse sendOtp(SendOtpRequest request) {
-        String phone = normalizePhone(request.getPhoneNumber());
-        logger.info("Processing send OTP request for phone: {}", phone);
+    private String otpPhone(String raw) {
+        String phone = normalizePhone(raw);
+        if (!phone.matches("\\+91[6-9][0-9]{9}")) {
+            throw new IllegalArgumentException("Enter a valid Indian mobile number.");
+        }
+        return phone;
+    }
 
-        // --- Rate limiting: max 5 OTP sends per phone per 10 minutes ---
+    private OtpApiException otpUnavailable() {
+        return new OtpApiException(503, "OTP_UNAVAILABLE", "OTP service is temporarily unavailable. Please try again later.");
+    }
+
+    private static String encodeOtpField(String value) {
+        return java.net.URLEncoder.encode(value, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    // Verify owns delivery, expiry, attempt limits and single-use approval.
+    // Credentials stay on the backend; never log request or response bodies.
+    private com.fasterxml.jackson.databind.JsonNode callVerify(String operation, String form) {
+        String account = environment.getProperty("TWILIO_ACCOUNT_SID", "");
+        String token = environment.getProperty("TWILIO_AUTH_TOKEN", "");
+        String service = environment.getProperty("TWILIO_VERIFY_SERVICE_SID", "");
+        if (!account.matches("AC[0-9a-fA-F]{32}") || token.isBlank() || !service.matches("VA[0-9a-fA-F]{32}")) {
+            logger.warn("OTP provider credentials missing or invalid.");
+            throw otpUnavailable();
+        }
+        String auth = java.util.Base64.getEncoder().encodeToString(
+                (account + ":" + token).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder(
+                java.net.URI.create("https://verify.twilio.com/v2/Services/" + service + "/" + operation))
+                .timeout(Duration.ofSeconds(8))
+                .header("Authorization", "Basic " + auth)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(form)).build();
+        try {
+            java.net.http.HttpResponse<String> response = otpHttp.send(request,
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            int status = response.statusCode();
+            if (status == 429) {
+                throw new OtpApiException(429, "OTP_RATE_LIMITED", "Too many OTP requests. Please try again later.");
+            }
+            if (status == 404 && "VerificationCheck".equals(operation)) {
+                throw new InvalidOtpException("INVALID_OTP: The OTP code is invalid or has expired.");
+            }
+            if (status < 200 || status >= 300) {
+                logger.warn("OTP provider operation {} failed with HTTP {}", operation, status);
+                throw otpUnavailable();
+            }
+            com.fasterxml.jackson.databind.JsonNode result = otpJson.readTree(response.body());
+            if (result == null || !result.isObject()) throw otpUnavailable();
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw otpUnavailable();
+        } catch (java.io.IOException e) {
+            logger.warn("OTP provider request failed: {}", e.getClass().getSimpleName());
+            throw otpUnavailable();
+        }
+    }
+
+    public SendOtpResponse sendOtp(SendOtpRequest request) {
+        String phone = otpPhone(request.getPhoneNumber());
+        boolean localTest = isAllowedLocalTestOtp(phone, "123456");
         String rateLimitKey = "auth:otp:ratelimit:" + phone;
         try {
             Long attempts = redisTemplate.opsForValue().increment(rateLimitKey);
             if (attempts != null && attempts == 1) {
-                redisTemplate.expire(rateLimitKey, Duration.ofMinutes(10));
+                if (!Boolean.TRUE.equals(redisTemplate.expire(rateLimitKey, Duration.ofMinutes(10))) && !localTest) {
+                    throw otpUnavailable();
+                }
             }
             if (attempts != null && attempts > 5) {
-                logger.warn("OTP rate limit exceeded for phone: {}", phone);
-                throw new OtpRateLimitException("Too many OTP requests. Please wait 10 minutes before requesting again.");
+                throw new OtpApiException(429, "OTP_RATE_LIMITED", "Too many OTP requests. Please wait 10 minutes before requesting again.");
             }
-        } catch (OtpRateLimitException rateEx) {
-            throw rateEx;
+            if (attempts == null && !localTest) throw otpUnavailable();
+        } catch (OtpApiException ex) {
+            throw ex;
         } catch (Exception e) {
-            logger.warn("Redis unavailable for OTP rate limiting: {}", e.getMessage());
+            logger.warn("OTP rate limiter unavailable: {}", e.getClass().getSimpleName());
+            if (!localTest) throw otpUnavailable();
         }
 
         boolean userExists = findUserByPhoneFlexible(phone).isPresent();
-        boolean isNewUser = !userExists;
-
-        // Generate cryptographically secure 6-digit OTP code
-        String otpCode = String.format("%06d", new java.security.SecureRandom().nextInt(900000) + 100000);
-
-        // Store OTP in Redis with 5 minutes TTL (overwrites previous unused OTP)
-        try {
-            redisTemplate.opsForValue().set("auth:otp:" + phone, otpCode, Duration.ofMinutes(5));
-            logger.info("Saved OTP for {} to Redis (TTL 5 mins).", phone);
-        } catch (Exception e) {
-            logger.warn("Redis unavailable for OTP storage: {}", e.getMessage());
+        String otpId;
+        if (localTest) {
+            otpId = "test_" + UUID.randomUUID();
+        } else {
+            com.fasterxml.jackson.databind.JsonNode result = callVerify("Verifications",
+                    "To=" + encodeOtpField(phone) + "&Channel=sms");
+            otpId = result.path("sid").asText("");
+            if (!"pending".equals(result.path("status").asText()) || otpId.isBlank()) {
+                throw otpUnavailable();
+            }
         }
-
-        if (isAllowedLocalTestOtp(phone, "123456")) {
-            logger.info("[LOCAL/DEV] Fixed test OTP enabled for the explicitly allowlisted phone.");
-        }
-
         return SendOtpResponse.builder()
                 .status("SUCCESS")
-                .message("OTP sent successfully.")
-                .otpId("otp_" + System.currentTimeMillis())
-                .data(SendOtpData.builder()
-                        .isNewUser(isNewUser)
-                        .userExists(userExists)
-                        .build())
+                .message("OTP request accepted.")
+                .otpId(otpId)
+                .data(SendOtpData.builder().isNewUser(!userExists).userExists(userExists).build())
                 .build();
     }
 
-    /**
-     * POST /api/v1/auth/otp/verify
-     * Validates 6-digit OTP. Returns JWT token, onboarding & registration flags.
-     */
     @Transactional
     public AuthTokenResponse verifyOtp(VerifyOtpRequest request) {
-        String phone = normalizePhone(request.getPhoneNumber());
+        String phone = otpPhone(request.getPhoneNumber());
         String code = request.getOtpCode() != null ? request.getOtpCode().trim() : "";
-        logger.info("Verifying OTP for phone: {}", phone);
-
-        // 1. Verify OTP against Redis. Fixed test OTP is opt-in, restricted to one
-        // configured phone, and never enabled for production profiles.
-        String cachedOtp = null;
-        try {
-            cachedOtp = redisTemplate.opsForValue().get("auth:otp:" + phone);
-        } catch (Exception e) {
-            logger.warn("Redis error while retrieving OTP: {}", e.getMessage());
-        }
-
-        boolean isValid = (cachedOtp != null && cachedOtp.equals(code))
-                || isAllowedLocalTestOtp(phone, code);
-
-        if (!isValid) {
+        if (!code.matches("[0-9]{6}")) {
             throw new InvalidOtpException("INVALID_OTP: The OTP code is invalid or has expired.");
         }
-
-        // Clean up verified OTP
-        try {
-            redisTemplate.delete("auth:otp:" + phone);
-        } catch (Exception ignored) {}
+        if (!isAllowedLocalTestOtp(phone, code)) {
+            com.fasterxml.jackson.databind.JsonNode result = callVerify("VerificationCheck",
+                    "To=" + encodeOtpField(phone) + "&Code=" + encodeOtpField(code));
+            if (!"approved".equals(result.path("status").asText())
+                    || !phone.equals(result.path("to").asText())) {
+                throw new InvalidOtpException("INVALID_OTP: The OTP code is invalid or has expired.");
+            }
+        }
 
         // 2. Query DB to determine if worker already exists
         Optional<User> existingUserOpt = findUserByPhoneFlexible(phone);

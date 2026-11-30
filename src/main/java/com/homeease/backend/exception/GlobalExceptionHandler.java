@@ -187,6 +187,18 @@ public class GlobalExceptionHandler {
     /**
      * Handles invalid or expired OTP verification.
      */
+    @ExceptionHandler(com.homeease.backend.service.AuthService.OtpApiException.class)
+    public ResponseEntity<Map<String, Object>> handleOtpApi(com.homeease.backend.service.AuthService.OtpApiException ex) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", Instant.now().toString());
+        body.put("status", ex.getStatus());
+        body.put("error", ex.getCode());
+        body.put("code", ex.getCode());
+        body.put("message", ex.getMessage());
+        return ResponseEntity.status(ex.getStatus())
+                .cacheControl(org.springframework.http.CacheControl.noStore()).body(body);
+    }
+
     @ExceptionHandler(InvalidOtpException.class)
     public ResponseEntity<Map<String, Object>> handleInvalidOtpException(InvalidOtpException ex) {
         log.warn("OTP verification failure: {}", ex.getMessage());
