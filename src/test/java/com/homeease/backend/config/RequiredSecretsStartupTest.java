@@ -76,11 +76,14 @@ class RequiredSecretsStartupTest {
 
     @Test
     void the_dev_and_local_profiles_start_without_any_secrets_from_the_environment() {
-        for (String profile : new String[] { "dev", "local" }) {
-            try (ConfigurableApplicationContext ctx = start("--spring.profiles.active=" + profile)) {
-                assertThat(ctx.isActive()).isTrue();
-                assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("localhost");
-            }
+        try (ConfigurableApplicationContext ctx = start("--spring.profiles.active=dev")) {
+            assertThat(ctx.isActive()).isTrue();
+            assertThat(ctx.getEnvironment().getProperty("spring.datasource.url")).contains("localhost");
+        }
+        // application-local.yml is each developer's own file and is not in git, so only the startup is asserted:
+        // checking its contents passes on a developer machine and fails on CI.
+        try (ConfigurableApplicationContext ctx = start("--spring.profiles.active=local")) {
+            assertThat(ctx.isActive()).isTrue();
         }
     }
 
