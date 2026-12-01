@@ -1,18 +1,19 @@
 package com.homeease.backend.controller;
 
-import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.security.JwtService;
 import com.homeease.backend.service.InstantAcceptService;
 import com.homeease.backend.service.InstantAcceptService.AcceptBookingResult;
 import com.homeease.backend.service.WorkerStreamService;
 import lombok.Data;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
 import java.util.UUID;
 
 @RestController
+@PreAuthorize("hasAnyRole('WORKER', 'ADMIN')")
 @RequestMapping({"/api/v1/workers/stream", "/api/workers/stream"})
 @CrossOrigin(origins = "*")
 public class WorkerStreamController {
@@ -49,19 +50,10 @@ public class WorkerStreamController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestBody WorkerPingRequest request) {
 
-        UUID workerId = request.getWorkerId();
-        if (workerId == null && headerUserId != null && !headerUserId.isBlank()) {
-            try {
-                workerId = UUID.fromString(headerUserId.trim());
-            } catch (Exception ignored) {}
-        }
-        if (workerId == null && authHeader != null && !authHeader.isBlank()) {
-            workerId = jwtService.extractUserId(authHeader);
-        }
-
-        if (workerId == null) {
-            throw new ResourceNotFoundException("Worker ID required in ping request.");
-        }
+        // Resolve identity from the verified SecurityContext, never the untrusted workerId body.
+        // Support explicit admin impersonation only through SecurityUtils' role check.
+        UUID workerId = com.homeease.backend.security.SecurityUtils
+                .resolveAuthenticatedUserId(request.getWorkerId(), headerUserId);
 
         boolean registered = workerStreamService.recordWorkerPing(
                 workerId, request.getLat(), request.getLng(), request.getZone(), request.getAccuracy());
@@ -91,19 +83,9 @@ public class WorkerStreamController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestParam(value = "workerUserId", required = false) UUID queryWorkerUserId) {
 
-        UUID workerUserId = queryWorkerUserId;
-        if (workerUserId == null && headerUserId != null && !headerUserId.isBlank()) {
-            try {
-                workerUserId = UUID.fromString(headerUserId.trim());
-            } catch (Exception ignored) {}
-        }
-        if (workerUserId == null && authHeader != null && !authHeader.isBlank()) {
-            workerUserId = jwtService.extractUserId(authHeader);
-        }
-
-        if (workerUserId == null) {
-            throw new ResourceNotFoundException("Worker user ID required to accept booking.");
-        }
+        // Never trust query params or X-User-Id for a non-admin worker.
+        UUID workerUserId = com.homeease.backend.security.SecurityUtils
+                .resolveAuthenticatedUserId(queryWorkerUserId, headerUserId);
 
         AcceptBookingResult result = instantAcceptService.acceptBooking(bookingId, workerUserId);
         return ResponseEntity.ok(result);
