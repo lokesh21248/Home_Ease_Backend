@@ -6,12 +6,14 @@ import com.homeease.backend.service.InstantAcceptService.AcceptBookingResult;
 import com.homeease.backend.service.WorkerStreamService;
 import lombok.Data;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
 import java.util.UUID;
 
 @RestController
+@PreAuthorize("hasAnyRole('WORKER', 'ADMIN')")
 @RequestMapping({"/api/v1/workers/stream", "/api/workers/stream"})
 @CrossOrigin(origins = "*")
 public class WorkerStreamController {
