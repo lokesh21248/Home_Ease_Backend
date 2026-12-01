@@ -564,6 +564,15 @@ public class BookingAssignmentService {
         dispatchToBatch(booking, eligibleCandidates, 1);
     }
 
+    /** Whether this partner (by user or worker id) has been offered the booking. */
+    public boolean holdsOfferFor(UUID bookingId, UUID userOrWorkerId) {
+        return workerRepository.findByUser_UserId(userOrWorkerId)
+                .or(() -> workerRepository.findById(userOrWorkerId))
+                .map(w -> assignmentRepository
+                        .findByBooking_BookingIdAndWorker_WorkerId(bookingId, w.getWorkerId()).isPresent())
+                .orElse(false);
+    }
+
     /** For a booking that starts later than now: does the partner already hold a slot at that time? */
     private boolean holdsOverlappingSlot(Worker worker, Booking target) {
         if (target.getScheduledAt() == null

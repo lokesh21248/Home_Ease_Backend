@@ -51,6 +51,29 @@ class TrackingAccessGuardTest {
                 + WORKER_USER + "\",\"workerId\":\"" + WORKER_ENTITY + "\",\"status\":\"ACCEPTED\"}");
     }
 
+    private static String bookingCredential(String userId, String bookingId) throws Exception {
+        java.util.Base64.Encoder b64 = java.util.Base64.getUrlEncoder().withoutPadding();
+        String input = b64.encodeToString("{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes()) + "."
+                + b64.encodeToString(("{\"sub\":\"" + userId + "\",\"role\":\"CUSTOMER\",\"bookingScope\":\""
+                        + bookingId + "\",\"exp\":" + (Instant.now().getEpochSecond() + 3600) + "}").getBytes());
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(TestJwt.SECRET.getBytes(), "HmacSHA256"));
+        return "Bearer " + input + "." + b64.encodeToString(mac.doFinal(input.getBytes()));
+    }
+
+    @org.junit.jupiter.api.Test
+    void a_booking_credential_is_refused_for_any_other_booking_and_for_the_route_proxy() throws Exception {
+        String own = bookingCredential(CUSTOMER, BOOKING);
+        org.assertj.core.api.Assertions.assertThatCode(() -> guard.requireParticipant(own, BOOKING))
+                .doesNotThrowAnyException();
+        // even if the same person were a participant elsewhere, the credential names one booking
+        String elsewhere = bookingCredential(CUSTOMER, UUID.randomUUID().toString());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> guard.requireParticipant(elsewhere, BOOKING))
+                .isInstanceOf(SecurityException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> guard.requireRouteIdentity(own, null))
+                .isInstanceOf(SecurityException.class);
+    }
+
     private void givenAssignment(String json) {
         when(ops.get("tracking:assignment:" + BOOKING)).thenReturn(json);
     }

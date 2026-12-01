@@ -6,6 +6,7 @@ import com.homeease.backend.model.enums.UserRole;
 import com.homeease.backend.repository.UserRepository;
 import com.homeease.backend.security.JwtService;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -28,12 +29,20 @@ public class GuestSessionController {
     private final RedisTemplate<String,String> redis;
     private final boolean enabled;
 
+    /** No production profile: the switch is {@code enabled} alone. Used by tests that build the controller. */
+    GuestSessionController(UserRepository users, JwtService jwt, RedisTemplate<String,String> redis, boolean enabled) {
+        this(users, jwt, redis, new org.springframework.core.env.StandardEnvironment(), enabled, false);
+    }
+
+    @Autowired
     public GuestSessionController(UserRepository users, JwtService jwt, RedisTemplate<String,String> redis,
-                                  @Value("${homeease.auth.guest-booking-enabled:false}") boolean enabled) {
+                                  org.springframework.core.env.Environment environment,
+                                  @Value("${homeease.auth.guest-booking-enabled:false}") boolean enabled,
+                                  @Value("${homeease.auth.guest-booking-allow-in-production:false}") boolean allowInProduction) {
         this.users = users;
         this.jwt = jwt;
         this.redis = redis;
-        this.enabled = enabled;
+        this.enabled = com.homeease.backend.guest.GuestBookingSwitch.isOn(environment, enabled, allowInProduction);
     }
 
     @PostMapping("/guest-session")

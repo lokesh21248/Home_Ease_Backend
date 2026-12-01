@@ -56,6 +56,9 @@ public class SecurityConfig {
                 .requestMatchers("/api/v1/slots/**", "/api/slots/**").permitAll()
                 .requestMatchers("/api/v1/slot-holds/**", "/api/slot-holds/**").permitAll()
                 .requestMatchers("/api/v1/bookings/available-dates/**", "/api/bookings/available-dates/**").permitAll()
+                // Booking without sign-in: this one anonymous write. It is feature-flagged and rate limited, and
+                // returns a credential limited to the booking it created.
+                .requestMatchers(HttpMethod.POST, "/api/v1/guest/bookings", "/api/guest/bookings").permitAll()
                 .requestMatchers("/api/v1/bookings/available-slots/**", "/api/bookings/available-slots/**").permitAll()
                 .requestMatchers("/api/v1/bookings/time-slots/**", "/api/bookings/time-slots/**").permitAll()
                 .requestMatchers("/api/v1/bookings/slots/**", "/api/bookings/slots/**").permitAll()

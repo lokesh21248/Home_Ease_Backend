@@ -165,4 +165,24 @@ public class Booking {
     @Column(name = "version", nullable = false)
     @Builder.Default
     private Integer version = 0;
+
+    /** The customer's name for staff and partners. A guest account holds a placeholder, so the booking's is used. */
+    public String contactName() {
+        if (user == null) {
+            return null;
+        }
+        boolean guest = com.homeease.backend.guest.GuestIdentity.isGuestMarker(user.getPhoneNumber());
+        return guest && recipientName != null && !recipientName.isBlank() ? recipientName : user.getFullName();
+    }
+
+    /** The number to call. Never the opaque guest marker. */
+    public String contactPhone() {
+        if (user == null) {
+            return null;
+        }
+        if (!com.homeease.backend.guest.GuestIdentity.isGuestMarker(user.getPhoneNumber())) {
+            return user.getPhoneNumber();
+        }
+        return recipientPhone != null ? recipientPhone : "";
+    }
 }

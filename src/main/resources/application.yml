@@ -1,5 +1,8 @@
 server:
   port: 8080
+  # Behind Nginx on the same host: take the client address from X-Forwarded-For (trusted only from local proxies),
+  # so per-address limits apply to each customer instead of to everyone together.
+  forward-headers-strategy: native
   servlet:
     context-path: /
 
@@ -159,7 +162,23 @@ homeease:
     error-backoff-seconds: ${ROUTES_ERROR_BACKOFF_SECONDS:20}                # negative cache after provider failure
   jwt:
     secret: ${JWT_SECRET}
+  auth:
+    # Booking without sign-in or SMS. OFF unless enabled. Under the prod profile it additionally needs the second
+    # switch, so enabling it for development or testing cannot silently open production.
+    guest-booking-enabled: ${HOMEEASE_AUTH_GUEST_BOOKING_ENABLED:false}
+    guest-booking-allow-in-production: ${HOMEEASE_AUTH_GUEST_BOOKING_ALLOW_IN_PRODUCTION:false}
+
+  guest:
+    limits:   # per hour
+      bookings-per-session-per-hour: ${GUEST_BOOKINGS_PER_SESSION:5}
+      bookings-per-phone-per-hour: ${GUEST_BOOKINGS_PER_PHONE:5}
+      bookings-per-ip-per-hour: ${GUEST_BOOKINGS_PER_IP:20}
+      slot-holds-per-ip-per-hour: ${GUEST_SLOT_HOLDS_PER_IP:60}
+
   security:
+    # true restricts partner job-offer topics over WebSocket to their owner. Off by default so partner sign-in is
+    # unchanged; turn it on once every installed partner app sends its token on STOMP CONNECT. Guests are always refused.
+    strict-worker-topics: ${STRICT_WORKER_TOPICS:false}
     # Tracking / arrival / PIN endpoints accept only identities from a VERIFIED JWT (not the legacy bare-UUID /
     # X-User-Id fallback). Set STRICT_JWT_TRACKING=false only as an emergency rollback.
     strict-jwt-tracking: ${STRICT_JWT_TRACKING:true}

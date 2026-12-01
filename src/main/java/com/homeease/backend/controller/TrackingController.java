@@ -182,6 +182,7 @@ public class TrackingController {
     @GetMapping({ "/latest/{bookingId}", "/{bookingId}/location" })
     public ResponseEntity<TrackingLocationResponse> getLatestLocation(
             @PathVariable("bookingId") UUID bookingId) {
+        requireParticipant(bookingId);
         return ResponseEntity.ok(trackingService.getLatestLocation(bookingId));
     }
 
@@ -210,6 +211,7 @@ public class TrackingController {
             @RequestParam("bookingId") UUID bookingId,
             @RequestParam("customerLat") double customerLat,
             @RequestParam("customerLng") double customerLng) {
+        requireParticipant(bookingId);
         return ResponseEntity.ok(trackingService.getDistanceAndEta(bookingId, customerLat, customerLng));
     }
 
@@ -268,11 +270,21 @@ public class TrackingController {
     @GetMapping("/session/{bookingId}")
     public ResponseEntity<TrackingSessionDto> getSession(
             @PathVariable("bookingId") UUID bookingId) {
+        requireParticipant(bookingId);
         TrackingSessionDto session = trackingService.getSession(bookingId);
         if (session == null) {
             return ResponseEntity.notFound().build();
         }
         return ResponseEntity.ok(session);
+    }
+
+    /** The booking's customer, its assigned partner or an admin, on a signed token. Fails closed. */
+    private void requireParticipant(UUID bookingId) {
+        VerifiedCaller caller = VerifiedCaller.current();
+        if (snapshotService == null) {
+            throw new SecurityException("Tracking access cannot be checked.");
+        }
+        snapshotService.requireParticipant(bookingId, caller);
     }
 
     private UUID resolveUserId(String authHeader, String headerUserId, UUID queryUserId) {

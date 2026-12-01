@@ -168,6 +168,19 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.FORBIDDEN).body(body);
     }
 
+    /** Guest abuse limits: 429 when exceeded, 503 when they cannot be checked. */
+    @ExceptionHandler(com.homeease.backend.guest.GuestLimitException.class)
+    public ResponseEntity<Map<String, Object>> handleGuestLimit(com.homeease.backend.guest.GuestLimitException ex) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", Instant.now().toString());
+        body.put("status", ex.getStatus().value());
+        body.put("error", ex.getCode());
+        body.put("code", ex.getCode());
+        body.put("message", ex.getMessage());
+
+        return ResponseEntity.status(ex.getStatus()).body(body);
+    }
+
     /**
      * Handles incorrect PIN verification when a worker attempts to unlock a job.
      */

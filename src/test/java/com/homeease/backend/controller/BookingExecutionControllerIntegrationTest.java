@@ -178,12 +178,17 @@ public class BookingExecutionControllerIntegrationTest {
                 "startedAt", Instant.now().minusSeconds(650).toString()
         );
         when(sessionService.getSessionInfo(bookingId)).thenReturn(sessionInfo);
+        when(bookingRepository.findById(bookingId)).thenReturn(Optional.of(testBooking));
 
-        mockMvc.perform(get("/api/bookings/" + bookingId + "/session"))
+        mockMvc.perform(get("/api/bookings/" + bookingId + "/session").with(TestAuth.worker(workerUserId)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.bookingId").value(bookingId.toString()))
                 .andExpect(jsonPath("$.status").value("ACTIVE"))
                 .andExpect(jsonPath("$.elapsedSeconds").value(650));
+
+        // a booking id alone grants nothing
+        mockMvc.perform(get("/api/bookings/" + bookingId + "/session").with(TestAuth.worker(UUID.randomUUID())))
+                .andExpect(status().isForbidden());
     }
 
     @Test

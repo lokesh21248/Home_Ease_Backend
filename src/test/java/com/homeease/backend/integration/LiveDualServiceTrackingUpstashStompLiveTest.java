@@ -98,6 +98,7 @@ class LiveDualServiceTrackingUpstashStompLiveTest {
     private int corePort;
 
     @Autowired private ObjectMapper objectMapper;
+    @Autowired private com.homeease.backend.security.JwtService jwtService;
     @Autowired private RedisTemplate<String, String> redisTemplate;
     @Autowired private UserRepository userRepository;
     @Autowired private ServiceRepository serviceRepository;
@@ -184,6 +185,7 @@ class LiveDualServiceTrackingUpstashStompLiveTest {
         registry.add("homeease.kafka.outbox.enabled", () -> "false");
         registry.add("homeease.dispatch.recovery.initial-delay-ms", () -> "3600000");
         registry.add("homeease.jwt.secret", () -> SHARED_JWT_SECRET);
+        registry.add("homeease.auth.guest-booking-enabled", () -> "true");
         registry.add("homeease.routes.google.base-url", () -> "http://127.0.0.1:" + stubPort);
         registry.add("homeease.routes.google.api-key", () -> "e2e-stub-key");
     }
@@ -222,33 +224,31 @@ class LiveDualServiceTrackingUpstashStompLiveTest {
         }
     }
 
-    private String otpLogin(HttpClient http, String phone) throws Exception {
-        http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + corePort + "/api/v1/auth/otp/send"))
+    /** Books with no sign-in, exactly as the app does, and returns the answer: booking plus its credential. */
+    private JsonNode bookAnonymously(HttpClient http, ServiceEntity svc, SubService sub, String phone) throws Exception {
+        java.util.Map<String, Object> checkout = new java.util.LinkedHashMap<>();
+        checkout.put("serviceId", svc.getServiceId().toString());
+        checkout.put("subServices", List.of(Map.of("subServiceId", sub.getSubServiceId().toString(), "quantity", 1)));
+        checkout.put("userLat", CUSTOMER_LAT);
+        checkout.put("userLng", CUSTOMER_LNG);
+        checkout.put("paymentMethod", "COD");
+        checkout.put("pincode", PINCODE);
+        checkout.put("bookingType", "INSTANT");
+        checkout.put("recipientName", "E2E Guest");
+        checkout.put("recipientPhone", phone);
+        checkout.put("recipientAddress", "Madhapur");
+        HttpResponse<String> booked = http.send(HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:" + corePort + "/api/v1/guest/bookings"))
                         .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString("{\"phoneNumber\":\"" + phone + "\"}"))
-                        .build(),
+                        .header("X-Idempotency-Key", UUID.randomUUID().toString())
+                        .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(checkout))).build(),
                 HttpResponse.BodyHandlers.ofString());
-
-        String otp = redisTemplate.opsForValue().get("auth:otp:" + phone);
-        if (otp == null || otp.isBlank()) {
-            otp = "123456"; // fallback for test profile
-        }
-        HttpResponse<String> verify = http.send(
-                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + corePort + "/api/v1/auth/otp/verify"))
-                        .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(
-                                "{\"phoneNumber\":\"" + phone + "\",\"otpCode\":\"" + otp + "\"}"))
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
-        assertThat(verify.statusCode()).isEqualTo(200);
-        JsonNode root = objectMapper.readTree(verify.body());
-        String token = root.path("data").path("token").asText();
-        assertThat(token).isNotBlank();
-        return token;
+        assertThat(booked.statusCode()).as(booked.body()).isEqualTo(200);
+        return objectMapper.readTree(booked.body());
     }
 
     @Test
-    @DisplayName("Full Live Dual-Service E2E: Real OTP JWT -> Booking -> OnTheWay -> 3 GPS -> Upstash -> PubSub -> STOMP -> Route -> Arrive -> PIN -> Verify")
+    @DisplayName("Full Live Dual-Service E2E: Guest session -> Booking -> OnTheWay -> 3 GPS -> Upstash -> PubSub -> STOMP -> Route -> Arrive -> PIN -> Verify")
     void fullDualServiceLiveStompAndUpstashJourney() throws Exception {
         if (!pincodeRepository.existsByPincodeAndIsActiveTrue(PINCODE)) {
             pincodeRepository.save(ServiceablePincode.builder().pincode(PINCODE).areaName("Madhapur").isActive(true).build());
@@ -275,9 +275,7 @@ class LiveDualServiceTrackingUpstashStompLiveTest {
                 .id(new WorkerServiceId(worker.getWorkerId(), sub.getSubServiceId())).worker(worker).subService(sub).build());
 
         HttpClient http = HttpClient.newHttpClient();
-        String customerJwt = otpLogin(http, custPhone);
-        String workerJwt = otpLogin(http, workerPhone);
-        String strangerJwt = otpLogin(http, strangerPhone);
+        String workerJwt = jwtService.generateToken(workerUser);
 
         String coreBase = "http://127.0.0.1:" + corePort + "/api/v1";
         String trackingBase = "http://127.0.0.1:" + trackingPort + "/api/v1";
@@ -290,20 +288,9 @@ class LiveDualServiceTrackingUpstashStompLiveTest {
 
         try {
             // 1. Customer books
-            String bookBody = objectMapper.writeValueAsString(Map.of(
-                    "serviceId", svc.getServiceId().toString(),
-                    "subServices", List.of(Map.of("subServiceId", sub.getSubServiceId().toString(), "quantity", 1)),
-                    "userLat", CUSTOMER_LAT,
-                    "userLng", CUSTOMER_LNG,
-                    "paymentMethod", "UPI",
-                    "pincode", PINCODE));
-            HttpResponse<String> booked = http.send(HttpRequest.newBuilder(URI.create(coreBase + "/bookings/instant"))
-                            .header("Authorization", "Bearer " + customerJwt)
-                            .header("Content-Type", "application/json")
-                            .POST(HttpRequest.BodyPublishers.ofString(bookBody)).build(),
-                    HttpResponse.BodyHandlers.ofString());
-            assertThat(booked.statusCode()).isEqualTo(200);
-            bookingId = UUID.fromString(objectMapper.readTree(booked.body()).get("bookingId").asText());
+            JsonNode mine = bookAnonymously(http, svc, sub, "9876500123");
+            bookingId = UUID.fromString(mine.path("booking").path("bookingId").asText());
+            String customerJwt = mine.path("accessToken").asText();
 
             // 2. Worker accepts
             HttpResponse<String> accepted = http.send(HttpRequest.newBuilder(
@@ -335,6 +322,9 @@ class LiveDualServiceTrackingUpstashStompLiveTest {
             JsonNode assignNode = objectMapper.readTree(assignRaw);
             assertThat(assignNode.path("status").asText()).isEqualTo("ON_THE_WAY");
             assertThat(assignNode.path("trackingActive").asBoolean()).isTrue();
+
+            // a second anonymous customer, whose credential belongs to a different booking
+            String strangerJwt = bookAnonymously(http, svc, sub, "9876500456").path("accessToken").asText();
 
             // 5. Customer & Stranger open REAL WebSocket STOMP connections
             BlockingQueue<Map<String, Object>> customerLocFrames = new LinkedBlockingQueue<>();
@@ -417,6 +407,13 @@ class LiveDualServiceTrackingUpstashStompLiveTest {
             }
             assertThat(receivedSeqs).containsExactly(1L, 2L, 3L);
             assertThat(strangerFrames).isEmpty();
+            for (String foreign : List.of(trackingBase + "/tracking/latest/" + bookingId,
+                    coreBase + "/tracking/" + bookingId, coreBase + "/bookings/" + bookingId,
+                    coreBase + "/tracking/" + bookingId + "/route?reason=INITIAL")) {
+                assertThat(http.send(HttpRequest.newBuilder(URI.create(foreign))
+                                .header("Authorization", "Bearer " + strangerJwt).GET().build(),
+                        HttpResponse.BodyHandlers.ofString()).statusCode()).as(foreign).isEqualTo(403);
+            }
 
             // Verify Redis keys + TTLs directly in Upstash TLS
             assertThat(redisTemplate.getExpire("tracking:booking:" + bookingId)).isBetween(1L, 7200L);

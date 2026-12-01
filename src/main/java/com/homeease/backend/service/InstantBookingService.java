@@ -187,6 +187,7 @@ public class InstantBookingService {
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             var existing = bookingRepository.findByIdempotencyKey(idempotencyKey.trim());
             if (existing.isPresent()) {
+                IdempotentReplay.requireSameCustomer(existing.get(), userId);
                 return new CreatedBooking(mapToResponse(existing.get()), null, true);
             }
         }
@@ -400,8 +401,8 @@ public class InstantBookingService {
         return BookingResponse.builder()
                 .bookingId(b.getBookingId())
                 .userId(b.getUser() != null ? b.getUser().getUserId() : null)
-                .userName(b.getUser() != null ? b.getUser().getFullName() : null)
-                .userPhone(b.getUser() != null ? b.getUser().getPhoneNumber() : null)
+                .userName(b.contactName())
+                .userPhone(b.contactPhone())
                 .workerId(b.getWorker() != null ? b.getWorker().getWorkerId() : null)
                 .workerName(
                         b.getWorker() != null && b.getWorker().getUser() != null ? b.getWorker().getUser().getFullName()

@@ -16,6 +16,7 @@ import org.springframework.messaging.support.MessageHeaderAccessor;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BiPredicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,11 +37,14 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
 
     private static final Logger log = LoggerFactory.getLogger(BookingTopicSecurityInterceptor.class);
 
-    static final String ATTR_USER = "booking.verifiedUserId";
+    public static final String ATTR_USER = "booking.verifiedUserId";
+    static final String ATTR_GUEST = "booking.guest";
+    static final String ATTR_SCOPE = "booking.scope";
     static final String ATTR_ADMIN = "booking.verifiedAdmin";
 
     private static final String[] BOOKING_FAMILIES = {"/topic/tracking/", "/topic/track/", "/topic/booking/"};
     private static final String CUSTOMER_FAMILY = "/topic/customer/";
+    private static final String[] PARTNER_FAMILIES = {"/topic/worker/", "/topic/workers/"};
 
     private final ObjectProvider<JwtService> jwtService;
     private final ObjectProvider<BookingRouteContextLoader> contextLoader;
@@ -61,8 +65,55 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
             recordVerifiedIdentity(accessor);
         } else if (StompCommand.SUBSCRIBE.equals(accessor.getCommand())) {
             authorize(accessor);
+        } else if (StompCommand.SEND.equals(accessor.getCommand())) {
+            authorizeSend(accessor);
         }
         return message;
+    }
+
+    /** (signed-in user, topic segment) -> true when the segment is that partner's own id. Null = not enforced. */
+    private BiPredicate<UUID, String> partnerOwnsTopic;
+
+    /** Restricts partner job-offer topics to their owner; they carry customers' names, numbers and addresses. */
+    public BookingTopicSecurityInterceptor protectPartnerTopics(BiPredicate<UUID, String> partnerOwnsTopic) {
+        this.partnerOwnsTopic = partnerOwnsTopic;
+        return this;
+    }
+
+    /**
+     * The simple broker relays a client SEND on a /topic destination to every subscriber, which would let anyone
+     * forge a partner's position or a booking status. Clients may only send to application destinations, and
+     * location messages need a signed identity.
+     */
+    private void authorizeSend(StompHeaderAccessor accessor) {
+        String destination = accessor.getDestination();
+        if (destination == null) {
+            return;
+        }
+        if (attribute(accessor, ATTR_SCOPE) != null) {
+            throw new SecurityException("This access only receives updates for its booking.");
+        }
+        if (!destination.startsWith("/app/")) {
+            log.warn("Rejected client publish to broker destination '{}'", destination);
+            throw new SecurityException("Publishing to this destination is not allowed.");
+        }
+        if (destination.startsWith("/app/track") && verifiedUser(accessor) == null) {
+            throw new SecurityException("A verified sign-in is required to send location updates.");
+        }
+    }
+
+    private void authorizePartnerTopic(StompHeaderAccessor accessor, String segment) {
+        UUID user = verifiedUser(accessor);
+        if (user == null) {
+            throw new SecurityException("A verified sign-in is required to subscribe to partner updates.");
+        }
+        if (Boolean.TRUE.equals(accessor.getSessionAttributes().get(ATTR_ADMIN))) {
+            return;
+        }
+        if (!partnerOwnsTopic.test(user, segment)) {
+            log.warn("Denied partner topic subscription for user {}", user);
+            throw new SecurityException("You may only subscribe to your own partner updates.");
+        }
     }
 
     private void recordVerifiedIdentity(StompHeaderAccessor accessor) {
@@ -86,6 +137,11 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
             if (raw != null) {
                 session.put(ATTR_USER, UUID.fromString(raw.toString()));
                 session.put(ATTR_ADMIN, "ADMIN".equalsIgnoreCase(String.valueOf(claims.get("role"))));
+                session.put(ATTR_GUEST, String.valueOf(claims.get("phoneNumber")).startsWith("g:"));
+                Object scope = claims.get(JwtService.BOOKING_SCOPE_CLAIM);
+                if (scope != null) {
+                    session.put(ATTR_SCOPE, scope.toString());
+                }
             }
         } catch (IllegalArgumentException ignored) {
             // malformed subject -> stays unverified
@@ -103,6 +159,44 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
         if (couldMatchProtectedFamily(destination)) {
             log.warn("Rejected wildcard subscription '{}' that could expose booking-scoped topics", destination);
             throw new SecurityException("Wildcard subscriptions to booking topics are not allowed.");
+        }
+
+        Object scope = attribute(accessor, ATTR_SCOPE);
+        if (scope != null) {
+            // one booking credential, that booking's topics, nothing else
+            for (String family : BOOKING_FAMILIES) {
+                if (destination.equalsIgnoreCase(family + scope)) {
+                    authorizeBookingTopic(accessor, scope.toString());
+                    return;
+                }
+            }
+            throw new SecurityException("This access only receives updates for its booking.");
+        }
+        if (Boolean.TRUE.equals(attribute(accessor, ATTR_GUEST))) {
+            // job offers carry other customers' names and addresses: never for a guest, whatever the partner setting
+            for (String family : PARTNER_FAMILIES) {
+                int wildcard = firstWildcard(destination);
+                String literal = wildcard < 0 ? destination : destination.substring(0, wildcard);
+                if (literal.startsWith(family) || (wildcard >= 0 && family.startsWith(literal))) {
+                    throw new SecurityException("Partner updates are not available to guests.");
+                }
+            }
+        }
+
+        if (partnerOwnsTopic != null) {
+            int wildcard = firstWildcard(destination);
+            for (String family : PARTNER_FAMILIES) {
+                String literal = wildcard < 0 ? null : destination.substring(0, wildcard);
+                if (literal != null && (family.startsWith(literal) || literal.startsWith(family))) {
+                    throw new SecurityException("Wildcard subscriptions to partner topics are not allowed.");
+                }
+                if (destination.startsWith(family)) {
+                    String rest = destination.substring(family.length());
+                    int slash = rest.indexOf('/');
+                    authorizePartnerTopic(accessor, slash < 0 ? rest : rest.substring(0, slash));
+                    return;
+                }
+            }
         }
 
         for (String family : BOOKING_FAMILIES) {
@@ -183,6 +277,11 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
         if (!user.toString().equalsIgnoreCase(userSegment)) {
             throw new SecurityException("You may only subscribe to your own booking updates.");
         }
+    }
+
+    private static Object attribute(StompHeaderAccessor accessor, String name) {
+        Map<String, Object> session = accessor.getSessionAttributes();
+        return session == null ? null : session.get(name);
     }
 
     private static UUID verifiedUser(StompHeaderAccessor accessor) {

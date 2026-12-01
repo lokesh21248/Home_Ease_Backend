@@ -112,6 +112,7 @@ class FullApplicationBookingFlowPostgresTest {
         registry.add("spring.data.redis.url", () -> "redis://" + redis.getHost() + ":" + redis.getBindPort());
         registry.add("spring.kafka.bootstrap-servers", () -> "");            // blank: no Kafka broker provisioned
         registry.add("homeease.kafka.outbox.enabled", () -> "false");
+        registry.add("homeease.auth.guest-booking-enabled", () -> "true");
         registry.add("homeease.dispatch.recovery.initial-delay-ms", () -> "3600000");
     }
 
@@ -333,6 +334,253 @@ class FullApplicationBookingFlowPostgresTest {
         // the domain events of the whole journey are in the outbox (relay stays off until a broker exists)
         assertThat(count("SELECT count(*) FROM booking_event_outbox WHERE aggregate_id = ?", bookingId)).isGreaterThanOrEqualTo(4);
         assertThat(count("SELECT count(*) FROM booking_event_outbox WHERE aggregate_id = ? AND status <> 'PENDING'", bookingId)).isZero();
+    }
+
+
+    // ---- guest booking: no sign-in, no SMS ---------------------------------------------------------------------------
+
+    private record Guest(String token, UUID userId) { }
+
+    private Guest newGuest() throws Exception {
+        JsonNode body = json(mockMvc.perform(post("/api/v1/auth/guest-session")).andExpect(status().isOk()));
+        assertThat(body.get("phoneNumber").asText()).startsWith("g:");
+        return new Guest(body.get("token").asText(), UUID.fromString(body.get("userId").asText()));
+    }
+
+    private static MockHttpServletRequestBuilder as(Guest guest, MockHttpServletRequestBuilder request) {
+        return request.header("Authorization", "Bearer " + guest.token());
+    }
+
+    /** The body the customer app sends from the checkout screen for a guest. */
+    private String guestBookingBody(Fixture f, String contactPhone) throws Exception {
+        java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("serviceId", f.service().getServiceId());
+        body.put("userLat", CUSTOMER_LAT);
+        body.put("userLng", CUSTOMER_LNG);
+        body.put("paymentMethod", "COD");
+        body.put("scheduledAt", Instant.now().toString());
+        body.put("pincode", PINCODE);
+        body.put("subServices", List.of(java.util.Map.of("subServiceId", f.subService().getSubServiceId(), "quantity", 1)));
+        body.put("bookingType", "INSTANT");
+        body.put("isForFriend", false);
+        body.put("recipientName", "Asha Guest");
+        body.put("recipientPhone", contactPhone);
+        body.put("recipientAddress", "Flat 4, Madhapur");
+        return objectMapper.writeValueAsString(body);
+    }
+
+    private org.springframework.test.web.servlet.ResultActions guestBooks(Guest guest, String body, String key)
+            throws Exception {
+        return mockMvc.perform(as(guest, post("/api/v1/bookings")).header("X-Idempotency-Key", key)
+                .contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
+    private org.springframework.test.web.servlet.ResultActions bookAnonymously(String body, String key)
+            throws Exception {
+        return mockMvc.perform(post("/api/v1/guest/bookings").header("X-Idempotency-Key", key)
+                .contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
+    @Test
+    @DisplayName("Anonymous booking: required details, cash only, a random request key, and a limit per mobile number")
+    void anonymousBookingIsValidatedAndRateLimited() throws Exception {
+        Fixture f = fixture("anon-limit");
+        String good = guestBookingBody(f, "9876533333");
+        String key = UUID.randomUUID().toString();
+        bookAnonymously(good, "not-random").andExpect(status().isBadRequest());
+        bookAnonymously(good.replace("9876533333", "12345"), key).andExpect(status().isBadRequest());
+        bookAnonymously(good.replace("Asha Guest", " "), key).andExpect(status().isBadRequest());
+        bookAnonymously(good.replace("Flat 4, Madhapur", " "), key).andExpect(status().isBadRequest());
+        bookAnonymously(good.replace("\"COD\"", "\"UPI\""), key).andExpect(status().isBadRequest());
+        for (int i = 0; i < 5; i++) {
+            bookAnonymously(good, UUID.randomUUID().toString()).andExpect(status().isOk());
+        }
+        bookAnonymously(good, UUID.randomUUID().toString()).andExpect(status().isTooManyRequests());
+        assertThat(count("SELECT count(*) FROM bookings WHERE recipient_phone = ?", "9876533333")).isEqualTo(5);
+    }
+
+    @Test
+    @DisplayName("Guest: browse, book, partner accepts and travels, live location, PIN, complete - with no sign-in")
+    void guestBooksAndTheJobReachesCompleted() throws Exception {
+        Fixture f = fixture("guest-e2e");
+
+        // browsing and slot selection need no sign-in at all
+        mockMvc.perform(get("/api/v1/services")).andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/serviceability/check").param("pincode", PINCODE)).andExpect(status().isOk());
+        String tomorrow = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")).plusDays(1).toString();
+        mockMvc.perform(get("/api/v1/slots").param("serviceId", f.service().getServiceId().toString())
+                .param("pincode", PINCODE).param("date", tomorrow)).andExpect(status().isOk());
+        mockMvc.perform(post("/api/v1/slot-holds").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"serviceId\":\"" + f.service().getServiceId() + "\",\"date\":\"" + tomorrow
+                        + "\",\"slotTime\":\"10:00 - 11:00\",\"pincode\":\"" + PINCODE + "\"}"))
+                .andExpect(status().isCreated());
+
+        // booking is anonymous and answers with a credential for that booking
+        String key = UUID.randomUUID().toString();
+        JsonNode answer = json(bookAnonymously(guestBookingBody(f, "9876501234"), key).andExpect(status().isOk()));
+        JsonNode created = answer.get("booking");
+        UUID bookingId = UUID.fromString(created.get("bookingId").asText());
+        UUID guestUserId = UUID.fromString(created.get("userId").asText());
+        Guest guest = new Guest(answer.get("accessToken").asText(), guestUserId);
+        assertThat(jwtService.validateAndExtractClaims(guest.token()).get("bookingScope")).isEqualTo(bookingId.toString());
+        assertThat(created.get("status").asText()).isEqualTo("SEARCHING");
+        assertThat(created.get("userName").asText()).isEqualTo("Asha Guest");
+        assertThat(created.get("userPhone").asText()).isEqualTo("9876501234");
+
+        // double tap or lost response: same key and number give the same booking; the key alone gives nothing
+        assertThat(json(bookAnonymously(guestBookingBody(f, "9876501234"), key).andExpect(status().isOk()))
+                .path("booking").path("bookingId").asText()).isEqualTo(bookingId.toString());
+        bookAnonymously(guestBookingBody(f, "9876509876"), key).andExpect(status().isForbidden());
+        assertThat(count("SELECT count(*) FROM bookings WHERE idempotency_key = ?", key)).isEqualTo(1);
+
+        // the credential opens this booking only
+        Fixture elsewhere = fixture("guest-other");
+        UUID otherBooking = UUID.fromString(json(bookAnonymously(guestBookingBody(elsewhere, "9876502222"),
+                UUID.randomUUID().toString()).andExpect(status().isOk())).path("booking").path("bookingId").asText());
+        for (String path : List.of("/api/v1/bookings/" + otherBooking, "/api/v1/bookings/" + otherBooking + "/status",
+                "/api/v1/tracking/" + otherBooking, "/api/v1/tracking/latest/" + otherBooking,
+                "/api/v1/bookings/my-bookings", "/api/v1/user/addresses", "/api/v1/workers/me/requests")) {
+            mockMvc.perform(as(guest, get(path))).andExpect(status().isForbidden());
+        }
+        mockMvc.perform(as(guest, post("/api/v1/bookings/" + otherBooking + "/cancel"))
+                .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
+        guestBooks(guest, guestBookingBody(f, "9876501234"), UUID.randomUUID().toString()).andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/v1/bookings/" + bookingId)).andExpect(status().is4xxClientError());
+
+        // the partner is offered the job with the guest's real contact, may read it before answering, and accepts
+        JsonNode offers = json(mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/me/requests"))).andExpect(status().isOk()));
+        assertThat(offers.toString()).contains(bookingId.toString()).contains("Asha Guest").contains("9876501234");
+        mockMvc.perform(as(f.workerUser(), get("/api/v1/bookings/" + bookingId))).andExpect(status().isOk());
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/accept"))).andExpect(status().isOk());
+        assertThat(json(mockMvc.perform(as(guest, get("/api/v1/bookings/" + bookingId + "/status")))
+                .andExpect(status().isOk())).get("status").asText()).isEqualTo("ACCEPTED");
+
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/on-the-way"))).andExpect(status().isOk());
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/tracking/partner/location")).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"bookingId\":\"" + bookingId + "\",\"lat\":17.4487,\"lng\":78.3907,\"speed\":0.0,"
+                        + "\"accuracy\":5.0,\"timestamp\":" + (System.currentTimeMillis() - 2_000) + "}"))
+                .andExpect(status().isOk());
+        assertThat(json(mockMvc.perform(as(guest, get("/api/v1/tracking/latest/" + bookingId)))
+                .andExpect(status().isOk())).toString()).contains("17.448");
+        mockMvc.perform(as(guest, get("/api/v1/tracking/" + bookingId))).andExpect(status().isOk());
+
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/arrive"))).andExpect(status().isOk());
+        String pin = json(mockMvc.perform(as(guest, get("/api/v1/bookings/" + bookingId + "/service-pin")))
+                .andExpect(status().isOk())).get("pinCode").asText();
+        assertThat(pin).matches("\\d{4}");
+        // the PIN stays mandatory: no completion before it, and a wrong one is refused
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/complete")))
+                .andExpect(status().is4xxClientError());
+        String wrong = pin.equals("0000") ? "1111" : "0000";
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/verify-pin"))
+                .contentType(MediaType.APPLICATION_JSON).content("{\"pin\":\"" + wrong + "\"}"))
+                .andExpect(status().is4xxClientError());
+        assertThat(bookingStatus(bookingId)).isEqualTo("ARRIVED");
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/verify-pin"))
+                .contentType(MediaType.APPLICATION_JSON).content("{\"pin\":\"" + pin + "\"}")).andExpect(status().isOk());
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/complete"))).andExpect(status().isOk());
+        assertThat(json(mockMvc.perform(as(guest, get("/api/v1/bookings/" + bookingId + "/status")))
+                .andExpect(status().isOk())).get("status").asText()).isEqualTo("COMPLETED");
+        mockMvc.perform(as(guest, post("/api/v1/bookings/" + bookingId + "/rating"))
+                .contentType(MediaType.APPLICATION_JSON).content("{\"rating\":5}")).andExpect(status().isOk());
+    }
+
+    @Test
+    @DisplayName("Guest: no access to another booking, no partner or admin operations, no replay of another key")
+    void guestIsConfinedToTheirOwnBookings() throws Exception {
+        Fixture f = fixture("guest-iso");
+        Guest owner = newGuest();
+        Guest other = newGuest();
+        String key = UUID.randomUUID().toString();
+        UUID bookingId = UUID.fromString(json(guestBooks(owner, guestBookingBody(f, "9876505678"), key)
+                .andExpect(status().isOk())).get("bookingId").asText());
+
+        for (String path : List.of("", "/status", "/events", "/session", "/service-pin", "/pin")) {
+            int code = mockMvc.perform(as(other, get("/api/v1/bookings/" + bookingId + path))).andReturn().getResponse().getStatus();
+            assertThat(code).as("other guest GET " + path).isEqualTo(403);
+        }
+        for (String path : List.of("/api/v1/tracking/" + bookingId, "/api/v1/tracking/latest/" + bookingId,
+                "/api/v1/tracking/session/" + bookingId, "/api/tracking/" + bookingId + "/location",
+                "/api/v1/tracking/" + bookingId + "/history", "/api/v1/tracking/" + bookingId + "/route")) {
+            int code = mockMvc.perform(as(other, get(path))).andReturn().getResponse().getStatus();
+            assertThat(code).as("other guest GET " + path).isEqualTo(403);
+        }
+        mockMvc.perform(as(other, post("/api/v1/bookings/" + bookingId + "/cancel"))
+                .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
+        mockMvc.perform(as(other, post("/api/v1/bookings/" + bookingId + "/retry-matching"))).andExpect(status().isForbidden());
+        mockMvc.perform(as(other, post("/api/v1/bookings/" + bookingId + "/rating"))
+                .contentType(MediaType.APPLICATION_JSON).content("{\"rating\":1}")).andExpect(status().isForbidden());
+        // another guest replaying the key must not receive the booking
+        guestBooks(other, guestBookingBody(f, "9876509999"), key).andExpect(status().isForbidden());
+
+        // partner and admin operations stay closed to guests and to anonymous callers
+        mockMvc.perform(as(owner, post("/api/v1/bookings/" + bookingId + "/accept"))).andExpect(status().isForbidden());
+        mockMvc.perform(as(owner, post("/api/v1/bookings/" + bookingId + "/arrive"))).andExpect(status().isForbidden());
+        mockMvc.perform(as(owner, post("/api/v1/bookings/" + bookingId + "/complete"))).andExpect(status().isForbidden());
+        mockMvc.perform(as(owner, get("/api/v1/workers/me/requests"))).andExpect(status().isForbidden());
+        mockMvc.perform(as(owner, get("/api/v1/admin/bookings"))).andExpect(status().isForbidden());
+        mockMvc.perform(as(owner, post("/api/v1/tracking/partner/location")).contentType(MediaType.APPLICATION_JSON)
+                .content("{}")).andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/v1/bookings/" + bookingId)).andExpect(status().is4xxClientError());
+
+        // a signed-in customer is not let in either, and cannot claim admin through a header
+        mockMvc.perform(as(f.customer(), get("/api/v1/bookings/" + bookingId + "/events"))).andExpect(status().isForbidden());
+        int history = mockMvc.perform(as(f.customer(), get("/api/v1/bookings/" + bookingId + "/history"))
+                .header("X-User-Role", "ADMIN")).andReturn().getResponse().getStatus();
+        assertThat(history).isEqualTo(403);
+
+        // the owner can cancel their own booking
+        mockMvc.perform(as(owner, post("/api/v1/bookings/" + bookingId + "/cancel"))
+                .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isOk());
+        assertThat(bookingStatus(bookingId)).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    @DisplayName("Guest: contact details and cash payment are required, and bookings are rate limited")
+    void guestBookingIsValidatedAndRateLimited() throws Exception {
+        Fixture f = fixture("guest-limit");
+        Guest guest = newGuest();
+        String good = guestBookingBody(f, "9876511111");
+        guestBooks(guest, good.replace("9876511111", "12345"), UUID.randomUUID().toString()).andExpect(status().isBadRequest());
+        guestBooks(guest, good.replace("Asha Guest", " "), UUID.randomUUID().toString()).andExpect(status().isBadRequest());
+        guestBooks(guest, good.replace("\"COD\"", "\"UPI\""), UUID.randomUUID().toString()).andExpect(status().isBadRequest());
+        assertThat(count("SELECT count(*) FROM bookings WHERE user_id = ?", guest.userId())).isZero();
+
+        for (int i = 0; i < 5; i++) {
+            guestBooks(guest, good, UUID.randomUUID().toString()).andExpect(status().isOk());
+        }
+        guestBooks(guest, good, UUID.randomUUID().toString()).andExpect(status().isTooManyRequests());
+        // a fresh session does not reset the limit for the same contact number
+        guestBooks(newGuest(), good, UUID.randomUUID().toString()).andExpect(status().isTooManyRequests());
+    }
+
+    @Test
+    @DisplayName("Scheduled: two guests asking for the same slot at once never share a partner")
+    void concurrentScheduledBookingsDoNotDoubleBookThePartner() throws Exception {
+        Fixture f = fixture("guest-slot");
+        java.time.LocalDate day = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")).plusDays(2);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            List<java.util.concurrent.Callable<Integer>> calls = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                Guest guest = newGuest();
+                // overlapping windows in different hours: the per-hour Redis lock does not serialise these
+                String slot = i == 0 ? "10:45" : "11:00";
+                String body = guestBookingBody(f, "987652000" + i)
+                        .replace("\"bookingType\":\"INSTANT\"", "\"bookingType\":\"SCHEDULED\",\"scheduledDate\":\""
+                                + day + "\",\"timeSlot\":\"" + slot + "\"");
+                calls.add(() -> guestBooks(guest, body, UUID.randomUUID().toString()).andReturn().getResponse().getStatus());
+            }
+            for (java.util.concurrent.Future<Integer> result : pool.invokeAll(calls)) {
+                assertThat(result.get()).isEqualTo(200);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(count("SELECT count(*) FROM bookings WHERE worker_id = ? AND booking_type = 'SCHEDULED'",
+                f.worker().getWorkerId())).as("both are booked, only one gets the partner").isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM bookings WHERE service_id = ? AND booking_type = 'SCHEDULED'",
+                f.service().getServiceId())).isEqualTo(2);
     }
 
     @Test

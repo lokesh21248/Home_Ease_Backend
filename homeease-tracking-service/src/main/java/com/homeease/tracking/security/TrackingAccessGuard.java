@@ -117,8 +117,18 @@ public class TrackingAccessGuard {
     // ───────────────────────── booking participation ─────────────────────────
 
     /** REST read access: verified JWT + participant of {@code bookingId}. */
+    /** A guest's booking credential names one booking and is refused for every other. */
+    private void requireWithinScope(String authHeader, String bookingId) {
+        Map<String, Object> claims = jwt.validateAndExtractClaims(authHeader);
+        Object scope = claims == null ? null : claims.get("bookingScope");
+        if (scope != null && (bookingId == null || !scope.toString().equalsIgnoreCase(bookingId))) {
+            throw new SecurityException("This access is limited to one booking.");
+        }
+    }
+
     public Caller requireParticipant(String authHeader, String bookingId) {
         Caller caller = requireVerifiedJwt(authHeader);
+        requireWithinScope(authHeader, bookingId);
         assertParticipant(caller, bookingId);
         return caller;
     }
@@ -205,6 +215,11 @@ public class TrackingAccessGuard {
      * callers are refused. Cost is bounded by {@link #checkRoutePermit(String)}.
      */
     public String requireRouteIdentity(String authHeader, String xUserId) {
+        Map<String, Object> scoped = authHeader == null ? null : jwt.validateAndExtractClaims(authHeader);
+        if (scoped != null && scoped.get("bookingScope") != null) {
+            // the paid coordinate route proxy is for partner navigation, not for a booking credential
+            throw new SecurityException("This access is limited to one booking.");
+        }
         Map<String, Object> claims = jwt.validateAndExtractClaims(authHeader);
         if (claims != null) {
             Object raw = claims.get("userId") != null ? claims.get("userId") : claims.get("sub");

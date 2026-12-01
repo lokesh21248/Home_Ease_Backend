@@ -94,6 +94,7 @@ public class ScheduledBookingService {
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             var existing = bookingRepository.findByIdempotencyKey(idempotencyKey.trim());
             if (existing.isPresent()) {
+                IdempotentReplay.requireSameCustomer(existing.get(), userId);
                 return mapToResponse(existing.get());
             }
         }
@@ -220,6 +221,10 @@ public class ScheduledBookingService {
 
             Instant scheduledEndInstant = scheduledStartInstant.plus(Math.max(60, totalEstimatedMins), ChronoUnit.MINUTES);
             LocalTime slotEndTime = scheduledEndInstant.atZone(IST_ZONE).toLocalTime();
+
+            // One scheduled assignment at a time, held until this transaction commits: the Redis lock above is per
+            // service and area and is released before commit, so two requests could otherwise pick the same partner.
+            workerRepository.lockWorkerAcceptance("scheduled_assignment");
 
             // 7. Find available worker matching pincode/geography for this slot
             Worker assignedWorker = findBestAvailableWorkerForSlot(
@@ -431,8 +436,8 @@ public class ScheduledBookingService {
         return BookingResponse.builder()
                 .bookingId(b.getBookingId())
                 .userId(b.getUser() != null ? b.getUser().getUserId() : null)
-                .userName(b.getUser() != null ? b.getUser().getFullName() : null)
-                .userPhone(b.getUser() != null ? b.getUser().getPhoneNumber() : null)
+                .userName(b.contactName())
+                .userPhone(b.contactPhone())
                 .workerId(b.getWorker() != null ? b.getWorker().getWorkerId() : null)
                 .workerName(b.getWorker() != null && b.getWorker().getUser() != null ? b.getWorker().getUser().getFullName() : null)
                 .workerPhone(b.getWorker() != null && b.getWorker().getUser() != null ? b.getWorker().getUser().getPhoneNumber() : null)

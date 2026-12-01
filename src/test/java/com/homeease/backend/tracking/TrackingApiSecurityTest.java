@@ -79,21 +79,47 @@ class TrackingApiSecurityTest {
         verify(trackingService).stopTracking(bookingId, "ARRIVED");
     }
 
+    private MockMvc withAccessCheck(TrackingSnapshotService access) {
+        return MockMvcBuilders.standaloneSetup(new TrackingController(trackingService, mock(JwtService.class),
+                        mock(BookingRouteService.class), access, mock(DeviceStatusStore.class)))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+    }
+
     @Test
     @DisplayName("session endpoint returns 404 when service returns null")
     void sessionNotFound() throws Exception {
         when(trackingService.getSession(bookingId)).thenReturn(null);
-        mvc.perform(get("/api/v1/tracking/session/" + bookingId))
+        withAccessCheck(mock(TrackingSnapshotService.class))
+                .perform(get("/api/v1/tracking/session/" + bookingId).with(as(customerId, UserRole.CUSTOMER)))
                 .andExpect(status().isNotFound());
     }
 
     @Test
-    @DisplayName("getLatestLocation delegates to trackingService")
+    @DisplayName("getLatestLocation delegates to trackingService for a participant")
     void latestLocationDelegates() throws Exception {
         when(trackingService.getLatestLocation(bookingId)).thenReturn(null);
-        mvc.perform(get("/api/tracking/" + bookingId + "/location"))
+        withAccessCheck(mock(TrackingSnapshotService.class))
+                .perform(get("/api/tracking/" + bookingId + "/location").with(as(customerId, UserRole.CUSTOMER)))
                 .andExpect(status().isOk());
         verify(trackingService).getLatestLocation(bookingId);
+    }
+
+    @Test
+    @DisplayName("location, session and distance are refused to strangers and anonymous callers")
+    void trackingReadsAreParticipantOnly() throws Exception {
+        TrackingSnapshotService access = mock(TrackingSnapshotService.class);
+        when(access.requireParticipant(org.mockito.ArgumentMatchers.eq(bookingId),
+                org.mockito.ArgumentMatchers.any(VerifiedCaller.class)))
+                .thenThrow(new SecurityException("not a participant"));
+        MockMvc guarded = withAccessCheck(access);
+        for (String path : new String[] {"/api/tracking/" + bookingId + "/location",
+                "/api/v1/tracking/latest/" + bookingId, "/api/v1/tracking/session/" + bookingId,
+                "/api/v1/tracking/distance?bookingId=" + bookingId + "&customerLat=1&customerLng=1"}) {
+            guarded.perform(get(path).with(as(UUID.randomUUID(), UserRole.CUSTOMER))).andExpect(status().isForbidden());
+            SecurityContextHolder.clearContext();
+            guarded.perform(get(path)).andExpect(status().isUnauthorized());
+        }
+        org.mockito.Mockito.verifyNoInteractions(trackingService);
     }
 
     @Test

@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.messaging.handler.annotation.DestinationVariable;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
+import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Controller;
 
@@ -35,7 +36,8 @@ public class TrackingSocketHandler {
     @MessageMapping("/track/{bookingId}")
     public void processLocationStream(
             @DestinationVariable("bookingId") String bookingIdStr,
-            @Payload LocationUpdateRequest locationPayload) {
+            @Payload LocationUpdateRequest locationPayload,
+            SimpMessageHeaderAccessor headers) {
 
         UUID bookingId;
         try {
@@ -45,9 +47,10 @@ public class TrackingSocketHandler {
             return;
         }
 
-        UUID workerUserId = null;
-        if (locationPayload.getWorkerId() != null) {
-            try { workerUserId = UUID.fromString(locationPayload.getWorkerId().trim()); } catch (Exception ignored) {}
+        // Identity comes from the signed token presented at CONNECT, never from the message.
+        UUID workerUserId = signedInUser(headers);
+        if (workerUserId == null) {
+            return;
         }
 
         LocationUpdateResult result = trackingService.updateWorkerLocation(bookingId, workerUserId, locationPayload);
@@ -61,7 +64,8 @@ public class TrackingSocketHandler {
      * Handles coordinate payloads with embedded bookingId.
      */
     @MessageMapping("/tracking/update")
-    public void processGeneralTrackingStream(@Payload LocationUpdateRequest locationPayload) {
+    public void processGeneralTrackingStream(@Payload LocationUpdateRequest locationPayload,
+                                             SimpMessageHeaderAccessor headers) {
         if (locationPayload.getBookingId() == null || locationPayload.getBookingId().isBlank()) {
             return;
         }
@@ -73,11 +77,18 @@ public class TrackingSocketHandler {
             return;
         }
 
-        UUID workerUserId = null;
-        if (locationPayload.getWorkerId() != null) {
-            try { workerUserId = UUID.fromString(locationPayload.getWorkerId().trim()); } catch (Exception ignored) {}
+        UUID workerUserId = signedInUser(headers);
+        if (workerUserId == null) {
+            return;
         }
 
         trackingService.updateWorkerLocation(bookingId, workerUserId, locationPayload);
+    }
+
+    private static UUID signedInUser(SimpMessageHeaderAccessor headers) {
+        Object user = headers == null || headers.getSessionAttributes() == null ? null
+                : headers.getSessionAttributes()
+                        .get(com.homeease.backend.config.BookingTopicSecurityInterceptor.ATTR_USER);
+        return user instanceof UUID id ? id : null;
     }
 }

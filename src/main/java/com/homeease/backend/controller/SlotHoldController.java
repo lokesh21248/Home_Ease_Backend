@@ -1,6 +1,12 @@
 package com.homeease.backend.controller;
 
 import com.homeease.backend.dto.SlotHoldDto.*;
+import com.homeease.backend.guest.GuestBookingLimiter;
+import com.homeease.backend.guest.GuestIdentity;
+import com.homeease.backend.security.UserPrincipal;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import com.homeease.backend.service.SlotHoldService;
 import jakarta.validation.Valid;
 import org.springframework.format.annotation.DateTimeFormat;
@@ -21,6 +27,13 @@ public class SlotHoldController {
 
     public SlotHoldController(SlotHoldService slotHoldService) {
         this.slotHoldService = slotHoldService;
+    }
+
+    private GuestBookingLimiter guestLimiter;
+
+    @Autowired(required = false)
+    public void setGuestBookingLimiter(GuestBookingLimiter guestLimiter) {
+        this.guestLimiter = guestLimiter;
     }
 
     /**
@@ -44,6 +57,14 @@ public class SlotHoldController {
      */
     @PostMapping("/slot-holds")
     public ResponseEntity<HoldResponse> holdSlot(@Valid @RequestBody HoldRequest request) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        UserPrincipal signedIn = auth != null && auth.getPrincipal() instanceof UserPrincipal p ? p : null;
+        boolean unverified = signedIn == null || GuestIdentity.isCurrentCallerGuest();
+        if (unverified && guestLimiter != null) {
+            guestLimiter.checkSlotHold();
+        }
+        // The holder is whoever is calling, never an id supplied in the body.
+        request.setUserId(signedIn == null ? null : signedIn.getUserId());
         HoldResponse response = slotHoldService.holdSlot(request);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }

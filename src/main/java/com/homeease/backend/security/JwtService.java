@@ -34,7 +34,19 @@ public class JwtService {
         this.secretKey = secretKey;
     }
 
+    /** Claim naming the single booking a guest credential is good for. */
+    public static final String BOOKING_SCOPE_CLAIM = "bookingScope";
+
     public String generateToken(User user) {
+        return sign(user, Instant.now().plus(30, ChronoUnit.DAYS), Map.of());
+    }
+
+    /** A credential for one booking only; the security filter and the WebSocket rules enforce the limit. */
+    public String generateBookingToken(User guest, UUID bookingId, Instant expiresAt) {
+        return sign(guest, expiresAt, Map.of(BOOKING_SCOPE_CLAIM, bookingId.toString()));
+    }
+
+    private String sign(User user, Instant exp, Map<String, Object> extraClaims) {
         try {
             // 1. Header
             Map<String, Object> header = new LinkedHashMap<>();
@@ -44,7 +56,6 @@ public class JwtService {
 
             // 2. Payload
             Instant now = Instant.now();
-            Instant exp = now.plus(30, ChronoUnit.DAYS);
 
             Map<String, Object> claims = new LinkedHashMap<>();
             claims.put("sub", user.getUserId().toString());
@@ -54,6 +65,7 @@ public class JwtService {
             claims.put("fullName", user.getFullName() != null ? user.getFullName() : "");
             claims.put("iat", now.getEpochSecond());
             claims.put("exp", exp.getEpochSecond());
+            claims.putAll(extraClaims);
 
             String encodedPayload = base64UrlEncode(objectMapper.writeValueAsString(claims).getBytes(StandardCharsets.UTF_8));
 

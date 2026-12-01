@@ -94,10 +94,15 @@ public class BookingController {
         return com.homeease.backend.security.SecurityUtils.resolveAuthenticatedUserId(queryUserId, headerUserIdStr);
     }
 
+    private com.homeease.backend.guest.GuestBookingLimiter guestLimiter;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setGuestBookingLimiter(com.homeease.backend.guest.GuestBookingLimiter guestLimiter) {
+        this.guestLimiter = guestLimiter;
+    }
+
     private boolean isGuest() {
-        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
-        return auth != null && auth.getPrincipal() instanceof com.homeease.backend.security.UserPrincipal p
-                && p.getPhoneNumber() != null && p.getPhoneNumber().startsWith("g:");
+        return com.homeease.backend.guest.GuestIdentity.isCurrentCallerGuest();
     }
 
     private void validateGuestBooking(Object payment, String name, String phone) {
@@ -111,14 +116,42 @@ public class BookingController {
         }
     }
 
-    private void requireGuestOwner(UUID bookingId) {
+    /** Guest creation is rate limited; refused outright if the limiter is missing. */
+    private void limitGuestBooking(UUID guestId, String contactPhone, String idempotencyKey) {
         if (!isGuest()) return;
-        UUID caller = VerifiedCaller.current().userId();
-        Booking booking = bookingRepository.findById(bookingId)
-                .orElseThrow(() -> new SecurityException("Booking access denied."));
-        if (booking.getUser() == null || !caller.equals(booking.getUser().getUserId())) {
-            throw new SecurityException("Booking access denied.");
+        if (guestLimiter == null) {
+            throw new com.homeease.backend.guest.GuestLimitException(
+                    org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "GUEST_UNAVAILABLE",
+                    "Guest booking is temporarily unavailable. Please try again shortly.");
         }
+        guestLimiter.checkBooking(guestId, contactPhone, idempotencyKey);
+    }
+
+    /**
+     * Read access to one booking: its customer, its assigned partner or an admin, and (where a partner needs the job
+     * details before answering) a partner holding an offer for it. A booking id alone never grants access.
+     */
+    private Booking requireBookingAccess(UUID bookingId, boolean offeredPartnerToo) {
+        VerifiedCaller caller = VerifiedCaller.current();
+        Booking booking = bookingRepository.findById(bookingId)
+                .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
+        if (caller.isAdmin() || isCustomerOf(booking, caller.userId()) || isAssignedPartner(booking, caller.userId())) {
+            return booking;
+        }
+        if (offeredPartnerToo && assignmentService.holdsOfferFor(bookingId, caller.userId())) {
+            return booking;
+        }
+        throw new SecurityException("Booking access denied.");
+    }
+
+    private static boolean isCustomerOf(Booking booking, UUID userId) {
+        return booking.getUser() != null && userId.equals(booking.getUser().getUserId());
+    }
+
+    private static boolean isAssignedPartner(Booking booking, UUID userId) {
+        Worker worker = booking.getWorker();
+        return worker != null && (userId.equals(worker.getWorkerId())
+                || (worker.getUser() != null && userId.equals(worker.getUser().getUserId())));
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -134,6 +167,7 @@ public class BookingController {
             @Valid @RequestBody InstantBookingRequest request) {
         UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
         validateGuestBooking(request.getPaymentMethod(), request.getRecipientName(), request.getRecipientPhone());
+        limitGuestBooking(userId, request.getRecipientPhone(), idempotencyKey);
         return ResponseEntity.ok(instantBookingService.createInstantBooking(userId, request, idempotencyKey));
     }
 
@@ -146,6 +180,7 @@ public class BookingController {
             @Valid @RequestBody ScheduledBookingRequest request) {
         UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
         validateGuestBooking(request.getPaymentMethod(), request.getRecipientName(), request.getRecipientPhone());
+        limitGuestBooking(userId, request.getRecipientPhone(), idempotencyKey);
         return ResponseEntity.ok(scheduledBookingService.createScheduledBooking(userId, request, idempotencyKey));
     }
 
@@ -185,7 +220,7 @@ public class BookingController {
             @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestParam(value = "userId", required = false) UUID queryUserId) {
-        requireGuestOwner(bookingId);
+        requireBookingAccess(bookingId, true);
         BookingResponse resp = bookingStateMachine.getBookingById(bookingId);
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("bookingId", resp.getBookingId());
@@ -296,57 +331,13 @@ public class BookingController {
         UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
 
         validateGuestBooking(request.getPaymentMethod(), request.getRecipientName(), request.getRecipientPhone());
-        if (request.getBookingType() == BookingType.SCHEDULED ||
-            (request.getScheduledAt() != null && request.getScheduledAt().isAfter(java.time.Instant.now().plus(45, java.time.temporal.ChronoUnit.MINUTES)))) {
-            LocalDate date = request.getScheduledDate() != null
-                    ? request.getScheduledDate()
-                    : (request.getScheduledAt() != null
-                            ? request.getScheduledAt().atZone(WorkerAvailabilityService.IST_ZONE).toLocalDate()
-                            : LocalDate.now(WorkerAvailabilityService.IST_ZONE));
-            String timeSlot = (request.getTimeSlot() != null && !request.getTimeSlot().isBlank())
-                    ? request.getTimeSlot()
-                    : (request.getScheduledAt() != null
-                            ? request.getScheduledAt().atZone(WorkerAvailabilityService.IST_ZONE).toLocalTime().toString()
-                            : "09:00 AM");
-
-            ScheduledBookingRequest schReq = ScheduledBookingRequest.builder()
-                    .serviceId(request.getServiceId())
-                    .subServices(request.getSubServices())
-                    .addons(request.getAddons())
-                    .couponCode(request.getCouponCode())
-                    .scheduledDate(date)
-                    .timeSlot(timeSlot)
-                    .userLat(request.getUserLat())
-                    .userLng(request.getUserLng())
-                    .paymentMethod(request.getPaymentMethod())
-                    .pincode(request.getPincode())
-                    .addressId(request.getAddressId())
-                    .isForFriend(request.getIsForFriend())
-                    .recipientName(request.getRecipientName())
-                    .recipientPhone(request.getRecipientPhone())
-                    .recipientAddress(request.getRecipientAddress())
-                    .holdId(request.getHoldId())
-                    .lockToken(request.getLockToken())
-                    .build();
-            return ResponseEntity.ok(scheduledBookingService.createScheduledBooking(userId, schReq, idempotencyKey));
+        limitGuestBooking(userId, request.getRecipientPhone(), idempotencyKey);
+        if (com.homeease.backend.dto.BookingRequests.isScheduled(request)) {
+            return ResponseEntity.ok(scheduledBookingService.createScheduledBooking(userId,
+                    com.homeease.backend.dto.BookingRequests.toScheduled(request), idempotencyKey));
         }
-
-        InstantBookingRequest instReq = InstantBookingRequest.builder()
-                .serviceId(request.getServiceId())
-                .subServices(request.getSubServices())
-                .addons(request.getAddons())
-                .couponCode(request.getCouponCode())
-                .userLat(request.getUserLat())
-                .userLng(request.getUserLng())
-                .paymentMethod(request.getPaymentMethod())
-                .pincode(request.getPincode())
-                .addressId(request.getAddressId())
-                .isForFriend(request.getIsForFriend())
-                .recipientName(request.getRecipientName())
-                .recipientPhone(request.getRecipientPhone())
-                .recipientAddress(request.getRecipientAddress())
-                .build();
-        return ResponseEntity.ok(instantBookingService.createInstantBooking(userId, instReq, idempotencyKey));
+        return ResponseEntity.ok(instantBookingService.createInstantBooking(userId,
+                com.homeease.backend.dto.BookingRequests.toInstant(request), idempotencyKey));
     }
 
     @GetMapping("/bookings/my-bookings")
@@ -419,7 +410,7 @@ public class BookingController {
 
     @GetMapping("/bookings/{id}")
     public ResponseEntity<BookingResponse> getBookingById(@PathVariable("id") UUID bookingId) {
-        requireGuestOwner(bookingId);
+        requireBookingAccess(bookingId, true);
         return ResponseEntity.ok(bookingStateMachine.getBookingById(bookingId));
     }
 
@@ -428,12 +419,12 @@ public class BookingController {
             @PathVariable("id") UUID bookingId,
             @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
             @RequestHeader(value = "Authorization", required = false) String authHeader,
-            @RequestHeader(value = "X-User-Role", required = false) String userRole,
             @RequestParam(value = "page", defaultValue = "0") int page,
             @RequestParam(value = "size", defaultValue = "20") int size) {
-        UUID userId = resolveUserId(authHeader, headerUserId, null);
-        boolean isAdmin = "ADMIN".equalsIgnoreCase(userRole);
-        return ResponseEntity.ok(bookingStateMachine.getBookingHistory(bookingId, userId, isAdmin, page, size));
+        // Admin rights come from the signed token only; a client-supplied role header used to grant them.
+        VerifiedCaller caller = VerifiedCaller.current();
+        return ResponseEntity.ok(bookingStateMachine.getBookingHistory(
+                bookingId, caller.userId(), caller.isAdmin(), page, size));
     }
 
     @PatchMapping("/bookings/{id}/status")
@@ -696,6 +687,7 @@ public class BookingController {
 
     @GetMapping("/bookings/{id}/session")
     public ResponseEntity<Map<String, Object>> getServiceSession(@PathVariable("id") UUID bookingId) {
+        requireBookingAccess(bookingId, false);
         return ResponseEntity.ok(sessionService.getSessionInfo(bookingId));
     }
 
@@ -793,6 +785,7 @@ public class BookingController {
 
     @GetMapping("/bookings/{id}/events")
     public ResponseEntity<List<BookingEvent>> getBookingEvents(@PathVariable("id") UUID bookingId) {
+        requireBookingAccess(bookingId, false);
         return ResponseEntity.ok(bookingEventRepository.findByBooking_BookingIdOrderByCreatedAtAsc(bookingId));
     }
 
@@ -814,9 +807,12 @@ public class BookingController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestParam(value = "userId", required = false) UUID queryUserId,
             @Valid @RequestBody RatingRequest request) {
-        UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
+        VerifiedCaller caller = VerifiedCaller.current();
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
+        if (!caller.isAdmin() && !isCustomerOf(booking, caller.userId())) {
+            throw new SecurityException("Only the booking's customer can rate it.");
+        }
 
         com.homeease.backend.model.entity.User user = booking.getUser();
         Worker worker = booking.getWorker();

@@ -46,23 +46,81 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         this.workerRepository = workerRepository;
     }
 
-    // Restrict anonymous customer tokens to the booking workflow. OTP login remains independent.
-    private boolean guestPathAllowed(HttpServletRequest request) {
-        String path = request.getServletPath().replaceFirst("^/api(?:/v1)?", "");
+    /** Browsing that anonymous callers may already do; holding a guest token must not take it away. */
+    private static final java.util.regex.Pattern GUEST_PUBLIC_READ = java.util.regex.Pattern.compile(
+            "/(services|sub-services|categories|catalog|banners|explore|explore-services|customer/explore-services"
+                    + "|coupons|service-detail|slots|slot-holds|bookings/available-dates|bookings/available-slots"
+                    + "|bookings/time-slots|bookings/slots|booking/slots|bookings/nearby-workers|service-areas"
+                    + "|serviceability|geo|app-version|app|health)(/.*)?");
+    private static final String GUEST_ID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+    private static final String GUEST_ADDRESSES = "/(user|users|users/me|user/me)/addresses";
+
+    private static String apiPath(HttpServletRequest request) {
+        String raw = request.getServletPath();
+        if (raw == null || raw.isEmpty()) {
+            raw = request.getRequestURI().substring(request.getContextPath().length());
+        }
+        return raw.replaceFirst("^/api(?:/v1)?(?=/)", "");
+    }
+
+    /**
+     * A booking credential: public browsing, and reading, tracking, cancelling, retrying and rating that one booking.
+     * Nothing else - no other booking, no new booking, no account data.
+     */
+    static boolean bookingScopeAllows(HttpServletRequest request, String bookingId) {
+        if (!bookingId.matches(GUEST_ID)) {
+            return false;
+        }
+        String path = apiPath(request);
         String method = request.getMethod();
+        if ("OPTIONS".equals(method) || path.startsWith("/auth/")) {
+            return true;
+        }
         if ("GET".equals(method)) {
-            return path.equals("/bookings/my-bookings")
-                    || path.matches("/bookings/[0-9a-fA-F-]{36}(/(status|pin|service-pin|events|session))?")
-                    || path.startsWith("/tracking/")
-                    || path.equals("/user/addresses") || path.equals("/users/me/addresses")
-                    || path.equals("/user/me/addresses") || path.equals("/users/addresses");
+            if (GUEST_PUBLIC_READ.matcher(path).matches()) {
+                return true;
+            }
+            if (path.equals("/tracking/distance")) {
+                return bookingId.equalsIgnoreCase(request.getParameter("bookingId"));
+            }
+            String id = "(?i:" + bookingId + ")";
+            return path.matches("/bookings/" + id + "(/(status|pin|service-pin|events|session))?")
+                    || path.matches("/tracking/" + id + "(/(history|route|location))?")
+                    || path.matches("/tracking/(latest|session)/" + id);
         }
         if ("POST".equals(method)) {
-            return path.equals("/bookings") || path.equals("/bookings/instant")
-                    || path.equals("/bookings/scheduled")
-                    || path.matches("/bookings/[0-9a-fA-F-]{36}/(cancel|retry-dispatch|retry-matching|rating)");
+            return path.equals("/slot-holds") || path.equals("/coupons/validate") || path.equals("/user/fcm-token")
+                    || path.matches("/bookings/(?i:" + bookingId + ")/(cancel|retry-dispatch|retry-matching|rating)");
         }
-        return false;
+        return "DELETE".equals(method) && path.matches("/slot-holds/" + GUEST_ID);
+    }
+
+    /**
+     * Anonymous customer tokens are limited to browsing and their own booking workflow (the controllers still check
+     * that the booking belongs to the guest). OTP login is independent.
+     */
+    static boolean guestPathAllowed(HttpServletRequest request) {
+        String path = apiPath(request);
+        String method = request.getMethod();
+        if ("OPTIONS".equals(method) || path.startsWith("/auth/")) {
+            return true;
+        }
+        if (path.matches(GUEST_ADDRESSES + "(/" + GUEST_ID + ")?")) {
+            return true;
+        }
+        if ("GET".equals(method)) {
+            return GUEST_PUBLIC_READ.matcher(path).matches()
+                    || path.equals("/user/me") || path.equals("/users/me")
+                    || path.equals("/bookings/my-bookings")
+                    || path.matches("/bookings/" + GUEST_ID + "(/(status|pin|service-pin|events|session))?")
+                    || path.startsWith("/tracking/");
+        }
+        if ("POST".equals(method)) {
+            return path.equals("/bookings") || path.equals("/bookings/instant") || path.equals("/bookings/scheduled")
+                    || path.equals("/slot-holds") || path.equals("/coupons/validate") || path.equals("/user/fcm-token")
+                    || path.matches("/bookings/" + GUEST_ID + "/(cancel|retry-dispatch|retry-matching|rating)");
+        }
+        return "DELETE".equals(method) && path.matches("/slot-holds/" + GUEST_ID);
     }
 
     @Override
@@ -89,7 +147,13 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                         }
 
                         String phoneNumber = claims.get("phoneNumber") != null ? claims.get("phoneNumber").toString() : "";
-                        if (phoneNumber.startsWith("g:") && !guestPathAllowed(request)) {
+                        Object bookingScope = claims.get(JwtService.BOOKING_SCOPE_CLAIM);
+                        if (bookingScope != null) {
+                            if (!bookingScopeAllows(request, bookingScope.toString())) {
+                                response.sendError(403, "This access is limited to one booking.");
+                                return;
+                            }
+                        } else if (phoneNumber.startsWith("g:") && !guestPathAllowed(request)) {
                             response.sendError(403, "Guest sessions are limited to customer booking.");
                             return;
                         }
