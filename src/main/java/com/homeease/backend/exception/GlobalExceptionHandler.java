@@ -98,6 +98,21 @@ public class GlobalExceptionHandler {
     }
 
     /**
+     * A different worker already accepted this booking, or it is no longer open.
+     * Explicitly handle this exception before the generic RuntimeException fallback.
+     */
+    @ExceptionHandler(JobAlreadyAcceptedException.class)
+    public ResponseEntity<Map<String, Object>> handleJobAlreadyAccepted(JobAlreadyAcceptedException ex) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", Instant.now().toString());
+        body.put("status", HttpStatus.CONFLICT.value());
+        body.put("error", "JOB_ALREADY_ACCEPTED");
+        body.put("code", "JOB_ALREADY_ACCEPTED");
+        body.put("message", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
+    /**
      * The worker already holds an in-flight instant job (see WorkerAcceptanceGuard): 409 Conflict.
      */
     @ExceptionHandler(WorkerBusyException.class)
