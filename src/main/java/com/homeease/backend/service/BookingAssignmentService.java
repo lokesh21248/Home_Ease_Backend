@@ -661,11 +661,11 @@ public class BookingAssignmentService {
         Booking booking = lockBooking(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
 
-        if (booking.getStatus() != BookingStage.SEARCHING &&
-                booking.getStatus() != BookingStage.REQUESTED &&
-                booking.getStatus() != BookingStage.PENDING) {
-            throw new IllegalStateException(
-                    "Booking is no longer searching for workers. Current status: " + booking.getStatus());
+        // Idempotent replay: keep the existing worker and booking status unchanged.
+        // Only the original acceptance generates a PIN, events, tracking or notification.
+        if (WorkerAcceptIdempotency.isRepeatAcceptance(booking, workerUserId)) {
+            logger.info("Idempotent legacy accept: booking {} already belongs to worker {}", bookingId, booking.getWorker().getWorkerId());
+            return booking;
         }
 
         Worker worker = workerRepository.findByUser_UserId(workerUserId)
