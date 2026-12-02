@@ -126,13 +126,20 @@ public class InstantAcceptService {
         Booking booking = bookingRepository.findByIdForUpdate(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
 
-        // 3. Race condition gate: If another worker already won the race, reject immediately
-        if (booking.getStatus() != BookingStage.SEARCHING &&
-            booking.getStatus() != BookingStage.REQUESTED &&
-            booking.getStatus() != BookingStage.PENDING) {
-            logger.warn("Worker {} attempted to accept booking {}, but status is already {}. Rejected as JOB_TAKEN.",
-                    workerUserId, bookingId, booking.getStatus());
-            throw new JobAlreadyAcceptedException("This job has already been accepted by another partner.");
+        // Same-worker retries are idempotent and must not recreate an assignment,
+        // regenerate the PIN, send notifications, or reset progress/tracking.
+        if (WorkerAcceptIdempotency.isRepeatAcceptance(booking, workerUserId)) {
+            Worker assigned = booking.getWorker();
+            logger.info("Idempotent accept replay: booking {} already belongs to worker {}", bookingId, assigned.getWorkerId());
+            return AcceptBookingResult.builder()
+                    .success(true)
+                    .bookingId(booking.getBookingId())
+                    .workerId(assigned.getWorkerId())
+                    .workerName(assigned.getUser() != null ? assigned.getUser().getFullName() : "HomeEase Partner")
+                    .pinCode(null)
+                    .version(booking.getVersion() != null ? booking.getVersion() : 0)
+                    .message("Booking already assigned to you.")
+                    .build();
         }
 
         Worker worker = workerRepository.findByUser_UserId(workerUserId)
