@@ -7,12 +7,14 @@ import com.homeease.backend.service.InstantAcceptService.AcceptBookingResult;
 import com.homeease.backend.service.WorkerStreamService;
 import lombok.Data;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
 import java.util.UUID;
 
 @RestController
+@PreAuthorize("hasAnyRole('WORKER', 'ADMIN')")
 @RequestMapping({"/api/v1/workers/stream", "/api/workers/stream"})
 @CrossOrigin(origins = "*")
 public class WorkerStreamController {
@@ -49,9 +51,7 @@ public class WorkerStreamController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestBody WorkerPingRequest request) {
 
-        // Identity comes ONLY from the verified token. A worker id in the body or an X-User-Id header is honoured
-        // for administrators alone; for everyone else it is ignored, so one partner cannot register presence or a
-        // position for another.
+        // Resolve identity strictly from the verified SecurityContext principal; admin impersonation alone uses header/body.
         UUID workerId = SecurityUtils.resolveAuthenticatedUserId(request.getWorkerId(), headerUserId);
 
         boolean registered = workerStreamService.recordWorkerPing(
@@ -82,9 +82,7 @@ public class WorkerStreamController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestParam(value = "workerUserId", required = false) UUID queryWorkerUserId) {
 
-        // Identity comes ONLY from the verified token (an explicit target is honoured for administrators alone).
-        // The previous order trusted ?workerUserId= and X-User-Id before the token, so any signed-in caller could
-        // accept a booking as another partner.
+        // Resolve identity strictly from the verified SecurityContext principal; never trust query/header for non-admin workers.
         UUID workerUserId = SecurityUtils.resolveAuthenticatedUserId(queryWorkerUserId, headerUserId);
 
         AcceptBookingResult result = instantAcceptService.acceptBooking(bookingId, workerUserId);
