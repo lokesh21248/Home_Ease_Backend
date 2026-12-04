@@ -28,6 +28,10 @@ public class ServiceEntity {
     @Column(name = "service_id", updatable = false, nullable = false)
     private UUID serviceId;
 
+    @Version
+    @Column(name = "catalog_version", nullable = false)
+    private Long catalogVersion;
+
     @Column(name = "name", nullable = false, length = 150)
     private String name;
 

@@ -67,6 +67,9 @@ public class AdminServiceManagementDto {
     @AllArgsConstructor
     @Builder
     public static class UpsertBookableServiceRequest {
+        private Long expectedVersion;
+        @jakarta.validation.Valid
+        private List<ServiceTask> tasks;
         @NotBlank(message = "Service name is required")
         private String name;
 
@@ -105,6 +108,9 @@ public class AdminServiceManagementDto {
     @AllArgsConstructor
     @Builder
     public static class BookableServiceAdminResponse {
+        private Long version;
+        private String serviceCode;
+        private List<ServiceTask> tasks;
         private UUID serviceId;
         private String name;
         private String slug;
@@ -127,6 +133,21 @@ public class AdminServiceManagementDto {
         private Integer totalReviews;
         private Instant createdAt;
         private Instant updatedAt;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class ServiceTask {
+        private UUID featureId;
+        @NotBlank
+        @jakarta.validation.constraints.Size(max = 150)
+        private String title;
+        private String description;
+        private String iconUrl;
+        private Boolean included;
     }
 
     @Getter

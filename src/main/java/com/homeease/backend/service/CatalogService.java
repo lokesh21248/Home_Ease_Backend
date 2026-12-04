@@ -34,6 +34,8 @@ public class CatalogService {
     private final BookingRepository bookingRepository;
     private final BookingServiceItemRepository bookingServiceItemRepository;
     private final CatalogMigrationAuditRepository catalogMigrationAuditRepository;
+    @Autowired
+    private ServiceFeatureRepository serviceFeatureRepository;
 
     public CatalogService(ServiceRepository serviceRepository,
                           SubServiceRepository subServiceRepository,
@@ -364,6 +366,8 @@ public class CatalogService {
 
         ServiceEntity saved = serviceRepository.save(service);
         resolutionService.ensureAndSyncDefaultSubService(saved);
+        syncTasks(saved, req.getTasks());
+        serviceRepository.flush();
         return mapServiceToAdminResponse(saved);
     }
 
@@ -371,6 +375,10 @@ public class CatalogService {
     public BookableServiceAdminResponse updateBookableService(UUID serviceId, UpsertBookableServiceRequest req) {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        if (req.getExpectedVersion() != null && !Objects.equals(req.getExpectedVersion(), service.getCatalogVersion())) {
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,
+                    "Service was updated by another administrator. Reload before saving.");
+        }
         if (req.getBasePrice() == null || req.getBasePrice().compareTo(BigDecimal.ZERO) < 0) {
             throw new BadRequestException("Base price must be non-negative.");
         }
@@ -418,6 +426,10 @@ public class CatalogService {
         ServiceEntity saved = serviceRepository.save(service);
         // Atomically keep the single internal default sub-service aligned without altering historical booking snapshots.
         resolutionService.ensureAndSyncDefaultSubService(saved);
+        syncTasks(saved, req.getTasks());
+        // Force version increment even for task-only edits.
+        saved.setUpdatedAt(Instant.now());
+        serviceRepository.flush();
         return mapServiceToAdminResponse(saved);
     }
 
@@ -698,6 +710,42 @@ public class CatalogService {
                 .build();
     }
 
+    private void syncTasks(ServiceEntity service, List<ServiceTask> tasks) {
+        if (tasks == null) return; // legacy clients do not overwrite existing tasks
+        if (tasks.size() > 100) throw new BadRequestException("Maximum 100 service tasks.");
+        if (serviceFeatureRepository == null) throw new IllegalStateException("Service task storage unavailable.");
+        List<ServiceFeature> existing = serviceFeatureRepository.findByService_ServiceIdOrderByDisplayOrderAsc(service.getServiceId());
+        Map<UUID, ServiceFeature> byId = existing.stream().collect(Collectors.toMap(ServiceFeature::getFeatureId, f -> f));
+        Set<UUID> retained = new HashSet<>();
+        int order = 0;
+        for (ServiceTask task : tasks) {
+            if (task == null || task.getTitle() == null || task.getTitle().isBlank() || task.getTitle().trim().length() > 150)
+                throw new BadRequestException("Each task requires a title of at most 150 characters.");
+            ServiceFeature feature;
+            if (task.getFeatureId() != null) {
+                feature = byId.get(task.getFeatureId());
+                if (feature == null || !retained.add(task.getFeatureId()))
+                    throw new BadRequestException("Invalid or duplicate service task.");
+            } else {
+                feature = ServiceFeature.builder().service(service).build();
+            }
+            feature.setTitle(task.getTitle().trim());
+            feature.setDescription(task.getDescription());
+            feature.setIconUrl(task.getIconUrl());
+            feature.setIsIncluded(!Boolean.FALSE.equals(task.getIncluded()));
+            feature.setDisplayOrder(order++);
+            serviceFeatureRepository.save(feature);
+        }
+        serviceFeatureRepository.deleteAll(existing.stream().filter(f -> !retained.contains(f.getFeatureId())).toList());
+    }
+
+    private List<ServiceTask> readTasks(UUID serviceId) {
+        if (serviceFeatureRepository == null) return List.of();
+        return serviceFeatureRepository.findByService_ServiceIdOrderByDisplayOrderAsc(serviceId).stream()
+                .map(f -> ServiceTask.builder().featureId(f.getFeatureId()).title(f.getTitle())
+                        .description(f.getDescription()).iconUrl(f.getIconUrl()).included(f.getIsIncluded()).build()).toList();
+    }
+
     private BookableServiceAdminResponse mapServiceToAdminResponse(ServiceEntity service) {
         List<SubService> allSubs = subServiceRepository.findByService_ServiceId(service.getServiceId());
         BigDecimal basePrice = resolutionService.resolveEffectiveBasePrice(service);
@@ -712,6 +760,9 @@ public class CatalogService {
         }
 
         return BookableServiceAdminResponse.builder()
+                .version(service.getCatalogVersion())
+                .serviceCode(service.getServiceId() == null ? null : "HE-" + service.getServiceId())
+                .tasks(readTasks(service.getServiceId()))
                 .serviceId(service.getServiceId())
                 .name(service.getName())
                 .slug(service.getSlug())
