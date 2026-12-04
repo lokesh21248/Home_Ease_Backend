@@ -192,7 +192,7 @@ class InstantAcceptRaceConcurrencyTest {
         InstantAcceptService.AcceptBookingResult winner = successResults.get(0);
         assertTrue(winner.isSuccess());
         assertNotNull(winner.getWorkerId());
-        assertNotNull(winner.getPinCode());
+        assertFalse(winner.isAlreadyAccepted(), "the winning call is a fresh acceptance, not a retry");
         assertEquals(1, winner.getVersion());
 
         // Assert all 19 losers received the exact 'job taken' message
@@ -210,5 +210,144 @@ class InstantAcceptRaceConcurrencyTest {
         verify(assignmentRepository, times(1)).dropOtherPendingAssignments(
                 eq(bookingId), eq(winner.getWorkerId()), eq(AssignmentStatus.DROPPED), any()
         );
+    }
+
+    // ───────────────────────── idempotency, conflicts and PIN secrecy ─────────────────────────
+
+    private Booking sharedBooking(UUID bookingId, BookingStage status) {
+        final Booking shared = Booking.builder().bookingId(bookingId).status(status).version(0).build();
+        lenient().when(bookingRepository.findByIdForUpdate(bookingId)).thenAnswer(inv -> {
+            synchronized (shared) {
+                return Optional.of(Booking.builder()
+                        .bookingId(shared.getBookingId()).status(shared.getStatus()).worker(shared.getWorker())
+                        .version(shared.getVersion()).pinCode(shared.getPinCode()).build());
+            }
+        });
+        lenient().when(bookingRepository.save(any(Booking.class))).thenAnswer(inv -> {
+            Booking b = inv.getArgument(0);
+            synchronized (shared) {
+                shared.setStatus(b.getStatus());
+                shared.setWorker(b.getWorker());
+                shared.setVersion(b.getVersion());
+                shared.setPinCode(b.getPinCode());
+                return shared;
+            }
+        });
+        return shared;
+    }
+
+    private Worker partner(String name) {
+        UUID userId = UUID.randomUUID();
+        User user = User.builder().userId(userId).fullName(name).phoneNumber("+919876500000").build();
+        Worker worker = Worker.builder().workerId(UUID.randomUUID()).user(user).isOnline(true).isVerified(true).build();
+        lenient().when(workerRepository.findByUser_UserId(userId)).thenReturn(Optional.of(worker));
+        return worker;
+    }
+
+    private void releaseAdvisoryLock() {
+        while (postgresAdvisoryLock.isHeldByCurrentThread()) {
+            postgresAdvisoryLock.unlock();
+        }
+    }
+
+    @Test
+    @DisplayName("The same partner accepting again (double tap / retried request) gets the existing assignment and nothing new is created")
+    void sameWorkerRetry_isIdempotent() {
+        UUID bookingId = UUID.randomUUID();
+        Booking shared = sharedBooking(bookingId, BookingStage.SEARCHING);
+        Worker w = partner("Asha");
+        UUID userId = w.getUser().getUserId();
+        try {
+            InstantAcceptService.AcceptBookingResult first = acceptService.acceptBooking(bookingId, userId);
+            assertTrue(first.isSuccess());
+            assertFalse(first.isAlreadyAccepted());
+            String pinAfterFirst = shared.getPinCode();
+            int versionAfterFirst = shared.getVersion();
+
+            clearInvocations(bookingRepository, domainEventService, assignmentRepository, messagingTemplate,
+                    fcmNotificationService, valueOperations);
+            InstantAcceptService.AcceptBookingResult second = acceptService.acceptBooking(bookingId, userId);
+
+            assertTrue(second.isSuccess());
+            assertTrue(second.isAlreadyAccepted(), "a retry is reported as such");
+            assertEquals(first.getWorkerId(), second.getWorkerId());
+            assertEquals(versionAfterFirst, shared.getVersion(), "no version bump on a retry");
+            assertEquals(pinAfterFirst, shared.getPinCode(), "no second PIN is generated");
+            verify(bookingRepository, never()).save(any(Booking.class));
+            verifyNoInteractions(domainEventService, assignmentRepository, messagingTemplate, fcmNotificationService);
+            verify(valueOperations, never()).set(anyString(), anyString(), any(java.time.Duration.class));
+            assertEquals(BookingStage.ACCEPTED, shared.getStatus());
+        } finally {
+            releaseAdvisoryLock();
+        }
+    }
+
+    @Test
+    @DisplayName("A different partner trying to accept an already-assigned booking is refused with the 409 'job taken' exception")
+    void otherWorkerAfterAssignment_isRefused() {
+        UUID bookingId = UUID.randomUUID();
+        sharedBooking(bookingId, BookingStage.SEARCHING);
+        Worker first = partner("Asha");
+        Worker second = partner("Ravi");
+        try {
+            acceptService.acceptBooking(bookingId, first.getUser().getUserId());
+            assertThrows(JobAlreadyAcceptedException.class,
+                    () -> acceptService.acceptBooking(bookingId, second.getUser().getUserId()));
+            // and an assignment further along (travelling, arrived, in progress) is still held by the first partner
+        } finally {
+            releaseAdvisoryLock();
+        }
+    }
+
+    @Test
+    @DisplayName("A cancelled or expired booking cannot be accepted: 409 'no longer available', not a generic 400")
+    void cancelledBooking_isNoLongerAvailable() {
+        for (BookingStage dead : new BookingStage[] {BookingStage.CANCELLED, BookingStage.EXPIRED, BookingStage.COMPLETED}) {
+            UUID bookingId = UUID.randomUUID();
+            sharedBooking(bookingId, dead);
+            Worker w = partner("Asha");
+            try {
+                assertThrows(com.homeease.backend.exception.BookingNoLongerAvailableException.class,
+                        () -> acceptService.acceptBooking(bookingId, w.getUser().getUserId()), "status " + dead);
+            } finally {
+                releaseAdvisoryLock();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("The customer's start PIN is never returned to the partner, broadcast on a shared topic or cached in Redis")
+    @SuppressWarnings("unchecked")
+    void acceptance_neverCarriesThePin() throws Exception {
+        UUID bookingId = UUID.randomUUID();
+        Booking shared = sharedBooking(bookingId, BookingStage.SEARCHING);
+        Worker w = partner("Asha");
+        try {
+            InstantAcceptService.AcceptBookingResult result = acceptService.acceptBooking(bookingId, w.getUser().getUserId());
+
+            // 1. the response object the worker app receives has no PIN member at all
+            for (java.lang.reflect.Method m : InstantAcceptService.AcceptBookingResult.class.getMethods()) {
+                assertFalse(m.getName().toLowerCase().contains("pin"), "result exposes " + m.getName());
+            }
+            String json = new ObjectMapper().writeValueAsString(result);
+            assertFalse(json.toLowerCase().contains("pin"), "serialised result: " + json);
+
+            // 2. no WebSocket payload carries it
+            org.mockito.ArgumentCaptor<Object> payloads = org.mockito.ArgumentCaptor.forClass(Object.class);
+            verify(messagingTemplate, atLeast(0)).convertAndSend(anyString(), payloads.capture());
+            for (Object p : payloads.getAllValues()) {
+                if (p instanceof Map<?, ?> map) {
+                    assertFalse(map.containsKey("pinCode"), "WebSocket payload leaked the PIN: " + map);
+                }
+            }
+
+            // 3. the Redis tracking assignment has no PIN
+            org.mockito.ArgumentCaptor<String> cached = org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(valueOperations).set(eq("tracking:assignment:" + bookingId), cached.capture(), any(java.time.Duration.class));
+            assertFalse(cached.getValue().toLowerCase().contains("pin"), "Redis assignment: " + cached.getValue());
+            assertEquals(BookingStage.ACCEPTED, shared.getStatus());
+        } finally {
+            releaseAdvisoryLock();
+        }
     }
 }

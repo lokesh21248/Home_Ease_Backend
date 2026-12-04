@@ -1,6 +1,7 @@
 package com.homeease.backend.dto;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.homeease.backend.service.WorkerEligibility;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import lombok.*;
@@ -30,6 +31,7 @@ public class WorkerDto {
         private String aadhaarDocUrl;
         private String bankAccountNo;
         private String bankIfsc;
+        private List<String> serviceIds;
         private List<String> subServiceIds;
         private String avatarUrl;
         private String gender;
@@ -127,6 +129,10 @@ public class WorkerDto {
         private Double rating;
         private Integer jobsCompleted;
         private String workingPincodes;
+        /** Backend verdict: may this partner receive bookings (verified, services, pincodes, usable location)? */
+        private Boolean dispatchEligible;
+        /** What is still missing, each {code, message}. Empty when eligible. */
+        private List<WorkerEligibility.Requirement> missingRequirements;
     }
 
     @Getter

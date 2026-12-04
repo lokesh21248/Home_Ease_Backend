@@ -3,6 +3,7 @@ package com.homeease.backend.service;
 import com.homeease.backend.dto.WorkerDto.*;
 import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.exception.UserNotFoundException;
+import com.homeease.backend.exception.WorkerNotEligibleException;
 import com.homeease.backend.model.entity.*;
 import com.homeease.backend.model.enums.TransactionState;
 import com.homeease.backend.model.enums.UserRole;
@@ -32,8 +33,18 @@ public class WorkerService {
     private final RedisTemplate<String, String> redisTemplate;
     private final WorkerPresenceService presenceService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceRepository serviceRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceDefaultResolutionService resolutionService;
+
     @Value("${homeease.worker.auto-verify:false}")
     private boolean autoVerifyWorker;
+
+    /** How recent a stored location must be to count as "valid GPS" when no fresh fix accompanies the request. */
+    @Value("${homeease.worker.eligibility.location-max-age-seconds:120}")
+    private long locationMaxAgeSeconds = 120;
 
     public WorkerService(WorkerRepository workerRepository,
                          UserRepository userRepository,
@@ -122,34 +133,16 @@ public class WorkerService {
 
         worker = workerRepository.save(worker);
 
-        // Link Sub-Services
-        if (request.getSubServiceIds() != null && !request.getSubServiceIds().isEmpty()) {
-            try {
-                workerServiceLinkRepository.deleteByWorkerId(worker.getWorkerId());
-                for (String subServiceIdStr : request.getSubServiceIds()) {
-                    if (subServiceIdStr == null || subServiceIdStr.isBlank()) continue;
-                    try {
-                        UUID subServiceId = UUID.fromString(subServiceIdStr.trim());
-                        SubService subService = subServiceRepository.findById(subServiceId).orElse(null);
-                        if (subService != null) {
-                            WorkerServiceId linkId = WorkerServiceId.builder()
-                                    .workerId(worker.getWorkerId())
-                                    .subServiceId(subServiceId)
-                                    .build();
-                            WorkerServiceLink link = WorkerServiceLink.builder()
-                                    .id(linkId)
-                                    .worker(worker)
-                                    .subService(subService)
-                                    .build();
-                            workerServiceLinkRepository.save(link);
-                        }
-                    } catch (IllegalArgumentException e) {
-                        logger.warn("Invalid subServiceId format passed to KYC registration: {}", subServiceIdStr);
-                    }
-                }
-            } catch (Exception e) {
-                logger.warn("Failed to link sub-services during KYC registration: {}", e.getMessage());
-            }
+        // Link canonical services (preferred) or legacy sub-services
+        List<String> combinedIds = new ArrayList<>();
+        if (request.getServiceIds() != null) {
+            combinedIds.addAll(request.getServiceIds());
+        }
+        if (request.getSubServiceIds() != null) {
+            combinedIds.addAll(request.getSubServiceIds());
+        }
+        if (!combinedIds.isEmpty()) {
+            linkWorkerServicesInternal(worker, combinedIds);
         }
 
         return KycSubmissionResponse.builder()
@@ -212,16 +205,18 @@ public class WorkerService {
                 .or(() -> workerRepository.findById(userId))
                 .orElseThrow(() -> new ResourceNotFoundException("Worker profile not found. Please complete KYC registration."));
 
-        if (!Boolean.TRUE.equals(worker.getIsVerified())) {
-            if (autoVerifyWorker) {
-                worker.setIsVerified(true);
-            } else {
-                throw new RuntimeException("Worker KYC account is pending verification by governance admin.");
-            }
+        if (!Boolean.TRUE.equals(worker.getIsVerified()) && autoVerifyWorker) {
+            worker.setIsVerified(true);
         }
 
-        if (worker.getBlockedUntil() != null && worker.getBlockedUntil().isAfter(Instant.now())) {
-            throw new RuntimeException("Account is temporarily blocked until " + worker.getBlockedUntil() + " due to job rejection penalty.");
+        // Going ONLINE is the backend's decision, never the app's: refuse with the exact list of what is missing
+        // (verification, services, working PIN codes, a usable location, a pause on the account). The partner stays
+        // offline. Going offline is always allowed.
+        if (Boolean.TRUE.equals(isOnline)) {
+            WorkerEligibility eligibility = evaluateEligibility(worker, WorkerPresenceService.isUsableCoordinate(lat, lng));
+            if (!eligibility.eligible()) {
+                throw new WorkerNotEligibleException(eligibility);
+            }
         }
 
         worker.setIsOnline(isOnline);
@@ -266,6 +261,91 @@ public class WorkerService {
         }
 
         return mapToProfileResponse(worker);
+    }
+
+    /** Can this partner receive bookings right now? The one place that decides. */
+    public WorkerEligibility evaluateEligibility(Worker worker, boolean freshFixSupplied) {
+        boolean hasServices = false;
+        if (worker != null && worker.getWorkerId() != null) {
+            try {
+                hasServices = !workerServiceLinkRepository.findById_WorkerId(worker.getWorkerId()).isEmpty();
+            } catch (Exception e) {
+                logger.warn("Could not load services for eligibility of worker {}: {}", worker.getWorkerId(), e.getMessage());
+            }
+        }
+        return evaluateEligibility(worker, hasServices, freshFixSupplied);
+    }
+
+    WorkerEligibility evaluateEligibility(Worker worker, boolean hasServices, boolean freshFixSupplied) {
+        Instant now = Instant.now();
+        boolean hasUsableStoredLocation = worker != null
+                && WorkerPresenceService.isUsableCoordinate(worker.getCurrentLat(), worker.getCurrentLng());
+        boolean storedLocationFresh = hasUsableStoredLocation
+                && worker.getLastLocationUpdatedAt() != null
+                && worker.getLastLocationUpdatedAt().isAfter(now.minusSeconds(locationMaxAgeSeconds));
+        // WORKER_PRESENCE_ENFORCE=false is the legacy mode in which a stored position is enough.
+        boolean legacyStoredLocationAccepted = !presenceService.isEnforced() && hasUsableStoredLocation;
+        return WorkerEligibility.evaluate(worker, hasServices,
+                freshFixSupplied || storedLocationFresh || legacyStoredLocationAccepted, now);
+    }
+
+    /**
+     * Read-only status for the partner app: whether the backend considers this partner able to receive bookings,
+     * what is missing, and whether a live presence heartbeat exists in Redis (with its remaining time).
+     */
+    @Transactional(readOnly = true)
+    public Map<String, Object> getEligibilityStatus(UUID userId) {
+        Worker worker = workerRepository.findByUser_UserId(userId)
+                .or(() -> workerRepository.findById(userId))
+                .orElse(null);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (worker == null) {
+            WorkerEligibility none = WorkerEligibility.evaluate(null, false, false, Instant.now());
+            out.put("state", "INELIGIBLE");
+            out.put("online", false);
+            out.put("eligible", false);
+            out.put("readyForBookings", false);
+            out.put("missingRequirements", none.missing());
+            out.put("presence", Map.of("checked", false));
+            return out;
+        }
+
+        WorkerEligibility eligibility = evaluateEligibility(worker, false);
+        boolean online = Boolean.TRUE.equals(worker.getIsOnline());
+
+        Map<String, Object> presence = new LinkedHashMap<>();
+        boolean heartbeatAlive = false;
+        try {
+            heartbeatAlive = presenceService.isAlive(worker.getWorkerId());
+            presence.put("checked", true);
+            presence.put("alive", heartbeatAlive);
+            Long ttl = presenceService.heartbeatRemainingSeconds(worker.getWorkerId());
+            if (ttl != null) presence.put("ttlSeconds", ttl);
+        } catch (Exception redisUnavailable) {
+            presence.put("checked", false);
+            logger.warn("Presence check unavailable for worker {}: {}", worker.getWorkerId(), redisUnavailable.getClass().getSimpleName());
+        }
+
+        // OFFLINE: not receiving. INELIGIBLE: wants to work but something is missing. ONLINE_NOT_READY: eligible and
+        // online but no live heartbeat yet (location pings have not arrived). ONLINE_READY: dispatchable now.
+        String state;
+        if (!online) {
+            state = eligibility.eligible() ? "OFFLINE" : "INELIGIBLE";
+        } else if (!eligibility.eligible()) {
+            state = "INELIGIBLE";
+        } else if (!presenceService.isEnforced() || heartbeatAlive) {
+            state = "ONLINE_READY";
+        } else {
+            state = "ONLINE_NOT_READY";
+        }
+        out.put("state", state);
+        out.put("online", online);
+        out.put("eligible", eligibility.eligible());
+        out.put("readyForBookings", "ONLINE_READY".equals(state));
+        out.put("missingRequirements", eligibility.missing());
+        out.put("presence", presence);
+        return out;
     }
 
     /**
@@ -315,41 +395,113 @@ public class WorkerService {
         }
 
         if (serviceOrSubServiceIds != null && !serviceOrSubServiceIds.isEmpty()) {
-            workerServiceLinkRepository.deleteByWorkerId(worker.getWorkerId());
-            Set<UUID> subServiceIdsToLink = new LinkedHashSet<>();
-            for (String idStr : serviceOrSubServiceIds) {
-                if (idStr == null || idStr.isBlank()) continue;
-                try {
-                    UUID id = UUID.fromString(idStr.trim());
-                    if (subServiceRepository.existsById(id)) {
-                        subServiceIdsToLink.add(id);
-                    } else {
-                        List<SubService> subServices = subServiceRepository.findByService_ServiceIdAndIsActiveTrue(id);
-                        for (SubService ss : subServices) {
-                            subServiceIdsToLink.add(ss.getSubServiceId());
-                        }
-                    }
-                } catch (Exception ex) {
-                    logger.warn("Could not parse service/sub-service ID during skill link: {}", idStr);
-                }
-            }
-            for (UUID ssId : subServiceIdsToLink) {
-                SubService ss = subServiceRepository.findById(ssId).orElse(null);
-                if (ss != null) {
-                    WorkerServiceId linkId = WorkerServiceId.builder()
-                            .workerId(worker.getWorkerId())
-                            .subServiceId(ssId)
-                            .build();
-                    WorkerServiceLink link = WorkerServiceLink.builder()
-                            .id(linkId)
-                            .worker(worker)
-                            .subService(ss)
-                            .build();
-                    workerServiceLinkRepository.save(link);
-                }
-            }
+            linkWorkerServicesInternal(worker, serviceOrSubServiceIds);
         }
         return mapToProfileResponse(worker);
+    }
+
+    private void linkWorkerServicesInternal(Worker worker, List<String> serviceOrSubServiceIds) {
+        workerServiceLinkRepository.deleteByWorkerId(worker.getWorkerId());
+        Set<SubService> resolvedSubs = new LinkedHashSet<>();
+
+        for (String idStr : serviceOrSubServiceIds) {
+            if (idStr == null || idStr.isBlank()) continue;
+            UUID id;
+            try {
+                id = UUID.fromString(idStr.trim());
+            } catch (IllegalArgumentException ex) {
+                logger.warn("Could not parse service/sub-service UUID during skill link: {}", idStr);
+                continue;
+            }
+
+            // 1. Direct SubService UUID (preserves legacy callers & existing unit test mocks)
+            Optional<SubService> directSub = subServiceRepository.findById(id);
+            if (directSub.isPresent()) {
+                resolvedSubs.add(directSub.get());
+                continue;
+            }
+
+            // 2. Canonical Service UUID -> resolve deterministic default internal sub-service
+            ServiceEntity serviceEntity = serviceRepository != null ? serviceRepository.findById(id).orElse(null) : null;
+            if (serviceEntity != null) {
+                if (resolutionService != null) {
+                    try {
+                        resolvedSubs.add(resolutionService.resolveDefaultSubService(serviceEntity));
+                        continue;
+                    } catch (Exception ex) {
+                        logger.warn("Default resolution fallback for service {}: {}", id, ex.getMessage());
+                    }
+                }
+                if (serviceEntity.getDefaultSubServiceId() != null) {
+                    Optional<SubService> defSub = subServiceRepository.findById(serviceEntity.getDefaultSubServiceId());
+                    if (defSub.isPresent()) {
+                        resolvedSubs.add(defSub.get());
+                        continue;
+                    }
+                }
+            }
+
+            Optional<SubService> flagDefault = subServiceRepository.findByService_ServiceIdAndIsDefaultTrue(id);
+            if (flagDefault.isPresent()) {
+                resolvedSubs.add(flagDefault.get());
+                continue;
+            }
+            List<SubService> orderedSubs = subServiceRepository.findByService_ServiceIdOrderByIsDefaultDescIsActiveDescCreatedAtAsc(id);
+            if (!orderedSubs.isEmpty()) {
+                resolvedSubs.add(orderedSubs.get(0));
+                continue;
+            }
+            List<SubService> activeSubs = subServiceRepository.findByService_ServiceIdAndIsActiveTrue(id);
+            if (!activeSubs.isEmpty()) {
+                resolvedSubs.add(activeSubs.get(0));
+            }
+        }
+
+        Set<UUID> savedSubIds = new HashSet<>();
+        for (SubService ss : resolvedSubs) {
+            if (ss != null && ss.getSubServiceId() != null && savedSubIds.add(ss.getSubServiceId())) {
+                WorkerServiceId linkId = WorkerServiceId.builder()
+                        .workerId(worker.getWorkerId())
+                        .subServiceId(ss.getSubServiceId())
+                        .build();
+                WorkerServiceLink link = WorkerServiceLink.builder()
+                        .id(linkId)
+                        .worker(worker)
+                        .subService(ss)
+                        .build();
+                workerServiceLinkRepository.save(link);
+            }
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public WorkerServicesResponse getWorkerServices(UUID userId) {
+        Worker worker = workerRepository.findByUser_UserId(userId)
+                .or(() -> workerRepository.findById(userId))
+                .orElseThrow(() -> new UserNotFoundException("USER_NOT_FOUND: Worker not found for user ID: " + userId));
+
+        Map<UUID, String> servicesMap = new LinkedHashMap<>();
+        Map<UUID, String> subServicesMap = new LinkedHashMap<>();
+
+        List<WorkerServiceLink> links = workerServiceLinkRepository.findById_WorkerId(worker.getWorkerId());
+        for (WorkerServiceLink link : links) {
+            SubService ss = link.getSubService();
+            if (ss == null) continue;
+            if (ss.getSubServiceId() != null) {
+                subServicesMap.putIfAbsent(ss.getSubServiceId(), ss.getName());
+            }
+            if (ss.getService() != null && ss.getService().getServiceId() != null) {
+                servicesMap.putIfAbsent(ss.getService().getServiceId(), ss.getService().getName());
+            }
+        }
+
+        return WorkerServicesResponse.builder()
+                .workerId(worker.getWorkerId())
+                .serviceIds(new ArrayList<>(servicesMap.keySet()))
+                .serviceNames(new ArrayList<>(servicesMap.values()))
+                .subServiceIds(new ArrayList<>(subServicesMap.keySet()))
+                .subServiceNames(new ArrayList<>(subServicesMap.values()))
+                .build();
     }
 
     // Deliberately NOT @Transactional (see WorkerStreamService.recordWorkerPing): the Redis presence call below must not
@@ -460,7 +612,12 @@ public class WorkerService {
             }
         }
 
+        // The backend's verdict travels with the profile so the app never has to infer it from cached fields.
+        WorkerEligibility eligibility = evaluateEligibility(worker, !subServiceIds.isEmpty(), false);
+
         return WorkerProfileResponse.builder()
+                .dispatchEligible(eligibility.eligible())
+                .missingRequirements(eligibility.missing())
                 .workerId(worker.getWorkerId())
                 .userId(u != null ? u.getUserId() : null)
                 .user(userMap)

@@ -27,6 +27,7 @@ public class ExploreServiceDto {
         private String description;
 
         private UUID categoryId;
+        private UUID canonicalServiceId;
 
         @NotBlank(message = "Service image URL is required")
         private String imageUrl;
@@ -61,6 +62,7 @@ public class ExploreServiceDto {
         private String slug;
         private String description;
         private UUID categoryId;
+        private UUID canonicalServiceId;
         private String categoryName;
         private String imageUrl;
         private BigDecimal price;

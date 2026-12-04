@@ -31,6 +31,11 @@ public class ServiceAddon {
     @JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
     private SubService subService;
 
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "service_id")
+    @JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
+    private ServiceEntity service;
+
     @Column(name = "name", nullable = false, length = 100)
     private String name;
 

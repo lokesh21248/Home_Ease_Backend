@@ -54,8 +54,10 @@ public class BookingDto {
     public static class CreateBookingRequest {
         @NotNull(message = "Service ID is required")
         private UUID serviceId;
-        @NotNull(message = "Sub-services list cannot be empty")
         private List<SubServiceRequestItem> subServices;
+        private Integer quantity;
+        private UUID durationId;
+        private UUID packageId;
         private List<AddonRequestItem> addons;
         private String couponCode;
 
@@ -101,8 +103,10 @@ public class BookingDto {
     public static class InstantBookingRequest {
         @NotNull(message = "Service ID is required")
         private UUID serviceId;
-        @NotNull(message = "Sub-services list cannot be empty")
         private List<SubServiceRequestItem> subServices;
+        private Integer quantity;
+        private UUID durationId;
+        private UUID packageId;
         private List<AddonRequestItem> addons;
         private String couponCode;
 
@@ -133,8 +137,10 @@ public class BookingDto {
     public static class ScheduledBookingRequest {
         @NotNull(message = "Service ID is required")
         private UUID serviceId;
-        @NotNull(message = "Sub-services list cannot be empty")
         private List<SubServiceRequestItem> subServices;
+        private Integer quantity;
+        private UUID durationId;
+        private UUID packageId;
         private List<AddonRequestItem> addons;
         private String couponCode;
 

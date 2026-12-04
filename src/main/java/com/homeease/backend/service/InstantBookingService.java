@@ -78,6 +78,23 @@ public class InstantBookingService {
         this.geoService = geoService;
     }
 
+    @Autowired(required = false)
+    private ServiceDurationRepository durationRepository;
+
+    @Autowired(required = false)
+    private ServicePackageRepository packageRepository;
+
+    @Autowired(required = false)
+    private ServiceDefaultResolutionService resolutionService;
+
+    private ServiceDefaultResolutionService resolution() {
+        if (resolutionService == null) {
+            resolutionService = new ServiceDefaultResolutionService(
+                    serviceRepository, subServiceRepository, durationRepository, packageRepository, addonRepository, couponRepository);
+        }
+        return resolutionService;
+    }
+
     /**
      * Used to open the booking transaction explicitly. Optional so unit tests that
      * build the service by hand still work.
@@ -259,55 +276,22 @@ public class InstantBookingService {
 
         Point userLocation = geometryFactory.createPoint(new Coordinate(resolvedLng, resolvedLat));
 
-        // 6. Calculate Price and Estimated Service Duration
-        BigDecimal baseAmount = BigDecimal.ZERO;
-        int totalEstimatedMins = 0;
-        UUID firstSubServiceId = null;
-
-        for (SubServiceRequestItem item : request.getSubServices()) {
-            SubService sub = subServiceRepository.findById(item.getSubServiceId())
-                    .orElseThrow(
-                            () -> new ResourceNotFoundException("Sub-service not found: " + item.getSubServiceId()));
-            if (firstSubServiceId == null) {
-                firstSubServiceId = sub.getSubServiceId();
-            }
-            baseAmount = baseAmount.add(sub.getBasePrice().multiply(BigDecimal.valueOf(item.getQuantity())));
-            totalEstimatedMins += sub.getEstimatedMins() * item.getQuantity();
-        }
-
-        BigDecimal addonAmount = BigDecimal.ZERO;
-        if (request.getAddons() != null) {
-            for (AddonRequestItem add : request.getAddons()) {
-                ServiceAddon addon = addonRepository.findById(add.getAddonId())
-                        .orElseThrow(() -> new ResourceNotFoundException("Addon not found: " + add.getAddonId()));
-                addonAmount = addonAmount.add(addon.getPrice().multiply(BigDecimal.valueOf(add.getQuantity())));
-            }
-        }
-
-        baseAmount = baseAmount.add(addonAmount);
-        BigDecimal discountAmount = BigDecimal.ZERO;
-        Coupon coupon = null;
-
-        if (request.getCouponCode() != null && !request.getCouponCode().isBlank()) {
-            var couponOpt = couponRepository.findByCodeAndIsActiveTrue(request.getCouponCode().trim().toUpperCase());
-            if (couponOpt.isPresent()) {
-                coupon = couponOpt.get();
-                if (coupon.getDiscountType() == DiscountModel.PERCENTAGE) {
-                    discountAmount = baseAmount.multiply(coupon.getDiscountVal()).divide(BigDecimal.valueOf(100));
-                    if (coupon.getMaxDiscountAmount() != null
-                            && discountAmount.compareTo(coupon.getMaxDiscountAmount()) > 0) {
-                        discountAmount = coupon.getMaxDiscountAmount();
-                    }
-                } else {
-                    discountAmount = coupon.getDiscountVal();
-                }
-            }
-        }
-
-        BigDecimal totalAmount = baseAmount.subtract(discountAmount);
-        if (totalAmount.compareTo(BigDecimal.ZERO) < 0) {
-            totalAmount = BigDecimal.ZERO;
-        }
+        // 6. Validate Service Availability & Resolve Canonical Line Items + Pricing
+        ServiceDefaultResolutionService.ResolvedBookingPricing pricing = resolution().resolveLineItemsAndPrice(
+                service,
+                BookingType.INSTANT,
+                request.getSubServices(),
+                request.getQuantity(),
+                request.getDurationId(),
+                request.getPackageId(),
+                request.getAddons(),
+                request.getCouponCode());
+        UUID firstSubServiceId = pricing.firstSubServiceId();
+        int totalEstimatedMins = pricing.totalEstimatedMins();
+        BigDecimal baseAmount = pricing.baseAmount();
+        BigDecimal discountAmount = pricing.discountAmount();
+        BigDecimal totalAmount = pricing.totalAmount();
+        Coupon coupon = pricing.appliedCoupon();
 
         // Instant booking schedules immediately
         Instant now = Instant.now();
@@ -351,33 +335,26 @@ public class InstantBookingService {
                 booking.getBookingId(), resolvedPincode, request.getServiceId());
 
         // Save Line Items
-        for (SubServiceRequestItem item : request.getSubServices()) {
-            SubService sub = subServiceRepository.findById(item.getSubServiceId()).orElse(null);
-            if (sub != null) {
-                BookingServiceItem bsi = BookingServiceItem.builder()
-                        .booking(booking)
-                        .subService(sub)
-                        .quantity(item.getQuantity())
-                        .unitPrice(sub.getBasePrice())
-                        .isAdditional(false)
-                        .build();
-                bookingServiceItemRepository.save(bsi);
-            }
+        for (var item : pricing.items()) {
+            BookingServiceItem bsi = BookingServiceItem.builder()
+                    .booking(booking)
+                    .service(service)
+                    .subService(item.subService())
+                    .quantity(item.quantity())
+                    .unitPrice(item.unitPrice())
+                    .isAdditional(false)
+                    .build();
+            bookingServiceItemRepository.save(bsi);
         }
 
-        if (request.getAddons() != null) {
-            for (AddonRequestItem add : request.getAddons()) {
-                ServiceAddon addon = addonRepository.findById(add.getAddonId()).orElse(null);
-                if (addon != null) {
-                    BookingAddonItem bai = BookingAddonItem.builder()
-                            .booking(booking)
-                            .addon(addon)
-                            .quantity(add.getQuantity())
-                            .unitPrice(addon.getPrice())
-                            .build();
-                    bookingAddonItemRepository.save(bai);
-                }
-            }
+        for (var add : pricing.addons()) {
+            BookingAddonItem bai = BookingAddonItem.builder()
+                    .booking(booking)
+                    .addon(add.addon())
+                    .quantity(add.quantity())
+                    .unitPrice(add.unitPrice())
+                    .build();
+            bookingAddonItemRepository.save(bai);
         }
 
         // Record domain event

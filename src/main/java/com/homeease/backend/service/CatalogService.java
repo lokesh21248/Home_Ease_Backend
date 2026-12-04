@@ -1,19 +1,24 @@
 package com.homeease.backend.service;
 
 import com.homeease.backend.dto.AdminDto.*;
+import com.homeease.backend.dto.AdminServiceManagementDto.*;
 import com.homeease.backend.dto.CatalogDto.*;
+import com.homeease.backend.exception.BadRequestException;
+import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.*;
 import com.homeease.backend.model.enums.DiscountModel;
+import com.homeease.backend.model.enums.PricingModel;
 import com.homeease.backend.repository.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
-import java.util.List;
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 import java.util.stream.Collectors;
 
 @Service
@@ -25,6 +30,10 @@ public class CatalogService {
     private final WorkerServiceLinkRepository workerServiceLinkRepository;
     private final CouponRepository couponRepository;
     private final BannerRepository bannerRepository;
+    private final ServiceDefaultResolutionService resolutionService;
+    private final BookingRepository bookingRepository;
+    private final BookingServiceItemRepository bookingServiceItemRepository;
+    private final CatalogMigrationAuditRepository catalogMigrationAuditRepository;
 
     public CatalogService(ServiceRepository serviceRepository,
                           SubServiceRepository subServiceRepository,
@@ -38,14 +47,61 @@ public class CatalogService {
         this.workerServiceLinkRepository = workerServiceLinkRepository;
         this.couponRepository = couponRepository;
         this.bannerRepository = bannerRepository;
+        this.resolutionService = new ServiceDefaultResolutionService(serviceRepository, subServiceRepository);
+        this.bookingRepository = null;
+        this.bookingServiceItemRepository = null;
+        this.catalogMigrationAuditRepository = null;
+    }
+
+    @Autowired
+    public CatalogService(ServiceRepository serviceRepository,
+                          SubServiceRepository subServiceRepository,
+                          ServiceAddonRepository addonRepository,
+                          WorkerServiceLinkRepository workerServiceLinkRepository,
+                          CouponRepository couponRepository,
+                          BannerRepository bannerRepository,
+                          ServiceDefaultResolutionService resolutionService,
+                          BookingRepository bookingRepository,
+                          BookingServiceItemRepository bookingServiceItemRepository,
+                          CatalogMigrationAuditRepository catalogMigrationAuditRepository) {
+        this.serviceRepository = serviceRepository;
+        this.subServiceRepository = subServiceRepository;
+        this.addonRepository = addonRepository;
+        this.workerServiceLinkRepository = workerServiceLinkRepository;
+        this.couponRepository = couponRepository;
+        this.bannerRepository = bannerRepository;
+        this.resolutionService = resolutionService != null
+                ? resolutionService
+                : new ServiceDefaultResolutionService(serviceRepository, subServiceRepository);
+        this.bookingRepository = bookingRepository;
+        this.bookingServiceItemRepository = bookingServiceItemRepository;
+        this.catalogMigrationAuditRepository = catalogMigrationAuditRepository;
     }
 
     @Transactional(readOnly = true)
     public List<ServiceResponse> getAllActiveServices() {
-        return serviceRepository.findByIsActiveTrue().stream()
+        return serviceRepository.findByIsActiveTrueOrderByDisplayOrderAscNameAsc().stream()
                 .filter(this::isCustomerFacingService)
                 .map(this::mapServiceToResponse)
                 .collect(Collectors.toList());
+    }
+
+    @Transactional(readOnly = true)
+    public List<ServiceResponse> getFeaturedActiveServices() {
+        return serviceRepository.findByIsActiveTrueAndIsFeaturedTrueOrderByDisplayOrderAscNameAsc().stream()
+                .filter(this::isCustomerFacingService)
+                .map(this::mapServiceToResponse)
+                .collect(Collectors.toList());
+    }
+
+    @Transactional(readOnly = true)
+    public ServiceResponse getServiceBySlug(String slug) {
+        ServiceEntity service = serviceRepository.findBySlugIgnoreCase(slug)
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found with slug: " + slug));
+        if (!Boolean.TRUE.equals(service.getIsActive())) {
+            throw new ResourceNotFoundException("Service is not currently active: " + slug);
+        }
+        return mapServiceToResponse(service);
     }
 
     private boolean isCustomerFacingService(ServiceEntity service) {
@@ -156,28 +212,260 @@ public class CatalogService {
 
     @Transactional
     public ServiceEntity createService(ServiceEntity service) {
-        return serviceRepository.save(service);
+        if (service.getSlug() == null || service.getSlug().isBlank()) {
+            service.setSlug(resolutionService.normalizeSlug(null, service.getName()));
+        } else {
+            service.setSlug(resolutionService.normalizeSlug(service.getSlug(), service.getName()));
+        }
+        resolutionService.validateUniqueSlug(service.getSlug(), null);
+        if (service.getBasePrice() == null) {
+            service.setBasePrice(service.getStartingPrice() != null ? service.getStartingPrice() : BigDecimal.ZERO);
+        }
+        if (service.getStartingPrice() == null) {
+            service.setStartingPrice(service.getBasePrice());
+        }
+        if (service.getEstimatedMinutes() == null || service.getEstimatedMinutes() <= 0) {
+            service.setEstimatedMinutes(60);
+        }
+        if (service.getPricingType() == null) {
+            service.setPricingType(PricingModel.FIXED);
+        }
+        ServiceEntity saved = serviceRepository.save(service);
+        resolutionService.ensureAndSyncDefaultSubService(saved);
+        return saved;
     }
 
     @Transactional
     public ServiceEntity updateService(UUID serviceId, ServiceEntity details) {
         ServiceEntity service = serviceRepository.findById(serviceId)
-                .orElseThrow(() -> new RuntimeException("Service vertical not found"));
-        service.setName(details.getName());
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        if (details.getName() != null && !details.getName().isBlank()) {
+            service.setName(details.getName().trim());
+        }
+        if (details.getSlug() != null && !details.getSlug().isBlank()) {
+            String normalizedSlug = resolutionService.normalizeSlug(details.getSlug(), service.getName());
+            resolutionService.validateUniqueSlug(normalizedSlug, serviceId);
+            service.setSlug(normalizedSlug);
+        }
         service.setDescription(details.getDescription());
-        service.setImageUrl(details.getImageUrl());
+        service.setSubtitle(details.getSubtitle());
+        if (details.getImageUrl() != null) {
+            service.setImageUrl(details.getImageUrl());
+        }
+        if (details.getBannerImage() != null) {
+            service.setBannerImage(details.getBannerImage());
+        }
+        if (details.getBasePrice() != null) {
+            service.setBasePrice(details.getBasePrice());
+            service.setStartingPrice(details.getBasePrice());
+        } else if (details.getStartingPrice() != null) {
+            service.setStartingPrice(details.getStartingPrice());
+            service.setBasePrice(details.getStartingPrice());
+        }
+        if (details.getEstimatedMinutes() != null && details.getEstimatedMinutes() > 0) {
+            service.setEstimatedMinutes(details.getEstimatedMinutes());
+        }
+        if (details.getPricingType() != null) {
+            service.setPricingType(details.getPricingType());
+        }
         if (details.getIsActive() != null) {
             service.setIsActive(details.getIsActive());
         }
-        return serviceRepository.save(service);
+        if (details.getIsFeatured() != null) {
+            service.setIsFeatured(details.getIsFeatured());
+        }
+        if (details.getDisplayOrder() != null) {
+            service.setDisplayOrder(details.getDisplayOrder());
+        }
+        ServiceEntity saved = serviceRepository.save(service);
+        resolutionService.ensureAndSyncDefaultSubService(saved);
+        return saved;
     }
 
     @Transactional
     public void deleteService(UUID serviceId) {
         ServiceEntity service = serviceRepository.findById(serviceId)
-                .orElseThrow(() -> new RuntimeException("Service vertical not found"));
-        service.setIsActive(false); // Soft delete
-        serviceRepository.save(service);
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        service.setIsActive(false);
+        ServiceEntity saved = serviceRepository.save(service);
+        resolutionService.ensureAndSyncDefaultSubService(saved);
+    }
+
+    @Transactional(readOnly = true)
+    public List<BookableServiceAdminResponse> getAllBookableServicesForAdmin() {
+        return serviceRepository.findAllByOrderByDisplayOrderAscCreatedAtDesc().stream()
+                .map(this::mapServiceToAdminResponse)
+                .collect(Collectors.toList());
+    }
+
+    @Transactional(readOnly = true)
+    public PagedServicesResponse getAdminServicesPaged(String search, Boolean isActive, Boolean isFeatured, int page, int size) {
+        String cleanSearch = (search != null && !search.isBlank()) ? search.trim() : null;
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(Math.max(1, size), 100);
+        Page<ServiceEntity> resultPage = serviceRepository.searchAdminServices(
+                cleanSearch, isActive, isFeatured, PageRequest.of(safePage, safeSize));
+        List<BookableServiceAdminResponse> items = resultPage.getContent().stream()
+                .map(this::mapServiceToAdminResponse)
+                .collect(Collectors.toList());
+        return PagedServicesResponse.builder()
+                .items(items)
+                .page(safePage)
+                .size(safeSize)
+                .totalItems(resultPage.getTotalElements())
+                .totalPages(resultPage.getTotalPages())
+                .build();
+    }
+
+    @Transactional(readOnly = true)
+    public BookableServiceAdminResponse getBookableServiceForAdmin(UUID serviceId) {
+        ServiceEntity service = serviceRepository.findById(serviceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        return mapServiceToAdminResponse(service);
+    }
+
+    @Transactional
+    public BookableServiceAdminResponse createBookableService(UpsertBookableServiceRequest req) {
+        if (req.getBasePrice() == null || req.getBasePrice().compareTo(BigDecimal.ZERO) < 0) {
+            throw new BadRequestException("Base price must be non-negative.");
+        }
+        if (req.getEstimatedMinutes() == null || req.getEstimatedMinutes() < 1) {
+            throw new BadRequestException("Estimated duration must be at least 1 minute.");
+        }
+        String name = req.getName().trim();
+        String slug = resolutionService.normalizeSlug(req.getSlug(), name);
+        resolutionService.validateUniqueSlug(slug, null);
+
+        String bookingTypesCsv = resolutionService.formatAndValidateBookingTypes(req.getBookingTypes(), "INSTANT,SCHEDULED");
+        PricingModel pricingModel = req.getPricingType() != null ? req.getPricingType() : PricingModel.FIXED;
+        String banner = (req.getBannerImageUrl() != null && !req.getBannerImageUrl().isBlank())
+                ? req.getBannerImageUrl().trim()
+                : req.getImageUrl().trim();
+
+        ServiceEntity service = ServiceEntity.builder()
+                .name(name)
+                .slug(slug)
+                .subtitle(req.getShortDescription())
+                .description(req.getDescription())
+                .imageUrl(req.getImageUrl().trim())
+                .bannerImage(banner)
+                .basePrice(req.getBasePrice())
+                .startingPrice(req.getBasePrice())
+                .estimatedMinutes(req.getEstimatedMinutes())
+                .pricingType(pricingModel)
+                .bookingTypes(bookingTypesCsv)
+                .cancellationPolicy(req.getCancellationPolicy() != null && !req.getCancellationPolicy().isBlank()
+                        ? req.getCancellationPolicy().trim()
+                        : "Free cancellation up to 2 hours before scheduled slot.")
+                .isActive(req.getIsActive() != null ? req.getIsActive() : true)
+                .isFeatured(req.getIsFeatured() != null ? req.getIsFeatured() : false)
+                .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
+                .build();
+
+        ServiceEntity saved = serviceRepository.save(service);
+        resolutionService.ensureAndSyncDefaultSubService(saved);
+        return mapServiceToAdminResponse(saved);
+    }
+
+    @Transactional
+    public BookableServiceAdminResponse updateBookableService(UUID serviceId, UpsertBookableServiceRequest req) {
+        ServiceEntity service = serviceRepository.findById(serviceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        if (req.getBasePrice() == null || req.getBasePrice().compareTo(BigDecimal.ZERO) < 0) {
+            throw new BadRequestException("Base price must be non-negative.");
+        }
+        if (req.getEstimatedMinutes() == null || req.getEstimatedMinutes() < 1) {
+            throw new BadRequestException("Estimated duration must be at least 1 minute.");
+        }
+        String name = req.getName().trim();
+        String slug = resolutionService.normalizeSlug(
+                (req.getSlug() != null && !req.getSlug().isBlank()) ? req.getSlug() : service.getSlug(),
+                name);
+        resolutionService.validateUniqueSlug(slug, serviceId);
+
+        String bookingTypesCsv = resolutionService.formatAndValidateBookingTypes(
+                req.getBookingTypes(), service.getBookingTypes());
+        PricingModel pricingModel = req.getPricingType() != null
+                ? req.getPricingType()
+                : (service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED);
+
+        service.setName(name);
+        service.setSlug(slug);
+        service.setSubtitle(req.getShortDescription());
+        service.setDescription(req.getDescription());
+        service.setImageUrl(req.getImageUrl().trim());
+        service.setBannerImage((req.getBannerImageUrl() != null && !req.getBannerImageUrl().isBlank())
+                ? req.getBannerImageUrl().trim()
+                : service.getBannerImage());
+        service.setBasePrice(req.getBasePrice());
+        service.setStartingPrice(req.getBasePrice());
+        service.setEstimatedMinutes(req.getEstimatedMinutes());
+        service.setPricingType(pricingModel);
+        service.setBookingTypes(bookingTypesCsv);
+        if (req.getCancellationPolicy() != null) {
+            service.setCancellationPolicy(req.getCancellationPolicy().trim());
+        }
+        if (req.getIsActive() != null) {
+            service.setIsActive(req.getIsActive());
+        }
+        if (req.getIsFeatured() != null) {
+            service.setIsFeatured(req.getIsFeatured());
+        }
+        if (req.getDisplayOrder() != null) {
+            service.setDisplayOrder(req.getDisplayOrder());
+        }
+
+        ServiceEntity saved = serviceRepository.save(service);
+        // Atomically keep the single internal default sub-service aligned without altering historical booking snapshots.
+        resolutionService.ensureAndSyncDefaultSubService(saved);
+        return mapServiceToAdminResponse(saved);
+    }
+
+    @Transactional
+    public BookableServiceAdminResponse toggleBookableServiceStatus(UUID serviceId, boolean isActive) {
+        ServiceEntity service = serviceRepository.findById(serviceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        service.setIsActive(isActive);
+        ServiceEntity saved = serviceRepository.save(service);
+        resolutionService.ensureAndSyncDefaultSubService(saved);
+        return mapServiceToAdminResponse(saved);
+    }
+
+    @Transactional
+    public String safeDeleteOrDeactivateService(UUID serviceId) {
+        ServiceEntity service = serviceRepository.findById(serviceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        boolean referencedByBookings =
+                (bookingRepository != null && bookingRepository.existsByService_ServiceId(serviceId))
+                || (bookingServiceItemRepository != null
+                        && bookingServiceItemRepository.existsBySubService_Service_ServiceIdOrService_ServiceId(
+                                serviceId, serviceId));
+        service.setIsActive(false);
+        ServiceEntity saved = serviceRepository.save(service);
+        resolutionService.ensureAndSyncDefaultSubService(saved);
+        if (referencedByBookings) {
+            return "Service has historical bookings and cannot be permanently deleted. It has been deactivated instead.";
+        }
+        return "Service deactivated successfully.";
+    }
+
+    @Transactional(readOnly = true)
+    public List<MigrationAuditResponse> getMigrationAudit() {
+        if (catalogMigrationAuditRepository == null) {
+            return Collections.emptyList();
+        }
+        return catalogMigrationAuditRepository.findAllByOrderByCreatedAtDesc().stream()
+                .map(a -> MigrationAuditResponse.builder()
+                        .auditId(a.getAuditId())
+                        .sourceType(a.getSourceType())
+                        .sourceId(a.getSourceId())
+                        .canonicalServiceId(a.getCanonicalServiceId())
+                        .defaultSubServiceId(a.getDefaultSubServiceId())
+                        .actionTaken(a.getActionTaken())
+                        .details(a.getDetails())
+                        .createdAt(a.getCreatedAt())
+                        .build())
+                .collect(Collectors.toList());
     }
 
     @Transactional
@@ -377,13 +665,75 @@ public class CatalogService {
         List<SubServiceResponse> subServices = subServiceRepository.findByService_ServiceIdAndIsActiveTrue(service.getServiceId())
                 .stream().map(this::mapSubServiceToResponse).collect(Collectors.toList());
 
+        BigDecimal basePrice = resolutionService.resolveEffectiveBasePrice(service);
+        int estimatedMins = resolutionService.resolveEffectiveMinutes(service);
+        UUID defaultSubId = service.getDefaultSubServiceId();
+        if (defaultSubId == null && !subServices.isEmpty()) {
+            defaultSubId = subServices.get(0).getSubServiceId();
+        }
+
         return ServiceResponse.builder()
                 .serviceId(service.getServiceId())
                 .name(service.getName())
+                .slug(service.getSlug())
+                .subtitle(service.getSubtitle())
+                .shortDescription(service.getSubtitle())
                 .description(service.getDescription())
                 .imageUrl(service.getImageUrl())
+                .bannerImageUrl(service.getBannerImage() != null ? service.getBannerImage() : service.getImageUrl())
+                .basePrice(basePrice)
+                .startingPrice(service.getStartingPrice() != null ? service.getStartingPrice() : basePrice)
+                .estimatedMinutes(estimatedMins)
+                .pricingType(service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED)
+                .rating(service.getRating())
+                .totalReviews(service.getTotalReviews())
                 .isActive(service.getIsActive())
+                .isFeatured(Boolean.TRUE.equals(service.getIsFeatured()))
+                .displayOrder(service.getDisplayOrder() != null ? service.getDisplayOrder() : 0)
+                .bookingTypes(resolutionService.parseBookingTypes(service.getBookingTypes()))
+                .defaultSubServiceId(defaultSubId)
+                .createdAt(service.getCreatedAt())
+                .updatedAt(service.getUpdatedAt())
                 .subServices(subServices)
+                .build();
+    }
+
+    private BookableServiceAdminResponse mapServiceToAdminResponse(ServiceEntity service) {
+        List<SubService> allSubs = subServiceRepository.findByService_ServiceId(service.getServiceId());
+        BigDecimal basePrice = resolutionService.resolveEffectiveBasePrice(service);
+        int estimatedMins = resolutionService.resolveEffectiveMinutes(service);
+        UUID defaultSubId = service.getDefaultSubServiceId();
+        if (defaultSubId == null && !allSubs.isEmpty()) {
+            defaultSubId = allSubs.stream()
+                    .filter(s -> Boolean.TRUE.equals(s.getIsDefault()))
+                    .map(SubService::getSubServiceId)
+                    .findFirst()
+                    .orElse(allSubs.get(0).getSubServiceId());
+        }
+
+        return BookableServiceAdminResponse.builder()
+                .serviceId(service.getServiceId())
+                .name(service.getName())
+                .slug(service.getSlug())
+                .description(service.getDescription())
+                .shortDescription(service.getSubtitle())
+                .imageUrl(service.getImageUrl())
+                .bannerImageUrl(service.getBannerImage())
+                .basePrice(basePrice)
+                .startingPrice(service.getStartingPrice() != null ? service.getStartingPrice() : basePrice)
+                .estimatedMinutes(estimatedMins)
+                .pricingType(service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED)
+                .isActive(service.getIsActive())
+                .isFeatured(Boolean.TRUE.equals(service.getIsFeatured()))
+                .displayOrder(service.getDisplayOrder() != null ? service.getDisplayOrder() : 0)
+                .bookingTypes(resolutionService.parseBookingTypes(service.getBookingTypes()))
+                .cancellationPolicy(service.getCancellationPolicy())
+                .defaultSubServiceId(defaultSubId)
+                .subServiceCount(allSubs.size())
+                .rating(service.getRating())
+                .totalReviews(service.getTotalReviews())
+                .createdAt(service.getCreatedAt())
+                .updatedAt(service.getUpdatedAt())
                 .build();
     }
 
@@ -391,6 +741,7 @@ public class CatalogService {
         List<AddonResponse> addons = addonRepository.findBySubService_SubServiceIdAndIsActiveTrue(subService.getSubServiceId())
                 .stream().map(a -> AddonResponse.builder()
                         .addonId(a.getAddonId())
+                        .serviceId(subService.getService() != null ? subService.getService().getServiceId() : null)
                         .subServiceId(subService.getSubServiceId())
                         .name(a.getName())
                         .price(a.getPrice())

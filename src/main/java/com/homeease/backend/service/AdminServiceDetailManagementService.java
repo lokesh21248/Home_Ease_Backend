@@ -6,9 +6,11 @@ import com.homeease.backend.dto.AdminServiceManagementDto.*;
 import com.homeease.backend.dto.ServiceDetailDto.*;
 import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.*;
+import com.homeease.backend.model.enums.PricingModel;
 import com.homeease.backend.repository.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -31,6 +33,7 @@ public class AdminServiceDetailManagementService {
     private final ServiceInstructionRepository instructionRepository;
     private final ServiceImageRepository imageRepository;
     private final ObjectMapper objectMapper;
+    private final ServiceDefaultResolutionService resolutionService;
 
     public AdminServiceDetailManagementService(
             ServiceRepository serviceRepository,
@@ -41,6 +44,21 @@ public class AdminServiceDetailManagementService {
             ServiceInstructionRepository instructionRepository,
             ServiceImageRepository imageRepository,
             ObjectMapper objectMapper) {
+        this(serviceRepository, durationRepository, packageRepository, featureRepository,
+                howItWorksRepository, instructionRepository, imageRepository, objectMapper, null);
+    }
+
+    @Autowired
+    public AdminServiceDetailManagementService(
+            ServiceRepository serviceRepository,
+            ServiceDurationRepository durationRepository,
+            ServicePackageRepository packageRepository,
+            ServiceFeatureRepository featureRepository,
+            ServiceHowItWorksRepository howItWorksRepository,
+            ServiceInstructionRepository instructionRepository,
+            ServiceImageRepository imageRepository,
+            ObjectMapper objectMapper,
+            ServiceDefaultResolutionService resolutionService) {
         this.serviceRepository = serviceRepository;
         this.durationRepository = durationRepository;
         this.packageRepository = packageRepository;
@@ -49,50 +67,110 @@ public class AdminServiceDetailManagementService {
         this.instructionRepository = instructionRepository;
         this.imageRepository = imageRepository;
         this.objectMapper = objectMapper;
+        this.resolutionService = resolutionService;
     }
 
     /**
-     * Create new service master
+     * Create new service master and sync its deterministic default sub-service atomically
      */
     public ServiceEntity createService(CreateServiceRequest req) {
+        String cleanName = req.getName().trim();
+        String slug = resolutionService != null
+                ? resolutionService.normalizeSlug(req.getSlug(), cleanName)
+                : cleanName.toLowerCase().replaceAll("[^a-z0-9]+", "-");
+        if (resolutionService != null) {
+            resolutionService.validateUniqueSlug(slug, null);
+        }
+        BigDecimal price = req.getBasePrice() != null
+                ? req.getBasePrice()
+                : (req.getStartingPrice() != null ? req.getStartingPrice() : new BigDecimal("99.00"));
+        int mins = (req.getEstimatedMinutes() != null && req.getEstimatedMinutes() > 0)
+                ? req.getEstimatedMinutes()
+                : 60;
+        String bookingTypesCsv = resolutionService != null
+                ? resolutionService.formatAndValidateBookingTypes(req.getBookingTypesList(), req.getBookingTypes())
+                : (req.getBookingTypes() != null ? req.getBookingTypes() : "INSTANT,SCHEDULED");
+
         ServiceEntity service = ServiceEntity.builder()
-                .name(req.getName())
-                .subtitle(req.getSubtitle())
+                .name(cleanName)
+                .slug(slug)
+                .subtitle(req.getShortDescription() != null ? req.getShortDescription() : req.getSubtitle())
                 .description(req.getDescription())
                 .imageUrl(req.getImageUrl())
                 .bannerImage(req.getBannerImage() != null ? req.getBannerImage() : req.getImageUrl())
                 .rating(req.getRating() != null ? req.getRating() : new BigDecimal("4.8"))
                 .totalReviews(req.getTotalReviews() != null ? req.getTotalReviews() : 0)
-                .startingPrice(req.getStartingPrice() != null ? req.getStartingPrice() : new BigDecimal("99.00"))
+                .basePrice(price)
+                .startingPrice(req.getStartingPrice() != null ? req.getStartingPrice() : price)
+                .estimatedMinutes(mins)
+                .pricingType(req.getPricingType() != null ? req.getPricingType() : PricingModel.FIXED)
                 .cancellationPolicy(req.getCancellationPolicy() != null
                         ? req.getCancellationPolicy()
                         : "Free cancellation up to 2 hours before scheduled slot.")
-                .bookingTypes(req.getBookingTypes() != null ? req.getBookingTypes() : "INSTANT,SCHEDULED")
+                .bookingTypes(bookingTypesCsv)
                 .isActive(req.getIsActive() != null ? req.getIsActive() : true)
+                .isFeatured(req.getIsFeatured() != null ? req.getIsFeatured() : false)
+                .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
                 .build();
-        return serviceRepository.save(service);
+        ServiceEntity saved = serviceRepository.save(service);
+        if (resolutionService != null) {
+            resolutionService.ensureAndSyncDefaultSubService(saved);
+        }
+        return saved;
     }
 
     /**
-     * Update service master
+     * Update service master and sync its deterministic default sub-service
      */
     public ServiceEntity updateService(UUID serviceId, CreateServiceRequest req) {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
 
-        if (req.getName() != null) service.setName(req.getName());
-        if (req.getSubtitle() != null) service.setSubtitle(req.getSubtitle());
+        if (req.getName() != null) service.setName(req.getName().trim());
+        if (req.getSlug() != null && !req.getSlug().isBlank() && resolutionService != null) {
+            String normalizedSlug = resolutionService.normalizeSlug(req.getSlug(), service.getName());
+            resolutionService.validateUniqueSlug(normalizedSlug, serviceId);
+            service.setSlug(normalizedSlug);
+        }
+        if (req.getShortDescription() != null) {
+            service.setSubtitle(req.getShortDescription());
+        } else if (req.getSubtitle() != null) {
+            service.setSubtitle(req.getSubtitle());
+        }
         if (req.getDescription() != null) service.setDescription(req.getDescription());
         if (req.getImageUrl() != null) service.setImageUrl(req.getImageUrl());
         if (req.getBannerImage() != null) service.setBannerImage(req.getBannerImage());
         if (req.getRating() != null) service.setRating(req.getRating());
         if (req.getTotalReviews() != null) service.setTotalReviews(req.getTotalReviews());
-        if (req.getStartingPrice() != null) service.setStartingPrice(req.getStartingPrice());
+        if (req.getBasePrice() != null) {
+            service.setBasePrice(req.getBasePrice());
+            service.setStartingPrice(req.getBasePrice());
+        } else if (req.getStartingPrice() != null) {
+            service.setStartingPrice(req.getStartingPrice());
+            service.setBasePrice(req.getStartingPrice());
+        }
+        if (req.getEstimatedMinutes() != null && req.getEstimatedMinutes() > 0) {
+            service.setEstimatedMinutes(req.getEstimatedMinutes());
+        }
+        if (req.getPricingType() != null) {
+            service.setPricingType(req.getPricingType());
+        }
         if (req.getCancellationPolicy() != null) service.setCancellationPolicy(req.getCancellationPolicy());
-        if (req.getBookingTypes() != null) service.setBookingTypes(req.getBookingTypes());
+        if (req.getBookingTypesList() != null && resolutionService != null) {
+            service.setBookingTypes(resolutionService.formatAndValidateBookingTypes(
+                    req.getBookingTypesList(), service.getBookingTypes()));
+        } else if (req.getBookingTypes() != null) {
+            service.setBookingTypes(req.getBookingTypes());
+        }
         if (req.getIsActive() != null) service.setIsActive(req.getIsActive());
+        if (req.getIsFeatured() != null) service.setIsFeatured(req.getIsFeatured());
+        if (req.getDisplayOrder() != null) service.setDisplayOrder(req.getDisplayOrder());
 
-        return serviceRepository.save(service);
+        ServiceEntity saved = serviceRepository.save(service);
+        if (resolutionService != null) {
+            resolutionService.ensureAndSyncDefaultSubService(saved);
+        }
+        return saved;
     }
 
     /**
@@ -102,7 +180,11 @@ public class AdminServiceDetailManagementService {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
         service.setIsActive(isActive);
-        return serviceRepository.save(service);
+        ServiceEntity saved = serviceRepository.save(service);
+        if (resolutionService != null) {
+            resolutionService.ensureAndSyncDefaultSubService(saved);
+        }
+        return saved;
     }
 
     // --- Durations ---

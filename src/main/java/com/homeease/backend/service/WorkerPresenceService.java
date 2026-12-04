@@ -294,6 +294,15 @@ public class WorkerPresenceService {
         return Boolean.TRUE.equals(redis.hasKey(HEARTBEAT_PREFIX + workerId));
     }
 
+    /**
+     * Seconds left before the heartbeat expires, or null when there is no heartbeat (or no expiry is set).
+     * Throws if Redis is unreachable.
+     */
+    public Long heartbeatRemainingSeconds(UUID workerId) {
+        Long ttl = redis.getExpire(HEARTBEAT_PREFIX + workerId, java.util.concurrent.TimeUnit.SECONDS);
+        return (ttl == null || ttl < 0) ? null : ttl;
+    }
+
     /** Subset of {@code workerIds} that currently have a heartbeat, using ONE MGET regardless of size. */
     public Set<UUID> retainAlive(Collection<UUID> workerIds) {
         Set<UUID> alive = new LinkedHashSet<>();

@@ -459,8 +459,8 @@ class InstantBookingDispatchPostgresTest {
 
         assertThat(assignmentService.getPendingRequestsForWorker(other.getUser().getUserId())).isEmpty();
         assertThatThrownBy(() -> assignmentService.handleWorkerAcceptance(bookingId, other.getUser().getUserId()))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("no longer searching");
+                .isInstanceOf(com.homeease.backend.exception.JobAlreadyAcceptedException.class)
+                .hasMessageContaining("already been accepted");
     }
 
     @Test
@@ -909,7 +909,7 @@ class InstantBookingDispatchPostgresTest {
         assertThat(assignmentService.getPendingRequestsForWorker(a.getUser().getUserId())).isEmpty();
         assertThat(assignmentService.getPendingRequestsForWorker(b.getUser().getUserId())).isEmpty();
         assertThatThrownBy(() -> assignmentService.handleWorkerAcceptance(bookingId, a.getUser().getUserId()))
-                .isInstanceOf(IllegalStateException.class);
+                .isInstanceOf(com.homeease.backend.exception.BookingNoLongerAvailableException.class);
 
         pushes.clear();
         expireOffers(bookingId);
@@ -1227,7 +1227,7 @@ class InstantBookingDispatchPostgresTest {
         try {
             assignmentService.handleWorkerAcceptance(bookingId, worker.getUser().getUserId());
             return true;
-        } catch (IllegalStateException lostTheRace) {
+        } catch (com.homeease.backend.exception.JobAlreadyAcceptedException | com.homeease.backend.exception.BookingNoLongerAvailableException lostTheRace) {
             return false;
         }
     }

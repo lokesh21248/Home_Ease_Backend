@@ -26,6 +26,16 @@ public class CatalogController {
         return ResponseEntity.ok(catalogService.getAllActiveServices());
     }
 
+    @GetMapping({"/services/featured", "/catalog/services/featured"})
+    public ResponseEntity<List<ServiceResponse>> getFeaturedServices() {
+        return ResponseEntity.ok(catalogService.getFeaturedActiveServices());
+    }
+
+    @GetMapping({"/services/by-slug/{slug}", "/catalog/services/by-slug/{slug}"})
+    public ResponseEntity<ServiceResponse> getServiceBySlug(@PathVariable("slug") String slug) {
+        return ResponseEntity.ok(catalogService.getServiceBySlug(slug));
+    }
+
     @GetMapping({"/catalog/services/{id}", "/categories/{id}", "/catalog/categories/{id}"})
     public ResponseEntity<ServiceResponse> getServiceById(@PathVariable("id") UUID id) {
         return ResponseEntity.ok(catalogService.getServiceById(id));

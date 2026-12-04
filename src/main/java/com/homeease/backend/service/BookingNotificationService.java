@@ -53,6 +53,11 @@ public class BookingNotificationService {
         payload.put("subServiceName", serviceName);
         payload.put("bookingType", booking.getBookingType() != null ? booking.getBookingType().name() : "INSTANT");
         payload.put("totalAmount", booking.getTotalAmount());
+        // How the customer chose to pay (COD / UPI / CARD / NET_BANKING), so the partner is told what to collect
+        // instead of the app guessing "Online Payment".
+        if (booking.getPaymentMethod() != null) {
+            payload.put("paymentMethod", booking.getPaymentMethod().name());
+        }
         payload.put("customerName", customerName);
         payload.put("customerPhone", customerPhone);
         payload.put("customerAddress", customerAddress);
@@ -107,7 +112,8 @@ public class BookingNotificationService {
                 ? booking.getWorker().getUser().getFullName() : "Professional";
 
         String title = "Partner Assigned!";
-        String body = workerName + " accepted your request. Your 4-digit verification PIN is " + booking.getPinCode();
+        // The start PIN is issued when the partner arrives; it is not known (and must not be promised) now.
+        String body = workerName + " accepted your request. Your 4-digit start PIN appears in the app when your partner arrives.";
 
         fcmNotificationService.sendPushNotification(booking.getUser().getUserId(), title, body);
 
@@ -119,7 +125,7 @@ public class BookingNotificationService {
             payload.put("workerName", workerName);
             payload.put("workerPhone", booking.getWorker() != null && booking.getWorker().getUser() != null
                     ? booking.getWorker().getUser().getPhoneNumber() : "");
-            payload.put("pinCode", booking.getPinCode());
+            // No PIN on the shared booking topic.
             payload.put("status", booking.getStatus().name());
             messagingTemplate.convertAndSend("/topic/booking/" + booking.getBookingId(), payload);
         } catch (Exception e) {
@@ -134,7 +140,7 @@ public class BookingNotificationService {
                 : "soon";
 
         String title = "Booking Confirmed!";
-        String body = "Your scheduled service is confirmed for " + timeStr + ". Verification PIN: " + booking.getPinCode();
+        String body = "Your scheduled service is confirmed for " + timeStr + ". Your 4-digit start PIN appears in the app when your partner arrives.";
 
         fcmNotificationService.sendPushNotification(booking.getUser().getUserId(), title, body);
 

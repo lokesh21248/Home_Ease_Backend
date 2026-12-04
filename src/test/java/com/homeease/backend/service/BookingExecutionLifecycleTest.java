@@ -233,7 +233,7 @@ public class BookingExecutionLifecycleTest {
                 // Simultaneous second worker attempts to accept: rejected because status is no
                 // longer SEARCHING/REQUESTED
                 when(bookingRepository.findByIdForUpdate(bookingId)).thenReturn(Optional.of(accepted));
-                assertThrows(IllegalStateException.class,
+                assertThrows(com.homeease.backend.exception.JobAlreadyAcceptedException.class,
                                 () -> assignmentService.handleWorkerAcceptance(bookingId, workerUserId2));
         }
 
@@ -615,9 +615,9 @@ public class BookingExecutionLifecycleTest {
 
                 // Concurrent second worker attempt fails because status is now ACCEPTED
                 when(bookingRepository.findByIdForUpdate(bookingId)).thenReturn(Optional.of(winner));
-                IllegalStateException ex = assertThrows(IllegalStateException.class, () ->
+                com.homeease.backend.exception.JobAlreadyAcceptedException ex = assertThrows(com.homeease.backend.exception.JobAlreadyAcceptedException.class, () ->
                                 assignmentService.handleWorkerAcceptance(bookingId, workerUserId2));
-                assertTrue(ex.getMessage().contains("no longer searching"));
+                assertTrue(ex.getMessage().contains("already been accepted"));
         }
 
         @Test

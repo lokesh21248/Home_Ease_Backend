@@ -3,6 +3,8 @@ package com.homeease.backend.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homeease.backend.dto.BookingDto.NearbyWorkerDto;
 import com.homeease.backend.dto.WorkerDto.WorkerBookingRequestResponse;
+import com.homeease.backend.exception.BookingNoLongerAvailableException;
+import com.homeease.backend.exception.JobAlreadyAcceptedException;
 import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.*;
 import com.homeease.backend.model.enums.*;
@@ -664,8 +666,27 @@ public class BookingAssignmentService {
         if (booking.getStatus() != BookingStage.SEARCHING &&
                 booking.getStatus() != BookingStage.REQUESTED &&
                 booking.getStatus() != BookingStage.PENDING) {
-            throw new IllegalStateException(
-                    "Booking is no longer searching for workers. Current status: " + booking.getStatus());
+            BookingStage current = booking.getStatus();
+            boolean assignedStage = current == BookingStage.ACCEPTED || current == BookingStage.CONFIRMED
+                    || current == BookingStage.ON_THE_WAY || current == BookingStage.ARRIVED
+                    || current == BookingStage.IN_PROGRESS;
+            Worker held = booking.getWorker();
+            boolean heldByCaller = held != null && assignedStage && workerUserId != null
+                    && ((held.getUser() != null && workerUserId.equals(held.getUser().getUserId()))
+                    || workerUserId.equals(held.getWorkerId()));
+            if (heldByCaller) {
+                // Idempotent retry by the partner who already holds the booking (double tap, retried request,
+                // lost response): return the existing assignment. Nothing new is created - no second PIN,
+                // event, tracking session or notification.
+                logger.info("[WORKER_ACCEPT_RETRY] bookingId={}, workerId={}, status={}",
+                        bookingId, held.getWorkerId(), current);
+                return booking;
+            }
+            if (held != null && assignedStage) {
+                throw new JobAlreadyAcceptedException("This job has already been accepted by another partner.");
+            }
+            throw new BookingNoLongerAvailableException(
+                    "This booking is no longer available. Current status: " + current);
         }
 
         Worker worker = workerRepository.findByUser_UserId(workerUserId)
@@ -712,8 +733,8 @@ public class BookingAssignmentService {
         assignmentRepository.dropOtherPendingAssignments(bookingId, worker.getWorkerId(), AssignmentStatus.DROPPED,
                 Instant.now());
 
-        // Notify customer
-        notifyCustomerWorkerAssigned(booking, worker, pinCode);
+        // Notify customer (the PIN is never part of this message; it is issued on arrival)
+        notifyCustomerWorkerAssigned(booking, worker);
 
         // Record domain event
         try {
@@ -729,7 +750,7 @@ public class BookingAssignmentService {
         }
 
         // Cache tracking assignment in Redis
-        cacheTrackingAssignment(booking, worker, pinCode);
+        cacheTrackingAssignment(booking, worker);
 
         // Initialize authoritative tracking session
         if (trackingService != null) {
@@ -1620,7 +1641,7 @@ public class BookingAssignmentService {
      * Tells the customer a partner accepted. Delivered only after the acceptance
      * has been committed.
      */
-    private void notifyCustomerWorkerAssigned(Booking booking, Worker worker, String pinCode) {
+    private void notifyCustomerWorkerAssigned(Booking booking, Worker worker) {
         if (booking.getUser() == null)
             return;
         UUID bookingId = booking.getBookingId();
@@ -1635,7 +1656,8 @@ public class BookingAssignmentService {
         payload.put("workerName", workerName);
         payload.put("workerPhone", worker.getUser() != null ? worker.getUser().getPhoneNumber() : "");
         payload.put("status", "ACCEPTED");
-        payload.put("pinCode", pinCode);
+        // No PIN: this goes to the shared booking topic. The start PIN is issued on arrival and delivered only to
+        // the customer's private channel.
 
         AfterCommit.run(transactionManager, "worker-assigned notification for booking " + bookingId, () -> {
             // WebSocket
@@ -1710,7 +1732,7 @@ public class BookingAssignmentService {
         }
     }
 
-    private void cacheTrackingAssignment(Booking booking, Worker worker, String pinCode) {
+    private void cacheTrackingAssignment(Booking booking, Worker worker) {
         try {
             Map<String, Object> assignment = new HashMap<>();
             assignment.put("bookingId", booking.getBookingId().toString());
@@ -1719,7 +1741,6 @@ public class BookingAssignmentService {
             assignment.put("customerId", booking.getUser() != null ? booking.getUser().getUserId().toString() : "");
             assignment.put("status", "ACCEPTED");
             assignment.put("trackingActive", false);
-            assignment.put("pinCode", pinCode);
             assignment.put("acceptedAt", Instant.now().toString());
             if (booking.getUserLocation() != null) {
                 assignment.put("customerLat", booking.getUserLocation().getY());

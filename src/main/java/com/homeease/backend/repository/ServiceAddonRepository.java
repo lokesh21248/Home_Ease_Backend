@@ -13,6 +13,16 @@ import java.util.UUID;
 @Repository
 public interface ServiceAddonRepository extends JpaRepository<ServiceAddon, UUID> {
     List<ServiceAddon> findBySubService_SubServiceIdAndIsActiveTrue(UUID subServiceId);
+    List<ServiceAddon> findByService_ServiceIdAndIsActiveTrue(UUID serviceId);
+    List<ServiceAddon> findByService_ServiceId(UUID serviceId);
+
+    @Query("""
+        SELECT DISTINCT sa FROM ServiceAddon sa
+        LEFT JOIN sa.subService ss
+        WHERE (sa.service.serviceId = :serviceId OR ss.service.serviceId = :serviceId)
+          AND sa.isActive = true
+        """)
+    List<ServiceAddon> findAllActiveForService(@Param("serviceId") UUID serviceId);
 
     @Modifying
     @Query("DELETE FROM ServiceAddon sa WHERE sa.subService.subServiceId = :subServiceId")

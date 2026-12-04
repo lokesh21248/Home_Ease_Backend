@@ -45,6 +45,25 @@ public class WorkerController {
     }
 
     /**
+     * GET /api/v1/workers/eligibility
+     *
+     * <p>The authoritative answer to "can I receive bookings?": the state (OFFLINE, INELIGIBLE, ONLINE_NOT_READY,
+     * ONLINE_READY), exactly what is missing, and whether a live presence heartbeat exists in Redis. The partner app
+     * shows this and never a locally cached online flag.</p>
+     */
+    @GetMapping("/eligibility")
+    public ResponseEntity<ApiResponse<java.util.Map<String, Object>>> getEligibility(
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
+        return ResponseEntity.ok(ApiResponse.<java.util.Map<String, Object>>builder()
+                .status("SUCCESS")
+                .data(workerService.getEligibilityStatus(userId))
+                .build());
+    }
+
+    /**
      * POST /api/v1/workers/register-kyc
      */
     @PostMapping("/register-kyc")
@@ -75,6 +94,18 @@ public class WorkerController {
         return ResponseEntity.ok(ApiResponse.<WorkerProfileResponse>builder()
                 .status("SUCCESS")
                 .data(profile)
+                .build());
+    }
+
+    @GetMapping({"/services", "/profile/services"})
+    public ResponseEntity<ApiResponse<WorkerServicesResponse>> getWorkerServices(
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
+        return ResponseEntity.ok(ApiResponse.<WorkerServicesResponse>builder()
+                .status("SUCCESS")
+                .data(workerService.getWorkerServices(userId))
                 .build());
     }
 

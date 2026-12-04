@@ -85,6 +85,23 @@ public class ScheduledBookingService {
         this.userAddressService = userAddressService;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceDurationRepository durationRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServicePackageRepository packageRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceDefaultResolutionService resolutionService;
+
+    private ServiceDefaultResolutionService resolution() {
+        if (resolutionService == null) {
+            resolutionService = new ServiceDefaultResolutionService(
+                    serviceRepository, subServiceRepository, durationRepository, packageRepository, addonRepository, couponRepository);
+        }
+        return resolutionService;
+    }
+
     @Transactional
     public BookingResponse createScheduledBooking(UUID userId, ScheduledBookingRequest request, String idempotencyKey) {
         logger.info("Creating Scheduled Booking for user {} on date {} slot {}",
@@ -171,53 +188,22 @@ public class ScheduledBookingService {
             ServiceEntity service = serviceRepository.findById(request.getServiceId())
                     .orElseThrow(() -> new ResourceNotFoundException("Service vertical not found: " + request.getServiceId()));
 
-            // 6. Calculate Price and Service Duration
-            BigDecimal baseAmount = BigDecimal.ZERO;
-            int totalEstimatedMins = 0;
-            UUID firstSubServiceId = null;
-
-            for (SubServiceRequestItem item : request.getSubServices()) {
-                SubService sub = subServiceRepository.findById(item.getSubServiceId())
-                        .orElseThrow(() -> new ResourceNotFoundException("Sub-service not found: " + item.getSubServiceId()));
-                if (firstSubServiceId == null) {
-                    firstSubServiceId = sub.getSubServiceId();
-                }
-                baseAmount = baseAmount.add(sub.getBasePrice().multiply(BigDecimal.valueOf(item.getQuantity())));
-                totalEstimatedMins += sub.getEstimatedMins() * item.getQuantity();
-            }
-
-            BigDecimal addonAmount = BigDecimal.ZERO;
-            if (request.getAddons() != null) {
-                for (AddonRequestItem add : request.getAddons()) {
-                    ServiceAddon addon = addonRepository.findById(add.getAddonId())
-                            .orElseThrow(() -> new ResourceNotFoundException("Addon not found: " + add.getAddonId()));
-                    addonAmount = addonAmount.add(addon.getPrice().multiply(BigDecimal.valueOf(add.getQuantity())));
-                }
-            }
-
-            baseAmount = baseAmount.add(addonAmount);
-            BigDecimal discountAmount = BigDecimal.ZERO;
-            Coupon coupon = null;
-
-            if (request.getCouponCode() != null && !request.getCouponCode().isBlank()) {
-                var couponOpt = couponRepository.findByCodeAndIsActiveTrue(request.getCouponCode().trim().toUpperCase());
-                if (couponOpt.isPresent()) {
-                    coupon = couponOpt.get();
-                    if (coupon.getDiscountType() == DiscountModel.PERCENTAGE) {
-                        discountAmount = baseAmount.multiply(coupon.getDiscountVal()).divide(BigDecimal.valueOf(100));
-                        if (coupon.getMaxDiscountAmount() != null && discountAmount.compareTo(coupon.getMaxDiscountAmount()) > 0) {
-                            discountAmount = coupon.getMaxDiscountAmount();
-                        }
-                    } else {
-                        discountAmount = coupon.getDiscountVal();
-                    }
-                }
-            }
-
-            BigDecimal totalAmount = baseAmount.subtract(discountAmount);
-            if (totalAmount.compareTo(BigDecimal.ZERO) < 0) {
-                totalAmount = BigDecimal.ZERO;
-            }
+            // 6. Validate Service Availability & Resolve Canonical Line Items + Pricing
+            ServiceDefaultResolutionService.ResolvedBookingPricing pricing = resolution().resolveLineItemsAndPrice(
+                    service,
+                    BookingType.SCHEDULED,
+                    request.getSubServices(),
+                    request.getQuantity(),
+                    request.getDurationId(),
+                    request.getPackageId(),
+                    request.getAddons(),
+                    request.getCouponCode());
+            UUID firstSubServiceId = pricing.firstSubServiceId();
+            int totalEstimatedMins = pricing.totalEstimatedMins();
+            BigDecimal baseAmount = pricing.baseAmount();
+            BigDecimal discountAmount = pricing.discountAmount();
+            BigDecimal totalAmount = pricing.totalAmount();
+            Coupon coupon = pricing.appliedCoupon();
 
             Instant scheduledEndInstant = scheduledStartInstant.plus(Math.max(60, totalEstimatedMins), ChronoUnit.MINUTES);
             LocalTime slotEndTime = scheduledEndInstant.atZone(IST_ZONE).toLocalTime();
@@ -226,9 +212,9 @@ public class ScheduledBookingService {
             // service and area and is released before commit, so two requests could otherwise pick the same partner.
             workerRepository.lockWorkerAcceptance("scheduled_assignment");
 
-            // 7. Find available worker matching pincode/geography for this slot
+            // 7. Find available worker qualified for this service matching pincode/geography for this slot
             Worker assignedWorker = findBestAvailableWorkerForSlot(
-                    firstSubServiceId, scheduledDate, scheduledStartInstant, scheduledEndInstant,
+                    service.getServiceId(), firstSubServiceId, scheduledDate, scheduledStartInstant, scheduledEndInstant,
                     resolvedPincode, resolvedLat, resolvedLng);
 
             String pinCode = String.format("%04d", new SecureRandom().nextInt(10000));
@@ -288,33 +274,26 @@ public class ScheduledBookingService {
             }
 
             // 9. Save Line Items
-            for (SubServiceRequestItem item : request.getSubServices()) {
-                SubService sub = subServiceRepository.findById(item.getSubServiceId()).orElse(null);
-                if (sub != null) {
-                    BookingServiceItem bsi = BookingServiceItem.builder()
-                            .booking(booking)
-                            .subService(sub)
-                            .quantity(item.getQuantity())
-                            .unitPrice(sub.getBasePrice())
-                            .isAdditional(false)
-                            .build();
-                    bookingServiceItemRepository.save(bsi);
-                }
+            for (var item : pricing.items()) {
+                BookingServiceItem bsi = BookingServiceItem.builder()
+                        .booking(booking)
+                        .service(service)
+                        .subService(item.subService())
+                        .quantity(item.quantity())
+                        .unitPrice(item.unitPrice())
+                        .isAdditional(false)
+                        .build();
+                bookingServiceItemRepository.save(bsi);
             }
 
-            if (request.getAddons() != null) {
-                for (AddonRequestItem add : request.getAddons()) {
-                    ServiceAddon addon = addonRepository.findById(add.getAddonId()).orElse(null);
-                    if (addon != null) {
-                        BookingAddonItem bai = BookingAddonItem.builder()
-                                .booking(booking)
-                                .addon(addon)
-                                .quantity(add.getQuantity())
-                                .unitPrice(addon.getPrice())
-                                .build();
-                        bookingAddonItemRepository.save(bai);
-                    }
-                }
+            for (var add : pricing.addons()) {
+                BookingAddonItem bai = BookingAddonItem.builder()
+                        .booking(booking)
+                        .addon(add.addon())
+                        .quantity(add.quantity())
+                        .unitPrice(add.unitPrice())
+                        .build();
+                bookingAddonItemRepository.save(bai);
             }
 
             // 10. Record Domain Event & Send Notifications
@@ -344,39 +323,42 @@ public class ScheduledBookingService {
         }
     }
 
-    private Worker findBestAvailableWorkerForSlot(UUID subServiceId, LocalDate date,
+    private Worker findBestAvailableWorkerForSlot(UUID serviceId, UUID subServiceId, LocalDate date,
                                                   Instant start, Instant end,
                                                   String servicePincode, Double userLat, Double userLng) {
-        List<Worker> eligibleWorkers = new ArrayList<>();
+        Map<UUID, Worker> candidateMap = new LinkedHashMap<>();
+        Instant now = Instant.now();
+
         if (subServiceId != null) {
             var links = workerServiceLinkRepository.findById_SubServiceId(subServiceId);
             for (var link : links) {
                 Worker w = link.getWorker();
-                if (w != null && Boolean.TRUE.equals(w.getIsVerified())
-                        && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(Instant.now()))) {
-                    eligibleWorkers.add(w);
+                if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())
+                        && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(now))) {
+                    candidateMap.putIfAbsent(w.getWorkerId(), w);
                 }
             }
-            if (eligibleWorkers.isEmpty()) {
-                UUID serviceId = subServiceRepository.findById(subServiceId)
-                        .map(s -> s.getService() != null ? s.getService().getServiceId() : null)
-                        .orElse(null);
-                if (serviceId != null) {
-                    for (Worker w : workerRepository.findAll()) {
-                        if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())
-                                && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(Instant.now()))
-                                && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), serviceId)) {
-                            eligibleWorkers.add(w);
-                        }
-                    }
-                }
-            }
-        } else {
-            eligibleWorkers = workerRepository.findAll().stream()
-                    .filter(w -> Boolean.TRUE.equals(w.getIsVerified())
-                            && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(Instant.now())))
-                    .toList();
         }
+
+        UUID effectiveServiceId = serviceId;
+        if (effectiveServiceId == null && subServiceId != null) {
+            effectiveServiceId = subServiceRepository.findById(subServiceId)
+                    .map(s -> s.getService() != null ? s.getService().getServiceId() : null)
+                    .orElse(null);
+        }
+
+        if (effectiveServiceId != null) {
+            for (Worker w : workerRepository.findAll()) {
+                if (w != null && w.getWorkerId() != null && !candidateMap.containsKey(w.getWorkerId())
+                        && Boolean.TRUE.equals(w.getIsVerified())
+                        && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(now))
+                        && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), effectiveServiceId)) {
+                    candidateMap.put(w.getWorkerId(), w);
+                }
+            }
+        }
+
+        List<Worker> eligibleWorkers = new ArrayList<>(candidateMap.values());
 
         String cleanPin = servicePincode != null ? servicePincode.replaceAll("\\D", "") : "";
         List<Worker> exactPincodeMatches = new ArrayList<>();

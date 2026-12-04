@@ -19,4 +19,6 @@ public interface BookingServiceItemRepository extends JpaRepository<BookingServi
      */
     @Query("SELECT i.subService.subServiceId FROM BookingServiceItem i WHERE i.booking.bookingId = :bookingId")
     List<UUID> findSubServiceIdsByBookingId(@Param("bookingId") UUID bookingId);
+
+    boolean existsBySubService_Service_ServiceIdOrService_ServiceId(UUID subServiceServiceId, UUID serviceId);
 }

@@ -94,6 +94,23 @@ public class BookingStateMachine {
         this.trackingService = trackingService;
     }
 
+    @Autowired(required = false)
+    private ServiceDurationRepository durationRepository;
+
+    @Autowired(required = false)
+    private ServicePackageRepository packageRepository;
+
+    @Autowired(required = false)
+    private ServiceDefaultResolutionService resolutionService;
+
+    private ServiceDefaultResolutionService resolution() {
+        if (resolutionService == null) {
+            resolutionService = new ServiceDefaultResolutionService(
+                    serviceRepository, subServiceRepository, durationRepository, packageRepository, addonRepository, couponRepository);
+        }
+        return resolutionService;
+    }
+
     public BookingStateMachine(BookingRepository bookingRepository,
                                UserRepository userRepository,
                                ServiceRepository serviceRepository,
@@ -171,54 +188,20 @@ public class BookingStateMachine {
 
         Point userLocation = geometryFactory.createPoint(new Coordinate(request.getUserLng(), request.getUserLat()));
 
-        BigDecimal baseAmount = BigDecimal.ZERO;
-        UUID firstSubServiceId = null;
-
-        for (SubServiceRequestItem item : request.getSubServices()) {
-            SubService subService = subServiceRepository.findById(item.getSubServiceId())
-                    .orElseThrow(() -> new RuntimeException("Sub-service not found: " + item.getSubServiceId()));
-            if (firstSubServiceId == null) {
-                firstSubServiceId = subService.getSubServiceId();
-            }
-            BigDecimal itemTotal = subService.getBasePrice().multiply(BigDecimal.valueOf(item.getQuantity()));
-            baseAmount = baseAmount.add(itemTotal);
-        }
-
-        BigDecimal addonAmount = BigDecimal.ZERO;
-        if (request.getAddons() != null) {
-            for (AddonRequestItem addonReq : request.getAddons()) {
-                ServiceAddon addon = addonRepository.findById(addonReq.getAddonId())
-                        .orElseThrow(() -> new RuntimeException("Addon not found: " + addonReq.getAddonId()));
-                BigDecimal addonTotal = addon.getPrice().multiply(BigDecimal.valueOf(addonReq.getQuantity()));
-                addonAmount = addonAmount.add(addonTotal);
-            }
-        }
-
-        baseAmount = baseAmount.add(addonAmount);
-        BigDecimal discountAmount = BigDecimal.ZERO;
-
-        Coupon coupon = null;
-        if (request.getCouponCode() != null && !request.getCouponCode().isBlank()) {
-            var couponValidation = catalogService.validateCoupon(
-                    CatalogDto.CouponValidateRequest.builder()
-                            .code(request.getCouponCode())
-                            .orderValue(baseAmount)
-                            .build()
-            );
-            if (Boolean.TRUE.equals(couponValidation.getIsValid())) {
-                discountAmount = couponValidation.getCalculatedDiscount();
-                coupon = couponRepository.findByCodeAndIsActiveTrue(request.getCouponCode()).orElse(null);
-                if (coupon != null) {
-                    coupon.setTimesUsed(coupon.getTimesUsed() + 1);
-                    couponRepository.save(coupon);
-                }
-            }
-        }
-
-        BigDecimal totalAmount = baseAmount.subtract(discountAmount);
-        if (totalAmount.compareTo(BigDecimal.ZERO) < 0) {
-            totalAmount = BigDecimal.ZERO;
-        }
+        ServiceDefaultResolutionService.ResolvedBookingPricing pricing = resolution().resolveLineItemsAndPrice(
+                service,
+                effectiveBookingType,
+                request.getSubServices(),
+                request.getQuantity(),
+                request.getDurationId(),
+                request.getPackageId(),
+                request.getAddons(),
+                request.getCouponCode());
+        UUID firstSubServiceId = pricing.firstSubServiceId();
+        BigDecimal baseAmount = pricing.baseAmount();
+        BigDecimal discountAmount = pricing.discountAmount();
+        BigDecimal totalAmount = pricing.totalAmount();
+        Coupon coupon = pricing.appliedCoupon();
 
         Booking booking = Booking.builder()
                 .user(user)
@@ -254,29 +237,26 @@ public class BookingStateMachine {
         }
 
         // Save booking line items
-        for (SubServiceRequestItem item : request.getSubServices()) {
-            SubService subService = subServiceRepository.findById(item.getSubServiceId()).get();
+        for (var item : pricing.items()) {
             BookingServiceItem lineItem = BookingServiceItem.builder()
                     .booking(booking)
-                    .subService(subService)
-                    .quantity(item.getQuantity())
-                    .unitPrice(subService.getBasePrice())
+                    .service(service)
+                    .subService(item.subService())
+                    .quantity(item.quantity())
+                    .unitPrice(item.unitPrice())
                     .isAdditional(false)
                     .build();
             bookingServiceItemRepository.save(lineItem);
         }
 
-        if (request.getAddons() != null) {
-            for (AddonRequestItem addonReq : request.getAddons()) {
-                ServiceAddon addon = addonRepository.findById(addonReq.getAddonId()).get();
-                BookingAddonItem addonLineItem = BookingAddonItem.builder()
-                        .booking(booking)
-                        .addon(addon)
-                        .quantity(addonReq.getQuantity())
-                        .unitPrice(addon.getPrice())
-                        .build();
-                bookingAddonItemRepository.save(addonLineItem);
-            }
+        for (var add : pricing.addons()) {
+            BookingAddonItem addonLineItem = BookingAddonItem.builder()
+                    .booking(booking)
+                    .addon(add.addon())
+                    .quantity(add.quantity())
+                    .unitPrice(add.unitPrice())
+                    .build();
+            bookingAddonItemRepository.save(addonLineItem);
         }
 
         // Trigger spatial candidate dispatch engine

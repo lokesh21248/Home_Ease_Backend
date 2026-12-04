@@ -22,9 +22,25 @@ public class CatalogDto {
     public static class ServiceResponse {
         private UUID serviceId;
         private String name;
+        private String slug;
+        private String subtitle;
+        private String shortDescription;
         private String description;
         private String imageUrl;
+        private String bannerImageUrl;
+        private BigDecimal basePrice;
+        private BigDecimal startingPrice;
+        private Integer estimatedMinutes;
+        private PricingModel pricingType;
+        private BigDecimal rating;
+        private Integer totalReviews;
         private Boolean isActive;
+        private Boolean isFeatured;
+        private Integer displayOrder;
+        private List<String> bookingTypes;
+        private UUID defaultSubServiceId;
+        private Instant createdAt;
+        private Instant updatedAt;
         private List<SubServiceResponse> subServices;
     }
 
@@ -53,6 +69,7 @@ public class CatalogDto {
     @Builder
     public static class AddonResponse {
         private UUID addonId;
+        private UUID serviceId;
         private UUID subServiceId;
         private String name;
         private BigDecimal price;

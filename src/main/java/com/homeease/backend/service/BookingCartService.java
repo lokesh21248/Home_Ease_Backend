@@ -114,7 +114,19 @@ public class BookingCartService {
             }
             unitPrice = subService.getBasePrice();
         } else {
-            unitPrice = service.getStartingPrice() != null ? service.getStartingPrice() : new BigDecimal("99.00");
+            BigDecimal canonicalPrice = service.getBasePrice() != null && service.getBasePrice().compareTo(BigDecimal.ZERO) > 0
+                    ? service.getBasePrice()
+                    : service.getStartingPrice();
+            if (canonicalPrice == null || canonicalPrice.compareTo(BigDecimal.ZERO) <= 0) {
+                canonicalPrice = subServiceRepository
+                        .findByService_ServiceIdOrderByIsDefaultDescIsActiveDescCreatedAtAsc(service.getServiceId())
+                        .stream()
+                        .map(SubService::getBasePrice)
+                        .filter(Objects::nonNull)
+                        .findFirst()
+                        .orElse(BigDecimal.ZERO);
+            }
+            unitPrice = canonicalPrice;
         }
 
         int addQty = (req.getQuantity() != null && req.getQuantity() > 0) ? req.getQuantity() : 1;

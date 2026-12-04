@@ -88,11 +88,26 @@ public class ExploreServiceManager {
                             "Category not found with id: " + request.getCategoryId()));
         }
 
+        final UUID fallbackCatId = category != null ? category.getServiceId() : null;
+        final UUID requestedCanonical = request.getCanonicalServiceId();
+        UUID canonicalServiceId;
+        if (requestedCanonical != null) {
+            serviceRepository.findById(requestedCanonical)
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Canonical service not found with id: " + requestedCanonical));
+            canonicalServiceId = requestedCanonical;
+        } else {
+            canonicalServiceId = serviceRepository.findFirstByNameIgnoreCase(request.getName().trim())
+                    .map(ServiceEntity::getServiceId)
+                    .orElse(fallbackCatId);
+        }
+
         ExploreService entity = ExploreService.builder()
                 .name(request.getName().trim())
                 .slug(slug)
                 .description(request.getDescription())
                 .category(category)
+                .canonicalServiceId(canonicalServiceId)
                 .imageUrl(request.getImageUrl())
                 .price(request.getPrice())
                 .originalPrice(request.getOriginalPrice())
@@ -129,6 +144,18 @@ public class ExploreServiceManager {
         entity.setSlug(slug);
         entity.setDescription(request.getDescription());
         entity.setCategory(category);
+        final UUID fallbackUpdateCatId = category != null ? category.getServiceId() : null;
+        if (request.getCanonicalServiceId() != null) {
+            serviceRepository.findById(request.getCanonicalServiceId())
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Canonical service not found with id: " + request.getCanonicalServiceId()));
+            entity.setCanonicalServiceId(request.getCanonicalServiceId());
+        } else if (entity.getCanonicalServiceId() == null) {
+            entity.setCanonicalServiceId(
+                    serviceRepository.findFirstByNameIgnoreCase(request.getName().trim())
+                            .map(ServiceEntity::getServiceId)
+                            .orElse(fallbackUpdateCatId));
+        }
         entity.setImageUrl(request.getImageUrl());
         entity.setPrice(request.getPrice());
         entity.setOriginalPrice(request.getOriginalPrice());
@@ -240,6 +267,9 @@ public class ExploreServiceManager {
                 .slug(entity.getSlug())
                 .description(entity.getDescription())
                 .categoryId(entity.getCategory() != null ? entity.getCategory().getServiceId() : null)
+                .canonicalServiceId(entity.getCanonicalServiceId() != null
+                        ? entity.getCanonicalServiceId()
+                        : (entity.getCategory() != null ? entity.getCategory().getServiceId() : null))
                 .categoryName(entity.getCategory() != null ? entity.getCategory().getName() : null)
                 .imageUrl(entity.getImageUrl())
                 .price(entity.getPrice())

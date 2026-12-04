@@ -62,7 +62,47 @@ public interface WorkerRepository extends JpaRepository<Worker, UUID> {
         LIMIT 5
         """, nativeQuery = true)
     List<Worker> findCandidateWorkersNearby(
-            @Param("targetSubServiceId") String targetSubServiceId,
+        @Param("targetSubServiceId") String targetSubServiceId,
+        @Param("userLat") Double userLat,
+        @Param("userLng") Double userLng,
+        @Param("radiusMeters") Double radiusMeters
+    );
+
+    @Query(value = """
+        SELECT w.*
+        FROM workers w
+        WHERE EXISTS (
+            SELECT 1 FROM worker_services ws
+            LEFT JOIN sub_services ss ON ws.sub_service_id = ss.sub_service_id
+            WHERE ws.worker_id = w.worker_id
+              AND (
+                  ss.service_id = CAST(:targetServiceId AS UUID)
+                  OR ws.sub_service_id = CAST(:targetServiceId AS UUID)
+              )
+        )
+          AND w.is_online = true
+          AND w.is_verified = true
+          AND (w.blocked_until IS NULL OR w.blocked_until < CURRENT_TIMESTAMP)
+          AND w.current_lat IS NOT NULL
+          AND w.current_lng IS NOT NULL
+          AND (6371000 * acos(
+                least(1.0, greatest(-1.0,
+                  cos(radians(:userLat)) * cos(radians(w.current_lat)) *
+                  cos(radians(w.current_lng) - radians(:userLng)) +
+                  sin(radians(:userLat)) * sin(radians(w.current_lat))
+                ))
+          )) <= :radiusMeters
+        ORDER BY (6371000 * acos(
+            least(1.0, greatest(-1.0,
+              cos(radians(:userLat)) * cos(radians(w.current_lat)) *
+              cos(radians(w.current_lng) - radians(:userLng)) +
+              sin(radians(:userLat)) * sin(radians(w.current_lat))
+            ))
+        )) ASC
+        LIMIT 5
+        """, nativeQuery = true)
+    List<Worker> findCandidateWorkersNearbyByServiceId(
+            @Param("targetServiceId") String targetServiceId,
             @Param("userLat") Double userLat,
             @Param("userLng") Double userLng,
             @Param("radiusMeters") Double radiusMeters

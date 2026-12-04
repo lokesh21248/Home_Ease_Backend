@@ -43,6 +43,9 @@ public class ExploreService {
     @JsonIgnoreProperties({ "hibernateLazyInitializer", "handler" })
     private ServiceEntity category;
 
+    @Column(name = "canonical_service_id")
+    private UUID canonicalServiceId;
+
     @Column(name = "image_url", nullable = false, columnDefinition = "TEXT")
     private String imageUrl;
 

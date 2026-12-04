@@ -1,17 +1,20 @@
 package com.homeease.backend.controller;
 
 import com.homeease.backend.dto.AdminDto.*;
+import com.homeease.backend.dto.AdminServiceManagementDto.*;
 import com.homeease.backend.dto.CatalogDto.AdminDashboardStats;
 import com.homeease.backend.model.entity.*;
 import com.homeease.backend.model.enums.UserRole;
 import com.homeease.backend.service.AdminService;
 import com.homeease.backend.service.CatalogService;
 import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @RestController
@@ -193,28 +196,61 @@ public class AdminController {
         return ResponseEntity.ok(adminService.updateUserRole(userId, request.getRole()));
     }
 
-    // --- 9. Service Verticals Catalog Management APIs ---
+    // --- 9. Canonical Bookable Services Management APIs ---
     @GetMapping("/services")
-    public ResponseEntity<List<ServiceEntity>> getAllServicesForAdmin() {
-        return ResponseEntity.ok(catalogService.getAllServicesForAdmin());
+    public ResponseEntity<?> getAllServicesForAdmin(
+            @RequestParam(value = "search", required = false) String search,
+            @RequestParam(value = "active", required = false) Boolean active,
+            @RequestParam(value = "featured", required = false) Boolean featured,
+            @RequestParam(value = "page", required = false) Integer page,
+            @RequestParam(value = "size", required = false) Integer size,
+            @RequestParam(value = "paginated", required = false, defaultValue = "false") boolean paginated) {
+        if (paginated || page != null || size != null || search != null || active != null || featured != null) {
+            return ResponseEntity.ok(catalogService.getAdminServicesPaged(
+                    search, active, featured,
+                    page != null ? page : 0,
+                    size != null ? size : 20));
+        }
+        return ResponseEntity.ok(catalogService.getAllBookableServicesForAdmin());
     }
 
     @PostMapping("/services")
-    public ResponseEntity<ServiceEntity> createService(@RequestBody ServiceEntity service) {
-        return ResponseEntity.ok(catalogService.createService(service));
+    public ResponseEntity<BookableServiceAdminResponse> createService(
+            @Valid @RequestBody UpsertBookableServiceRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(catalogService.createBookableService(request));
     }
 
-    @PutMapping("/services/{id}")
-    public ResponseEntity<ServiceEntity> updateService(
-            @PathVariable("id") UUID id,
-            @RequestBody ServiceEntity service) {
-        return ResponseEntity.ok(catalogService.updateService(id, service));
+    @GetMapping("/services/{serviceId}")
+    public ResponseEntity<BookableServiceAdminResponse> getServiceByIdForAdmin(
+            @PathVariable("serviceId") UUID serviceId) {
+        return ResponseEntity.ok(catalogService.getBookableServiceForAdmin(serviceId));
     }
 
-    @DeleteMapping("/services/{id}")
-    public ResponseEntity<String> deleteService(@PathVariable("id") UUID id) {
-        catalogService.deleteService(id);
-        return ResponseEntity.ok("Service vertical soft-deleted successfully.");
+    @PutMapping("/services/{serviceId}")
+    public ResponseEntity<BookableServiceAdminResponse> updateService(
+            @PathVariable("serviceId") UUID serviceId,
+            @Valid @RequestBody UpsertBookableServiceRequest request) {
+        return ResponseEntity.ok(catalogService.updateBookableService(serviceId, request));
+    }
+
+    @PatchMapping("/services/{serviceId}/status")
+    public ResponseEntity<BookableServiceAdminResponse> toggleServiceStatus(
+            @PathVariable("serviceId") UUID serviceId,
+            @Valid @RequestBody ToggleServiceStatusRequest request) {
+        return ResponseEntity.ok(catalogService.toggleBookableServiceStatus(
+                serviceId, Boolean.TRUE.equals(request.getIsActive())));
+    }
+
+    @DeleteMapping("/services/{serviceId}")
+    public ResponseEntity<Map<String, String>> deleteService(@PathVariable("serviceId") UUID serviceId) {
+        String message = catalogService.safeDeleteOrDeactivateService(serviceId);
+        return ResponseEntity.ok(Map.of("message", message));
+    }
+
+    @GetMapping("/catalog/migration-audit")
+    public ResponseEntity<List<MigrationAuditResponse>> getCatalogMigrationAudit() {
+        return ResponseEntity.ok(catalogService.getMigrationAudit());
     }
 
     // --- 10. Sub-Services Catalog Management APIs ---

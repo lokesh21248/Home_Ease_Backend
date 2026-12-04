@@ -79,6 +79,10 @@ public interface BookingRepository extends JpaRepository<Booking, UUID>, JpaSpec
      */
     Optional<Booking> findByIdempotencyKey(String idempotencyKey);
 
+    boolean existsByService_ServiceId(UUID serviceId);
+
+    boolean existsBySlotIdAndStatusNotIn(UUID slotId, Collection<BookingStage> excludedStatuses);
+
     /**
      * Dispatch recovery: instant bookings that were saved but never offered to anyone (the process stopped, or the
      * dispatch transaction failed, between the booking commit and the offers). They are still REQUESTED and have no

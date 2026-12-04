@@ -241,9 +241,22 @@ public class ServiceDetailAndCartSystemTest {
                 .quantity(1)
                 .build();
 
+        SubService defaultSub = SubService.builder()
+                .subServiceId(UUID.randomUUID())
+                .service(service)
+                .name("Hourly Cleaning Service")
+                .pricingType(PricingModel.FIXED)
+                .basePrice(new BigDecimal("199.00"))
+                .estimatedMins(60)
+                .imageUrl("https://firstdoor.com/cleaning.png")
+                .isActive(true)
+                .isDefault(true)
+                .build();
+
         when(cartRepository.findByUser_UserId(userId)).thenReturn(Optional.of(cart));
         when(cartItemRepository.findByCart_CartId(cartId)).thenReturn(List.of(item));
         when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(subServiceRepository.findByService_ServiceIdAndIsDefaultTrue(serviceId)).thenReturn(Optional.of(defaultSub));
         when(bookingRepository.save(any(Booking.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         CheckoutFromCartRequest checkoutReq = CheckoutFromCartRequest.builder()

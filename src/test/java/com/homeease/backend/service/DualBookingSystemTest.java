@@ -151,6 +151,7 @@ public class DualBookingSystemTest {
     void testDynamicTimeSlotsCalculation() {
         LocalDate testDate = futureNonSunday(2); // In future
         when(workerRepository.findAll()).thenReturn(List.of(testWorker));
+        when(workerServiceLinkRepository.existsByWorkerIdAndServiceId(workerId, serviceId)).thenReturn(true);
 
         WorkerAvailability wa = WorkerAvailability.builder()
                 .worker(testWorker)
@@ -195,6 +196,7 @@ public class DualBookingSystemTest {
     void testOverlappingBookingPreventsDoubleBooking() {
         LocalDate testDate = futureNonSunday(1);
         when(workerRepository.findAll()).thenReturn(List.of(testWorker));
+        when(workerServiceLinkRepository.existsByWorkerIdAndServiceId(workerId, serviceId)).thenReturn(true);
 
         WorkerAvailability wa = WorkerAvailability.builder()
                 .worker(testWorker)
@@ -232,6 +234,7 @@ public class DualBookingSystemTest {
     void testWorkerTimeOffMarksDayUnavailable() {
         LocalDate testDate = futureNonSunday(3);
         when(workerRepository.findAll()).thenReturn(List.of(testWorker));
+        when(workerServiceLinkRepository.existsByWorkerIdAndServiceId(workerId, serviceId)).thenReturn(true);
 
         WorkerAvailability wa = WorkerAvailability.builder()
                 .worker(testWorker)

@@ -104,12 +104,21 @@ public class DispatchEngine {
         // 2. Spatial / Candidate Query
         if (candidates.isEmpty()) {
             try {
-                candidates = workerRepository.findCandidateWorkersNearby(
-                        targetSubServiceId.toString(),
-                        booking.getUserLat(),
-                        booking.getUserLng(),
-                        radiusMeters
-                );
+                if (targetSubServiceId != null) {
+                    candidates = workerRepository.findCandidateWorkersNearby(
+                            targetSubServiceId.toString(),
+                            booking.getUserLat(),
+                            booking.getUserLng(),
+                            radiusMeters
+                    );
+                } else if (booking.getService() != null) {
+                    candidates = workerRepository.findCandidateWorkersNearbyByServiceId(
+                            booking.getService().getServiceId().toString(),
+                            booking.getUserLat(),
+                            booking.getUserLng(),
+                            radiusMeters
+                    );
+                }
             } catch (Exception e) {
                 logger.warn("Spatial candidate query fallback: {}", e.getMessage());
                 candidates = workerRepository.findByIsOnlineTrueAndIsVerifiedTrue();
@@ -241,7 +250,7 @@ public class DispatchEngine {
         fcmNotificationService.sendPushNotification(
                 booking.getUser().getUserId(),
                 "Worker Assigned!",
-                "Worker " + worker.getUser().getFullName() + " accepted your booking request. Your verification PIN is " + pinCode
+                "Worker " + worker.getUser().getFullName() + " accepted your booking request. Your 4-digit start PIN appears in the app when your partner arrives."
         );
 
         // Cache active tracking assignment in Redis for live tracking verification
@@ -253,7 +262,6 @@ public class DispatchEngine {
             assignment.put("customerId", booking.getUser().getUserId().toString());
             assignment.put("status", "ACCEPTED");
             assignment.put("trackingActive", false);
-            assignment.put("pinCode", pinCode);
             assignment.put("acceptedAt", Instant.now().toString());
             if (booking.getUserLocation() != null) {
                 assignment.put("customerLat", booking.getUserLocation().getY());

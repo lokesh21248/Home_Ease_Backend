@@ -1,8 +1,10 @@
 package com.homeease.backend.dto;
 
+import com.homeease.backend.model.enums.PricingModel;
 import lombok.*;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -16,12 +18,23 @@ public class ServiceDetailDto {
     public static class ServiceDetailResponse {
         private UUID serviceId;
         private String serviceName;
+        private String slug;
         private String subtitle;
+        private String shortDescription;
         private String description;
+        private String imageUrl;
         private String bannerImage;
+        private String bannerImageUrl;
         private BigDecimal rating;
         private Integer totalReviews;
+        private BigDecimal basePrice;
         private BigDecimal startingPrice;
+        private Integer estimatedMinutes;
+        private PricingModel pricingType;
+        private Boolean isActive;
+        private Boolean isFeatured;
+        private Integer displayOrder;
+        private UUID defaultSubServiceId;
         private List<String> bookingTypes;
         private String cancellationPolicy;
         private ServiceAvailabilityDto serviceAvailability;
@@ -31,7 +44,64 @@ public class ServiceDetailDto {
         private List<HowItWorksDto> howItWorks;
         private List<InstructionDto> instructions;
         private List<ImageDto> galleryImages;
+        private List<CatalogDto.AddonResponse> addons;
         private List<SubServiceResponseItem> subServices;
+        private Instant createdAt;
+        private Instant updatedAt;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class ResolvedServiceResponse {
+        private UUID serviceId;
+        private String name;
+        private String slug;
+        private UUID defaultSubServiceId;
+        private BigDecimal basePrice;
+        private Integer estimatedMinutes;
+        private PricingModel pricingType;
+        private List<String> bookingTypes;
+        private Boolean isActive;
+        private String imageUrl;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class ServiceQuoteRequest {
+        private Integer quantity;
+        private UUID durationId;
+        private UUID packageId;
+        private UUID subServiceId;
+        private List<BookingDto.AddonRequestItem> addons;
+        private String couponCode;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class ServiceQuoteResponse {
+        private UUID serviceId;
+        private UUID defaultSubServiceId;
+        private Integer quantity;
+        private BigDecimal unitPrice;
+        private BigDecimal baseSubtotal;
+        private BigDecimal addonTotal;
+        private BigDecimal discountAmount;
+        private BigDecimal platformFee;
+        private BigDecimal taxAmount;
+        private BigDecimal totalPayable;
+        private Integer estimatedMinutes;
+        private Boolean couponApplied;
+        private String couponCode;
+        private String couponMessage;
     }
 
     @Getter

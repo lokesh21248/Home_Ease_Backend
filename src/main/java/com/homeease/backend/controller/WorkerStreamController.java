@@ -1,7 +1,7 @@
 package com.homeease.backend.controller;
 
-import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.security.JwtService;
+import com.homeease.backend.security.SecurityUtils;
 import com.homeease.backend.service.InstantAcceptService;
 import com.homeease.backend.service.InstantAcceptService.AcceptBookingResult;
 import com.homeease.backend.service.WorkerStreamService;
@@ -49,19 +49,10 @@ public class WorkerStreamController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestBody WorkerPingRequest request) {
 
-        UUID workerId = request.getWorkerId();
-        if (workerId == null && headerUserId != null && !headerUserId.isBlank()) {
-            try {
-                workerId = UUID.fromString(headerUserId.trim());
-            } catch (Exception ignored) {}
-        }
-        if (workerId == null && authHeader != null && !authHeader.isBlank()) {
-            workerId = jwtService.extractUserId(authHeader);
-        }
-
-        if (workerId == null) {
-            throw new ResourceNotFoundException("Worker ID required in ping request.");
-        }
+        // Identity comes ONLY from the verified token. A worker id in the body or an X-User-Id header is honoured
+        // for administrators alone; for everyone else it is ignored, so one partner cannot register presence or a
+        // position for another.
+        UUID workerId = SecurityUtils.resolveAuthenticatedUserId(request.getWorkerId(), headerUserId);
 
         boolean registered = workerStreamService.recordWorkerPing(
                 workerId, request.getLat(), request.getLng(), request.getZone(), request.getAccuracy());
@@ -91,19 +82,10 @@ public class WorkerStreamController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestParam(value = "workerUserId", required = false) UUID queryWorkerUserId) {
 
-        UUID workerUserId = queryWorkerUserId;
-        if (workerUserId == null && headerUserId != null && !headerUserId.isBlank()) {
-            try {
-                workerUserId = UUID.fromString(headerUserId.trim());
-            } catch (Exception ignored) {}
-        }
-        if (workerUserId == null && authHeader != null && !authHeader.isBlank()) {
-            workerUserId = jwtService.extractUserId(authHeader);
-        }
-
-        if (workerUserId == null) {
-            throw new ResourceNotFoundException("Worker user ID required to accept booking.");
-        }
+        // Identity comes ONLY from the verified token (an explicit target is honoured for administrators alone).
+        // The previous order trusted ?workerUserId= and X-User-Id before the token, so any signed-in caller could
+        // accept a booking as another partner.
+        UUID workerUserId = SecurityUtils.resolveAuthenticatedUserId(queryWorkerUserId, headerUserId);
 
         AcceptBookingResult result = instantAcceptService.acceptBooking(bookingId, workerUserId);
         return ResponseEntity.ok(result);

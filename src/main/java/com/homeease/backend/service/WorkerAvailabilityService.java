@@ -47,6 +47,9 @@ public class WorkerAvailabilityService {
     private final BookingSettingsRepository bookingSettingsRepository;
     private final org.springframework.data.redis.core.RedisTemplate<String, String> redisTemplate;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SubServiceRepository subServiceRepository;
+
     @org.springframework.beans.factory.annotation.Autowired
     public WorkerAvailabilityService(WorkerAvailabilityRepository availabilityRepository,
                                      WorkerTimeOffRepository timeOffRepository,
@@ -645,18 +648,42 @@ public class WorkerAvailabilityService {
     }
 
     private List<Worker> findEligibleWorkers(UUID serviceId, UUID subServiceId, String pincode) {
-        List<Worker> raw;
+        Map<UUID, Worker> matched = new LinkedHashMap<>();
+
         if (subServiceId != null) {
             List<WorkerServiceLink> links = workerServiceLinkRepository.findById_SubServiceId(subServiceId);
-            raw = links.stream()
-                    .map(WorkerServiceLink::getWorker)
-                    .filter(w -> w != null && Boolean.TRUE.equals(w.getIsVerified()))
-                    .toList();
-        } else {
-            raw = workerRepository.findAll().stream()
-                    .filter(w -> Boolean.TRUE.equals(w.getIsVerified()))
-                    .toList();
+            for (WorkerServiceLink link : links) {
+                Worker w = link.getWorker();
+                if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())) {
+                    matched.putIfAbsent(w.getWorkerId(), w);
+                }
+            }
         }
+
+        UUID effectiveServiceId = serviceId;
+        if (effectiveServiceId == null && subServiceId != null && subServiceRepository != null) {
+            effectiveServiceId = subServiceRepository.findById(subServiceId)
+                    .map(s -> s.getService() != null ? s.getService().getServiceId() : null)
+                    .orElse(null);
+        }
+
+        if (effectiveServiceId != null) {
+            for (Worker w : workerRepository.findAll()) {
+                if (w != null && w.getWorkerId() != null && !matched.containsKey(w.getWorkerId())
+                        && Boolean.TRUE.equals(w.getIsVerified())
+                        && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), effectiveServiceId)) {
+                    matched.put(w.getWorkerId(), w);
+                }
+            }
+        } else if (subServiceId == null) {
+            for (Worker w : workerRepository.findAll()) {
+                if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())) {
+                    matched.putIfAbsent(w.getWorkerId(), w);
+                }
+            }
+        }
+
+        List<Worker> raw = new ArrayList<>(matched.values());
 
         String cleanPin = pincode != null ? pincode.replaceAll("\\D", "") : "";
         if (cleanPin.length() != 6) {

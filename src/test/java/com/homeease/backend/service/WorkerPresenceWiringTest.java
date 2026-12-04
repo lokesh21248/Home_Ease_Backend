@@ -42,10 +42,14 @@ class WorkerPresenceWiringTest {
         presence = mock(WorkerPresenceService.class);
         when(presence.isEnforced()).thenReturn(true);
         when(presence.heartbeatTtl()).thenReturn(java.time.Duration.ofSeconds(60));
+        WorkerServiceLinkRepository links = mock(WorkerServiceLinkRepository.class);
+        // an eligible partner offers at least one service...
+        when(links.findById_WorkerId(workerId)).thenReturn(java.util.List.of(com.homeease.backend.model.entity.WorkerServiceLink.builder().build()));
         workerService = new WorkerService(workerRepository, mock(UserRepository.class), mock(SubServiceRepository.class),
-                mock(WorkerServiceLinkRepository.class), mock(PaymentRepository.class), mock(ReviewRepository.class),
+                links, mock(PaymentRepository.class), mock(ReviewRepository.class),
                 mock(RedisTemplate.class), presence);
-        worker = Worker.builder().workerId(workerId).isVerified(true).isOnline(false)
+        // ...works in at least one PIN code, and (by default in these tests) has an OLD stored position
+        worker = Worker.builder().workerId(workerId).isVerified(true).isOnline(false).workingPincodes("500081")
                 .currentLat(10.0).currentLng(20.0).lastLocationUpdatedAt(Instant.now().minusSeconds(86_400)).build();
         when(workerRepository.findByUser_UserId(userId)).thenReturn(Optional.of(worker));
         when(workerRepository.save(any(Worker.class))).thenAnswer(i -> i.getArgument(0));
@@ -56,27 +60,33 @@ class WorkerPresenceWiringTest {
     @Test
     void going_online_with_a_fresh_fix_registers_presence_at_that_fix() {
         workerService.toggleOnlineStatus(userId, true, 12.97, 77.59);
-        verify(presence).registerPresence(eq(workerId), eq(12.97), eq(77.59), eq(null), anyString());
+        verify(presence).registerPresence(eq(workerId), eq(12.97), eq(77.59), eq("500081"), anyString());
         assertThat(worker.getCurrentLat()).isEqualTo(12.97);
         assertThat(worker.getLastLocationUpdatedAt()).isAfter(Instant.now().minusSeconds(5));
     }
 
     @Test
-    void going_online_without_a_fresh_fix_does_not_resurrect_the_old_location() {
+    void going_online_without_a_fresh_fix_is_refused_and_does_not_resurrect_the_old_location() {
         Instant stale = worker.getLastLocationUpdatedAt();
-        workerService.toggleOnlineStatus(userId, true, null, null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> workerService.toggleOnlineStatus(userId, true, null, null))
+                .isInstanceOf(com.homeease.backend.exception.WorkerNotEligibleException.class)
+                .satisfies(e -> assertThat(((com.homeease.backend.exception.WorkerNotEligibleException) e)
+                        .getEligibility().missing()).extracting(WorkerEligibility.Requirement::code)
+                        .containsExactly(WorkerEligibility.LOCATION_REQUIRED));
         verify(presence, never()).registerPresence(any(), anyDouble(), anyDouble(), any(), any());
-        assertThat(worker.getIsOnline()).isTrue();                    // explicit status is recorded...
-        assertThat(worker.getLastLocationUpdatedAt()).isEqualTo(stale); // ...but the stale GPS is NOT re-stamped as fresh
+        assertThat(worker.getIsOnline()).as("the backend did not confirm online").isFalse();
+        assertThat(worker.getLastLocationUpdatedAt()).isEqualTo(stale); // the stale GPS is NOT re-stamped as fresh
         assertThat(worker.getCurrentLat()).isEqualTo(10.0);
     }
 
     @Test
     void going_online_with_an_invalid_fix_is_treated_as_no_fix() {
-        workerService.toggleOnlineStatus(userId, true, 0.0, 0.0);
-        workerService.toggleOnlineStatus(userId, true, 95.0, 20.0);
-        workerService.toggleOnlineStatus(userId, true, Double.NaN, 20.0);
+        for (double[] bad : new double[][] {{0.0, 0.0}, {95.0, 20.0}, {Double.NaN, 20.0}}) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> workerService.toggleOnlineStatus(userId, true, bad[0], bad[1]))
+                    .isInstanceOf(com.homeease.backend.exception.WorkerNotEligibleException.class);
+        }
         verify(presence, never()).registerPresence(any(), anyDouble(), anyDouble(), any(), any());
+        assertThat(worker.getIsOnline()).isFalse();
     }
 
     @Test
@@ -92,7 +102,7 @@ class WorkerPresenceWiringTest {
     void legacy_switch_off_restores_stored_fix_behaviour() {
         when(presence.isEnforced()).thenReturn(false);
         workerService.toggleOnlineStatus(userId, true, null, null);
-        verify(presence).registerPresence(eq(workerId), eq(10.0), eq(20.0), eq(null), anyString());
+        verify(presence).registerPresence(eq(workerId), eq(10.0), eq(20.0), eq("500081"), anyString());
     }
 
     // ------------------------------------------------------------------ location updates
@@ -101,7 +111,7 @@ class WorkerPresenceWiringTest {
     void location_update_refreshes_presence_only_for_an_explicitly_online_worker() {
         worker.setIsOnline(true);
         workerService.updateLiveLocation(userId, 12.5, 77.5);
-        verify(presence).registerPresence(eq(workerId), eq(12.5), eq(77.5), eq(null), anyString());
+        verify(presence).registerPresence(eq(workerId), eq(12.5), eq(77.5), eq("500081"), anyString());
     }
 
     @Test

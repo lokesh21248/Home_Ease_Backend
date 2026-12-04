@@ -1,6 +1,7 @@
 package com.homeease.backend.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.homeease.backend.exception.BookingNoLongerAvailableException;
 import com.homeease.backend.exception.JobAlreadyAcceptedException;
 import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.*;
@@ -92,6 +93,10 @@ public class InstantAcceptService {
              messagingTemplate, fcmNotificationService, redisTemplate, objectMapper, null);
     }
 
+    /**
+     * What the accepting partner is told. It deliberately carries NO service-start PIN: that code belongs to the
+     * customer, who shows it to the partner at the door (it is issued, hashed and attempt-limited on arrival).
+     */
     @Getter
     @Builder
     public static class AcceptBookingResult {
@@ -99,9 +104,23 @@ public class InstantAcceptService {
         private final UUID bookingId;
         private final UUID workerId;
         private final String workerName;
-        private final String pinCode;
         private final int version;
         private final String message;
+        /** True when this call only re-confirmed an assignment the same partner already held (a retry). */
+        private final boolean alreadyAccepted;
+    }
+
+    private static boolean isHeldBy(Booking booking, UUID workerUserId) {
+        Worker held = booking.getWorker();
+        return held != null && held.getUser() != null && workerUserId != null
+                && workerUserId.equals(held.getUser().getUserId());
+    }
+
+    /** Stages in which a partner is genuinely assigned (as opposed to cancelled/expired/completed). */
+    private static boolean isActiveAssignmentStage(BookingStage stage) {
+        return stage == BookingStage.ACCEPTED || stage == BookingStage.CONFIRMED
+                || stage == BookingStage.ON_THE_WAY || stage == BookingStage.ARRIVED
+                || stage == BookingStage.IN_PROGRESS;
     }
 
     /**
@@ -126,13 +145,36 @@ public class InstantAcceptService {
         Booking booking = bookingRepository.findByIdForUpdate(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
 
-        // 3. Race condition gate: If another worker already won the race, reject immediately
+        // 3. Idempotency and race gate (the booking row is locked, so this decision cannot race).
         if (booking.getStatus() != BookingStage.SEARCHING &&
             booking.getStatus() != BookingStage.REQUESTED &&
             booking.getStatus() != BookingStage.PENDING) {
-            logger.warn("Worker {} attempted to accept booking {}, but status is already {}. Rejected as JOB_TAKEN.",
+            if (isHeldBy(booking, workerUserId) && isActiveAssignmentStage(booking.getStatus())) {
+                // A retry by the partner who already holds this booking (double tap, retried request, lost
+                // response): answer with the existing assignment. No new PIN, event, tracking session or
+                // notification is created.
+                logger.info("Worker {} re-confirmed existing acceptance of booking {} (status {}).",
+                        workerUserId, bookingId, booking.getStatus());
+                Worker held = booking.getWorker();
+                return AcceptBookingResult.builder()
+                        .success(true)
+                        .alreadyAccepted(true)
+                        .bookingId(booking.getBookingId())
+                        .workerId(held.getWorkerId())
+                        .workerName(held.getUser().getFullName() != null ? held.getUser().getFullName() : "HomeEase Partner")
+                        .version(booking.getVersion() != null ? booking.getVersion() : 0)
+                        .message("Job already accepted by you.")
+                        .build();
+            }
+            if (booking.getWorker() != null && isActiveAssignmentStage(booking.getStatus())) {
+                logger.warn("Worker {} attempted to accept booking {}, but status is already {}. Rejected as JOB_TAKEN.",
+                        workerUserId, bookingId, booking.getStatus());
+                throw new JobAlreadyAcceptedException("This job has already been accepted by another partner.");
+            }
+            logger.warn("Worker {} attempted to accept booking {} in status {}. Rejected as no longer available.",
                     workerUserId, bookingId, booking.getStatus());
-            throw new JobAlreadyAcceptedException("This job has already been accepted by another partner.");
+            throw new BookingNoLongerAvailableException(
+                    "This booking is no longer available. Current status: " + booking.getStatus());
         }
 
         Worker worker = workerRepository.findByUser_UserId(workerUserId)
@@ -183,8 +225,8 @@ public class InstantAcceptService {
         // 8. Atomically DROP all competing pending assignments for this booking
         assignmentRepository.dropOtherPendingAssignments(bookingId, worker.getWorkerId(), AssignmentStatus.DROPPED, now);
 
-        // 9. Cache active tracking in Redis
-        cacheTrackingAssignment(booking, worker, pinCode);
+        // 9. Cache active tracking in Redis (never the customer's PIN)
+        cacheTrackingAssignment(booking, worker);
 
         // 9b. Initialize authoritative tracking session
         if (trackingService != null) {
@@ -196,7 +238,7 @@ public class InstantAcceptService {
         }
 
         // 10. Notify customer & broadcast update
-        notifyCustomerAndBroadcast(booking, worker, pinCode);
+        notifyCustomerAndBroadcast(booking, worker);
 
         String workerName = worker.getUser() != null ? worker.getUser().getFullName() : "HomeEase Partner";
         logger.info("Atomic acceptance WON: Worker {} successfully assigned to booking {} (version bumped to {})",
@@ -204,16 +246,16 @@ public class InstantAcceptService {
 
         return AcceptBookingResult.builder()
                 .success(true)
+                .alreadyAccepted(false)
                 .bookingId(booking.getBookingId())
                 .workerId(worker.getWorkerId())
                 .workerName(workerName)
-                .pinCode(pinCode)
                 .version(booking.getVersion())
                 .message("Job accepted successfully.")
                 .build();
     }
 
-    private void cacheTrackingAssignment(Booking booking, Worker worker, String pinCode) {
+    private void cacheTrackingAssignment(Booking booking, Worker worker) {
         try {
             Map<String, Object> assignment = new HashMap<>();
             assignment.put("bookingId", booking.getBookingId().toString());
@@ -222,7 +264,6 @@ public class InstantAcceptService {
             assignment.put("customerId", booking.getUser() != null ? booking.getUser().getUserId().toString() : "");
             assignment.put("status", "ACCEPTED");
             assignment.put("trackingActive", false);
-            assignment.put("pinCode", pinCode);
             assignment.put("acceptedAt", Instant.now().toString());
             if (booking.getUserLocation() != null) {
                 assignment.put("customerLat", booking.getUserLocation().getY());
@@ -236,7 +277,7 @@ public class InstantAcceptService {
         }
     }
 
-    private void notifyCustomerAndBroadcast(Booking booking, Worker worker, String pinCode) {
+    private void notifyCustomerAndBroadcast(Booking booking, Worker worker) {
         String workerName = worker.getUser() != null ? worker.getUser().getFullName() : "HomeEase Partner";
         UUID customerId = booking.getUser() != null ? booking.getUser().getUserId() : null;
 
@@ -247,7 +288,8 @@ public class InstantAcceptService {
         payload.put("workerName", workerName);
         payload.put("workerPhone", worker.getUser() != null ? worker.getUser().getPhoneNumber() : "");
         payload.put("status", "ACCEPTED");
-        payload.put("pinCode", pinCode);
+        // No PIN here: this payload goes to the shared booking topic. The PIN is issued on arrival and delivered
+        // only on the customer's private channel.
 
         // Only after the acceptance has committed: if the commit fails (for example the booking changed underneath),
         // the customer must not have been told a partner is on the way.

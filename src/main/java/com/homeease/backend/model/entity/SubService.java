@@ -32,7 +32,7 @@ public class SubService {
     @JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
     private ServiceEntity service;
 
-    @Column(name = "name", nullable = false, length = 100)
+    @Column(name = "name", nullable = false, length = 150)
     private String name;
 
     @Enumerated(EnumType.STRING)
@@ -55,6 +55,10 @@ public class SubService {
     @Column(name = "is_active", nullable = false)
     @Builder.Default
     private Boolean isActive = true;
+
+    @Column(name = "is_default", nullable = false)
+    @Builder.Default
+    private Boolean isDefault = false;
 
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)

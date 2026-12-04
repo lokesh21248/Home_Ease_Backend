@@ -80,9 +80,20 @@ public class CartCheckoutService {
         this.pricingEngineService = pricingEngineService;
     }
 
+    /** Used to resolve canonical service -> default sub-service safely in Spring and tests. */
+    @Autowired(required = false)
+    private ServiceDefaultResolutionService resolutionService;
+
     /** Used to open the checkout transaction explicitly. Optional so unit tests that build the service by hand still work. */
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
+
+    private ServiceDefaultResolutionService resolution() {
+        if (resolutionService == null) {
+            resolutionService = new ServiceDefaultResolutionService(null, subServiceRepository);
+        }
+        return resolutionService;
+    }
 
     public void setTransactionManager(PlatformTransactionManager transactionManager) {
         this.transactionManager = transactionManager;
@@ -177,8 +188,13 @@ public class CartCheckoutService {
         // 5. Server-authoritative Pricing Calculation
         PricingEngineService.PriceBreakdown pricing = pricingEngineService.calculateCartPricing(items, req.getCouponCode());
 
-        // 6. Primary Service Vertical & SubService
+        // 6. Primary Service Vertical & SubService Validation
         ServiceEntity primaryService = items.get(0).getService();
+        for (BookingCartItem item : items) {
+            if (item.getService() == null || !Boolean.TRUE.equals(item.getService().getIsActive())) {
+                throw new BadRequestException("One or more services in your cart are currently unavailable.");
+            }
+        }
         UUID firstSubServiceId = null;
 
         // 7. Calculate Duration & Scheduling
@@ -203,6 +219,7 @@ public class CartCheckoutService {
         } catch (Exception e) {
             bType = BookingType.INSTANT;
         }
+        resolution().assertSupportsBookingType(primaryService, bType);
 
         Instant scheduledAt;
         Instant scheduledEndAt;
@@ -247,21 +264,11 @@ public class CartCheckoutService {
 
         booking = bookingRepository.save(booking);
 
-        // 9. Save Line Items & Resolve SubServices
+        // 9. Save Line Items & Resolve Canonical SubServices Deterministically
         for (BookingCartItem item : items) {
-            SubService sub = item.getSubService();
-            if (sub == null) {
-                List<SubService> existingSubs = subServiceRepository.findByService_ServiceIdAndIsActiveTrue(item.getService().getServiceId());
-                if (!existingSubs.isEmpty()) {
-                    sub = existingSubs.get(0);
-                } else {
-                    // Fallback to primary subservice
-                    List<SubService> allSubs = subServiceRepository.findAll();
-                    if (!allSubs.isEmpty()) {
-                        sub = allSubs.get(0);
-                    }
-                }
-            }
+            SubService sub = item.getSubService() != null
+                    ? item.getSubService()
+                    : resolution().resolveDefaultSubService(item.getService());
 
             if (firstSubServiceId == null && sub != null) {
                 firstSubServiceId = sub.getSubServiceId();
@@ -270,6 +277,7 @@ public class CartCheckoutService {
             if (sub != null) {
                 BookingServiceItem bsi = BookingServiceItem.builder()
                         .booking(booking)
+                        .service(item.getService())
                         .subService(sub)
                         .quantity(item.getQuantity())
                         .unitPrice(item.getUnitPrice())

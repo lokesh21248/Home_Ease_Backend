@@ -28,6 +28,18 @@ public class ServiceDetailController {
         return ResponseEntity.ok(serviceDetailService.getServiceDetail(serviceId));
     }
 
+    @GetMapping("/{serviceId}/resolve")
+    public ResponseEntity<ResolvedServiceResponse> resolveServiceForBooking(@PathVariable UUID serviceId) {
+        return ResponseEntity.ok(serviceDetailService.resolveServiceForBooking(serviceId));
+    }
+
+    @PostMapping("/{serviceId}/quote")
+    public ResponseEntity<ServiceQuoteResponse> calculateQuote(
+            @PathVariable UUID serviceId,
+            @RequestBody(required = false) ServiceQuoteRequest request) {
+        return ResponseEntity.ok(serviceDetailService.calculateQuote(serviceId, request));
+    }
+
     /**
      * Get active durations for service
      */

@@ -304,6 +304,48 @@ public class InstantBookingDispatchIntegrationTest {
     }
 
     @Test
+    @DisplayName("TEST 8b: the same worker accepting again is idempotent - same booking back, no second PIN/event/notification")
+    void test8b_sameWorkerAcceptingAgain_isIdempotent() {
+        booking.setStatus(BookingStage.SEARCHING);
+        when(bookingRepository.findByIdForUpdate(bookingId)).thenReturn(Optional.of(booking));
+        when(workerRepository.findByUser_UserId(workerUserId)).thenReturn(Optional.of(worker));
+        when(bookingRepository.save(any(Booking.class))).thenAnswer(i -> i.getArgument(0));
+
+        Booking first = assignmentService.handleWorkerAcceptance(bookingId, workerUserId);
+        String pinAfterFirst = first.getPinCode();
+        assertEquals(BookingStage.ACCEPTED, first.getStatus());
+
+        clearInvocations(bookingRepository, domainEventService, assignmentRepository, messagingTemplate,
+                fcmNotificationService);
+        Booking second = assignmentService.handleWorkerAcceptance(bookingId, workerUserId);
+
+        assertSame(first, second, "the existing assignment is returned");
+        assertEquals(BookingStage.ACCEPTED, second.getStatus());
+        assertEquals(worker, second.getWorker());
+        assertEquals(pinAfterFirst, second.getPinCode(), "no second PIN is generated");
+        verify(bookingRepository, never()).save(any(Booking.class));
+        verifyNoInteractions(domainEventService, assignmentRepository, messagingTemplate, fcmNotificationService);
+    }
+
+    @Test
+    @DisplayName("TEST 8c: another worker accepting an assigned booking gets 'job taken'; a cancelled booking is 'no longer available'")
+    void test8c_otherWorker_andCancelledBooking_areConflicts() {
+        booking.setStatus(BookingStage.SEARCHING);
+        when(bookingRepository.findByIdForUpdate(bookingId)).thenReturn(Optional.of(booking));
+        when(workerRepository.findByUser_UserId(workerUserId)).thenReturn(Optional.of(worker));
+        when(bookingRepository.save(any(Booking.class))).thenAnswer(i -> i.getArgument(0));
+        assignmentService.handleWorkerAcceptance(bookingId, workerUserId);
+
+        UUID otherUserId = UUID.randomUUID();
+        assertThrows(com.homeease.backend.exception.JobAlreadyAcceptedException.class,
+                () -> assignmentService.handleWorkerAcceptance(bookingId, otherUserId));
+
+        booking.setStatus(BookingStage.CANCELLED);
+        assertThrows(com.homeease.backend.exception.BookingNoLongerAvailableException.class,
+                () -> assignmentService.handleWorkerAcceptance(bookingId, otherUserId));
+    }
+
+    @Test
     @DisplayName("TEST 8: Worker accepts booking -> Customer receives assignment confirmation (ACCEPTED)")
     void test8_workerAcceptsBooking() {
         booking.setStatus(BookingStage.SEARCHING);

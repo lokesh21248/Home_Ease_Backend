@@ -153,7 +153,7 @@ class WorkerServiceOnboardingTest {
 
         when(workerRepository.findByUser_UserId(userId)).thenReturn(Optional.of(worker));
         when(workerRepository.save(any(Worker.class))).thenAnswer(inv -> inv.getArgument(0));
-        when(workerServiceLinkRepository.findById_WorkerId(workerId)).thenReturn(List.of());
+        when(workerServiceLinkRepository.findById_WorkerId(workerId)).thenReturn(List.of(com.homeease.backend.model.entity.WorkerServiceLink.builder().build())); // an eligible partner offers a service
 
         WorkerProfileResponse response = workerService.toggleOnlineStatus(userId, true, 12.9716, 77.5946);
 

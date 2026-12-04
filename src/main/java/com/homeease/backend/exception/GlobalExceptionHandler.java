@@ -61,7 +61,11 @@ public class GlobalExceptionHandler {
      * user-safe message, and whether a retry can help. Provider bodies and credentials are never included.
      */
     @ExceptionHandler(RoutingException.class)
-    public ResponseEntity<Map<String, Object>> handleRouting(RoutingException ex) {
+    public ResponseEntity<Map<String, Object>> handleRouting(RoutingException ex,
+            jakarta.servlet.http.HttpServletRequest request) {
+        // One line per failed route request. The path carries only the booking id, never coordinates or tokens.
+        log.info("[ROUTE_DIAG] status={} code={} path={}", ex.getCode().status().value(), ex.getCode().name(),
+                request.getRequestURI());
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("timestamp", Instant.now().toString());
         body.put("status", ex.getCode().status().value());
@@ -110,6 +114,47 @@ public class GlobalExceptionHandler {
         body.put("error", "WORKER_BUSY");
         body.put("message", ex.getMessage());
 
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
+    /**
+     * A different partner already holds the booking, or it can no longer be accepted: 409 Conflict. Without these
+     * explicit handlers the generic RuntimeException fallback answered 400, which a client cannot tell apart from a
+     * malformed request (and the worker app treated as "remove the booking").
+     */
+    @ExceptionHandler(JobAlreadyAcceptedException.class)
+    public ResponseEntity<Map<String, Object>> handleJobAlreadyAccepted(JobAlreadyAcceptedException ex) {
+        log.info("Acceptance refused, booking already taken: {}", ex.getMessage());
+        return conflictBody("JOB_ALREADY_ACCEPTED", ex.getMessage());
+    }
+
+    @ExceptionHandler(BookingNoLongerAvailableException.class)
+    public ResponseEntity<Map<String, Object>> handleBookingNoLongerAvailable(BookingNoLongerAvailableException ex) {
+        log.info("Acceptance refused, booking no longer available: {}", ex.getMessage());
+        return conflictBody("BOOKING_NO_LONGER_AVAILABLE", ex.getMessage());
+    }
+
+    /** The partner cannot go online yet: 409 with the exact list of what is missing. */
+    @ExceptionHandler(WorkerNotEligibleException.class)
+    public ResponseEntity<Map<String, Object>> handleWorkerNotEligible(WorkerNotEligibleException ex) {
+        log.info("Go-online refused, partner not eligible: {}", ex.getMessage());
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", Instant.now().toString());
+        body.put("status", HttpStatus.CONFLICT.value());
+        body.put("error", "WORKER_NOT_ELIGIBLE");
+        body.put("code", "WORKER_NOT_ELIGIBLE");
+        body.put("message", ex.getMessage());
+        body.put("missingRequirements", ex.getEligibility().missing());
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
+    private static ResponseEntity<Map<String, Object>> conflictBody(String code, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", Instant.now().toString());
+        body.put("status", HttpStatus.CONFLICT.value());
+        body.put("error", code);
+        body.put("code", code);
+        body.put("message", message);
         return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 
@@ -197,9 +242,20 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body);
     }
 
-    /**
-     * Handles invalid or expired OTP verification.
-     */
+    @ExceptionHandler(org.springframework.web.server.ResponseStatusException.class)
+    public ResponseEntity<Map<String, Object>> handleResponseStatusException(
+            org.springframework.web.server.ResponseStatusException ex) {
+        HttpStatus status = HttpStatus.resolve(ex.getStatusCode().value());
+        String errorName = status != null ? status.name() : "HTTP_" + ex.getStatusCode().value();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", Instant.now().toString());
+        body.put("status", ex.getStatusCode().value());
+        body.put("error", errorName);
+        body.put("message", ex.getReason() != null ? ex.getReason() : ex.getMessage());
+        return ResponseEntity.status(ex.getStatusCode()).body(body);
+    }
+
+    /** Handles invalid or expired OTP verification. */
     @ExceptionHandler(com.homeease.backend.service.AuthService.OtpApiException.class)
     public ResponseEntity<Map<String, Object>> handleOtpApi(com.homeease.backend.service.AuthService.OtpApiException ex) {
         Map<String, Object> body = new LinkedHashMap<>();

@@ -3,5 +3,6 @@ package com.homeease.backend.model.enums;
 public enum PricingModel {
     FIXED,
     HOURLY,
-    PER_UNIT
+    PER_UNIT,
+    STARTING_FROM
 }
