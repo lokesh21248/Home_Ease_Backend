@@ -2,7 +2,9 @@ package com.homeease.backend.dto;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
 import com.homeease.backend.model.enums.DiscountModel;
+import com.homeease.backend.model.enums.GenderPreference;
 import com.homeease.backend.model.enums.PricingModel;
+import com.homeease.backend.model.enums.ServiceStatus;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import lombok.*;
@@ -21,6 +23,8 @@ public class CatalogDto {
     @Builder
     public static class ServiceResponse {
         private UUID serviceId;
+        private String serviceCode;
+        private ServiceStatus status;
         private String name;
         private String slug;
         private String subtitle;
@@ -30,7 +34,16 @@ public class CatalogDto {
         private String bannerImageUrl;
         private BigDecimal basePrice;
         private BigDecimal startingPrice;
+        private BigDecimal mrp;
         private Integer estimatedMinutes;
+        private Integer minDurationMinutes;
+        private Integer maxDurationMinutes;
+        private Integer additionalIntervalMinutes;
+        private BigDecimal additionalIntervalPrice;
+        private BigDecimal gstPercentage;
+        private BigDecimal workerPayout;
+        private BigDecimal platformCommission;
+        private Boolean requireConfirmedQuote;
         private PricingModel pricingType;
         private BigDecimal rating;
         private Integer totalReviews;
@@ -38,6 +51,23 @@ public class CatalogDto {
         private Boolean isFeatured;
         private Integer displayOrder;
         private List<String> bookingTypes;
+        private Boolean instantBookingEnabled;
+        private Boolean scheduledBookingEnabled;
+        private Integer advanceBookingDays;
+        private Integer minNoticeMinutes;
+        private Integer bufferDurationMinutes;
+        private String cancellationPolicy;
+        private List<String> includedTasks;
+        private List<String> excludedTasks;
+        private List<String> eligibleSkills;
+        private GenderPreference genderPreference;
+        private String equipmentRequirements;
+        private Boolean requireCompletionPhoto;
+        private Boolean requireStartPin;
+        private Boolean allPincodesEnabled;
+        private List<String> availablePincodes;
+        private Boolean serviceableForPincode;
+        private Integer pricingVersion;
         private UUID defaultSubServiceId;
         private Instant createdAt;
         private Instant updatedAt;

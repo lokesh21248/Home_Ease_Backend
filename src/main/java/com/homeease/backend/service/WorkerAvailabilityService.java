@@ -50,6 +50,12 @@ public class WorkerAvailabilityService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private SubServiceRepository subServiceRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceRepository serviceRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerServiceEligibilityRepository eligibilityRepository;
+
     @org.springframework.beans.factory.annotation.Autowired
     public WorkerAvailabilityService(WorkerAvailabilityRepository availabilityRepository,
                                      WorkerTimeOffRepository timeOffRepository,
@@ -301,7 +307,13 @@ public class WorkerAvailabilityService {
     @Transactional(readOnly = true)
     public List<AvailableDateDto> getAvailableDates(UUID serviceId, UUID subServiceId, int daysAhead) {
         BookingSettings settings = getEffectiveSettings(serviceId);
-        int maxDays = (daysAhead > 0 && daysAhead <= 30) ? daysAhead : settings.getAdvanceBookingDays();
+        ServiceEntity targetService = (serviceId != null && serviceRepository != null)
+                ? serviceRepository.findById(serviceId).orElse(null) : null;
+        int defaultAdvanceDays = (targetService != null && targetService.getAdvanceBookingDays() != null
+                && targetService.getAdvanceBookingDays() > 0)
+                ? targetService.getAdvanceBookingDays()
+                : (settings.getAdvanceBookingDays() != null ? settings.getAdvanceBookingDays() : 14);
+        int maxDays = (daysAhead > 0 && daysAhead <= 30) ? daysAhead : defaultAdvanceDays;
         LocalDate today = LocalDate.now(IST_ZONE);
 
         List<AvailableDateDto> result = new ArrayList<>();
@@ -394,11 +406,18 @@ public class WorkerAvailabilityService {
             return Collections.emptyList();
         }
 
-        // 4. Booking Settings
+        // 4. Booking Settings (merged with V29 ServiceEntity overrides)
         BookingSettings settings = getEffectiveSettings(serviceId);
+        ServiceEntity targetService = (serviceId != null && serviceRepository != null)
+                ? serviceRepository.findById(serviceId).orElse(null) : null;
         int slotDurationMins = settings.getSlotDurationMins() != null ? settings.getSlotDurationMins() : 60;
+        if (targetService != null && targetService.getMinDurationMinutes() != null && targetService.getMinDurationMinutes() >= 15) {
+            slotDurationMins = targetService.getMinDurationMinutes();
+        }
         int maxCapacity = settings.getMaxBookingCapacityPerSlot() != null ? settings.getMaxBookingCapacityPerSlot() : 10;
-        int minNoticeMins = settings.getMinBookingNoticeMins() != null ? settings.getMinBookingNoticeMins() : 30;
+        int minNoticeMins = (targetService != null && targetService.getMinNoticeMinutes() != null)
+                ? targetService.getMinNoticeMinutes()
+                : (settings.getMinBookingNoticeMins() != null ? settings.getMinBookingNoticeMins() : 30);
 
         // 5. Operating Window Boundaries
         LocalTime minStart = (override != null && override.getCustomOpenTime() != null)
@@ -668,6 +687,15 @@ public class WorkerAvailabilityService {
         }
 
         if (effectiveServiceId != null) {
+            if (eligibilityRepository != null) {
+                for (WorkerServiceEligibility wse : eligibilityRepository.findByService_ServiceIdAndApprovalStatus(
+                        effectiveServiceId, com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus.APPROVED)) {
+                    Worker w = wse.getWorker();
+                    if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())) {
+                        matched.putIfAbsent(w.getWorkerId(), w);
+                    }
+                }
+            }
             for (Worker w : workerRepository.findAll()) {
                 if (w != null && w.getWorkerId() != null && !matched.containsKey(w.getWorkerId())
                         && Boolean.TRUE.equals(w.getIsVerified())
@@ -683,7 +711,33 @@ public class WorkerAvailabilityService {
             }
         }
 
-        List<Worker> raw = new ArrayList<>(matched.values());
+        ServiceEntity targetService = (effectiveServiceId != null && serviceRepository != null)
+                ? serviceRepository.findById(effectiveServiceId).orElse(null) : null;
+        com.homeease.backend.model.enums.GenderPreference genderPref =
+                (targetService != null && targetService.getGenderPreference() != null)
+                        ? targetService.getGenderPreference()
+                        : com.homeease.backend.model.enums.GenderPreference.ANY;
+
+        final UUID filterServiceId = effectiveServiceId;
+        List<Worker> raw = matched.values().stream()
+                .filter(w -> {
+                    if (filterServiceId != null && eligibilityRepository != null) {
+                        Optional<WorkerServiceEligibility> wse =
+                                eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(w.getWorkerId(), filterServiceId);
+                        if (wse.isPresent() && wse.get().getApprovalStatus()
+                                != com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus.APPROVED) {
+                            return false;
+                        }
+                    }
+                    if (genderPref != com.homeease.backend.model.enums.GenderPreference.ANY) {
+                        String wg = w.getGender() != null ? w.getGender().trim() : "";
+                        if (!genderPref.name().equalsIgnoreCase(wg)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                })
+                .toList();
 
         String cleanPin = pincode != null ? pincode.replaceAll("\\D", "") : "";
         if (cleanPin.length() != 6) {

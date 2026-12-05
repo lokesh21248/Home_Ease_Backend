@@ -4,6 +4,7 @@ import com.homeease.backend.dto.AdminDto.*;
 import com.homeease.backend.dto.AdminServiceManagementDto.*;
 import com.homeease.backend.dto.CatalogDto.AdminDashboardStats;
 import com.homeease.backend.model.entity.*;
+import com.homeease.backend.model.enums.ServiceStatus;
 import com.homeease.backend.model.enums.UserRole;
 import com.homeease.backend.service.AdminService;
 import com.homeease.backend.service.CatalogService;
@@ -202,12 +203,13 @@ public class AdminController {
             @RequestParam(value = "search", required = false) String search,
             @RequestParam(value = "active", required = false) Boolean active,
             @RequestParam(value = "featured", required = false) Boolean featured,
+            @RequestParam(value = "status", required = false) ServiceStatus status,
             @RequestParam(value = "page", required = false) Integer page,
             @RequestParam(value = "size", required = false) Integer size,
             @RequestParam(value = "paginated", required = false, defaultValue = "false") boolean paginated) {
-        if (paginated || page != null || size != null || search != null || active != null || featured != null) {
+        if (paginated || page != null || size != null || search != null || active != null || featured != null || status != null) {
             return ResponseEntity.ok(catalogService.getAdminServicesPaged(
-                    search, active, featured,
+                    search, active, featured, status,
                     page != null ? page : 0,
                     size != null ? size : 20));
         }
@@ -234,12 +236,58 @@ public class AdminController {
         return ResponseEntity.ok(catalogService.updateBookableService(serviceId, request));
     }
 
+    @PatchMapping("/services/{serviceId}/pricing")
+    public ResponseEntity<BookableServiceAdminResponse> updateServicePricing(
+            @PathVariable("serviceId") UUID serviceId,
+            @Valid @RequestBody UpdateServicePricingRequest request) {
+        return ResponseEntity.ok(catalogService.updateServicePricing(serviceId, request));
+    }
+
+    @PostMapping("/services/{serviceId}/publish")
+    public ResponseEntity<BookableServiceAdminResponse> publishService(
+            @PathVariable("serviceId") UUID serviceId) {
+        return ResponseEntity.ok(catalogService.publishService(serviceId));
+    }
+
     @PatchMapping("/services/{serviceId}/status")
     public ResponseEntity<BookableServiceAdminResponse> toggleServiceStatus(
             @PathVariable("serviceId") UUID serviceId,
             @Valid @RequestBody ToggleServiceStatusRequest request) {
         return ResponseEntity.ok(catalogService.toggleBookableServiceStatus(
                 serviceId, Boolean.TRUE.equals(request.getIsActive())));
+    }
+
+    @GetMapping("/services/{serviceId}/pincodes")
+    public ResponseEntity<List<String>> getServicePincodes(@PathVariable("serviceId") UUID serviceId) {
+        return ResponseEntity.ok(catalogService.getServicePincodes(serviceId));
+    }
+
+    @PutMapping("/services/{serviceId}/pincodes")
+    public ResponseEntity<BookableServiceAdminResponse> updateServicePincodes(
+            @PathVariable("serviceId") UUID serviceId,
+            @Valid @RequestBody UpdateServicePincodesRequest request) {
+        return ResponseEntity.ok(catalogService.updateServicePincodes(serviceId, request));
+    }
+
+    @GetMapping("/services/{serviceId}/workers")
+    public ResponseEntity<List<WorkerEligibilitySummary>> getServiceWorkers(
+            @PathVariable("serviceId") UUID serviceId) {
+        return ResponseEntity.ok(catalogService.getServiceWorkers(serviceId));
+    }
+
+    @PutMapping("/services/{serviceId}/workers")
+    public ResponseEntity<List<WorkerEligibilitySummary>> assignWorkersToService(
+            @PathVariable("serviceId") UUID serviceId,
+            @Valid @RequestBody AssignWorkersToServiceRequest request) {
+        return ResponseEntity.ok(catalogService.assignWorkersToService(serviceId, request.getWorkerIds()));
+    }
+
+    @PatchMapping("/services/{serviceId}/workers/{workerId}")
+    public ResponseEntity<WorkerEligibilitySummary> decideWorkerEligibility(
+            @PathVariable("serviceId") UUID serviceId,
+            @PathVariable("workerId") UUID workerId,
+            @Valid @RequestBody WorkerEligibilityDecisionRequest request) {
+        return ResponseEntity.ok(catalogService.decideWorkerEligibility(serviceId, workerId, request));
     }
 
     @DeleteMapping("/services/{serviceId}")

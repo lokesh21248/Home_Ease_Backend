@@ -3,6 +3,7 @@ package com.homeease.backend.service;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homeease.backend.dto.BookingDto.AddonRequestItem;
+import com.homeease.backend.dto.BookingDto.SubServiceRequestItem;
 import com.homeease.backend.dto.CatalogDto.AddonResponse;
 import com.homeease.backend.dto.ServiceDetailDto.*;
 import com.homeease.backend.exception.BadRequestException;
@@ -15,7 +16,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -24,7 +27,6 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 @Service
-@Transactional(readOnly = true)
 public class ServiceDetailService {
 
     private static final Logger log = LoggerFactory.getLogger(ServiceDetailService.class);
@@ -43,6 +45,13 @@ public class ServiceDetailService {
     private final ServiceAddonRepository addonRepository;
     private final CouponRepository couponRepository;
     private final ServiceDefaultResolutionService resolutionService;
+    private final ServiceAvailablePincodeRepository serviceAvailablePincodeRepository;
+
+    @Autowired(required = false)
+    private ServiceCatalogSyncService syncService;
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
 
     public ServiceDetailService(
             ServiceRepository serviceRepository,
@@ -56,7 +65,7 @@ public class ServiceDetailService {
             ObjectMapper objectMapper) {
         this(serviceRepository, durationRepository, packageRepository, featureRepository,
                 howItWorksRepository, instructionRepository, imageRepository, subServiceRepository,
-                objectMapper, null, null, new ServiceDefaultResolutionService(serviceRepository, subServiceRepository));
+                objectMapper, null, null, new ServiceDefaultResolutionService(serviceRepository, subServiceRepository), null);
     }
 
     @Autowired
@@ -72,7 +81,8 @@ public class ServiceDetailService {
             ObjectMapper objectMapper,
             ServiceAddonRepository addonRepository,
             CouponRepository couponRepository,
-            ServiceDefaultResolutionService resolutionService) {
+            ServiceDefaultResolutionService resolutionService,
+            @Autowired(required = false) ServiceAvailablePincodeRepository serviceAvailablePincodeRepository) {
         this.serviceRepository = serviceRepository;
         this.durationRepository = durationRepository;
         this.packageRepository = packageRepository;
@@ -87,12 +97,36 @@ public class ServiceDetailService {
         this.resolutionService = resolutionService != null
                 ? resolutionService
                 : new ServiceDefaultResolutionService(serviceRepository, subServiceRepository);
+        this.serviceAvailablePincodeRepository = serviceAvailablePincodeRepository;
     }
 
     /**
-     * Get complete dynamic service detail by service ID (Pronto / Urban Company style)
+     * Get complete dynamic service detail by service ID (Redis read-through outside DB TX).
      */
     public ServiceDetailResponse getServiceDetail(UUID serviceId) {
+        if (syncService != null) {
+            ServiceDetailResponse cached = syncService.readCache(
+                    syncService.detailCacheKey(serviceId),
+                    new TypeReference<ServiceDetailResponse>() {});
+            if (cached != null) {
+                return cached;
+            }
+        }
+        ServiceDetailResponse response;
+        if (transactionManager != null) {
+            TransactionTemplate tt = new TransactionTemplate(transactionManager);
+            tt.setReadOnly(true);
+            response = tt.execute(status -> loadServiceDetailFromDb(serviceId));
+        } else {
+            response = loadServiceDetailFromDb(serviceId);
+        }
+        if (syncService != null && response != null) {
+            syncService.writeCache(syncService.detailCacheKey(serviceId), response);
+        }
+        return response;
+    }
+
+    private ServiceDetailResponse loadServiceDetailFromDb(UUID serviceId) {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found with id: " + serviceId));
 
@@ -245,8 +279,39 @@ public class ServiceDetailService {
                 .instantEtaMinutes(Boolean.TRUE.equals(service.getIsActive()) ? 18 : null)
                 .build();
 
+        List<String> includedTasks = resolutionService.parseStringListJson(service.getIncludedTasksJson());
+        if (includedTasks.isEmpty() && !features.isEmpty()) {
+            includedTasks = features.stream()
+                    .filter(f -> Boolean.TRUE.equals(f.getIsIncluded()))
+                    .map(FeatureDto::getTitle)
+                    .filter(Objects::nonNull)
+                    .toList();
+        }
+        List<String> excludedTasks = resolutionService.parseStringListJson(service.getExcludedTasksJson());
+        if (excludedTasks.isEmpty() && !features.isEmpty()) {
+            excludedTasks = features.stream()
+                    .filter(f -> !Boolean.TRUE.equals(f.getIsIncluded()))
+                    .map(FeatureDto::getTitle)
+                    .filter(Objects::nonNull)
+                    .toList();
+        }
+        List<String> eligibleSkills = resolutionService.parseStringListJson(service.getEligibleSkillsJson());
+        List<String> availablePincodes = serviceAvailablePincodeRepository != null
+                ? serviceAvailablePincodeRepository.findByService_ServiceIdAndIsActiveTrueOrderByPincodeAsc(serviceId)
+                        .stream().map(ServiceAvailablePincode::getPincode).toList()
+                : Collections.emptyList();
+
+        int minDur = (service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0)
+                ? service.getMinDurationMinutes()
+                : estimatedMins;
+        int maxDur = (service.getMaxDurationMinutes() != null && service.getMaxDurationMinutes() >= minDur)
+                ? service.getMaxDurationMinutes()
+                : Math.max(minDur, 240);
+
         return ServiceDetailResponse.builder()
                 .serviceId(service.getServiceId())
+                .serviceCode(service.getServiceCode())
+                .status(service.getStatus())
                 .serviceName(service.getName())
                 .slug(service.getSlug())
                 .subtitle(service.getSubtitle() != null ? service.getSubtitle() : service.getDescription())
@@ -259,16 +324,41 @@ public class ServiceDetailService {
                 .totalReviews(service.getTotalReviews() != null ? service.getTotalReviews() : 0)
                 .basePrice(effectiveBasePrice)
                 .startingPrice(startingPrice)
+                .mrp(service.getMrp())
                 .estimatedMinutes(estimatedMins)
+                .minDurationMinutes(minDur)
+                .maxDurationMinutes(maxDur)
+                .additionalIntervalMinutes(service.getAdditionalIntervalMinutes() != null ? service.getAdditionalIntervalMinutes() : 30)
+                .additionalIntervalPrice(service.getAdditionalIntervalPrice() != null ? service.getAdditionalIntervalPrice() : BigDecimal.ZERO)
+                .gstPercentage(service.getGstPercentage() != null ? service.getGstPercentage() : BigDecimal.ZERO)
+                .workerPayout(service.getWorkerPayout())
+                .platformCommission(service.getPlatformCommission())
+                .requireConfirmedQuote(Boolean.TRUE.equals(service.getRequireConfirmedQuote())
+                        || service.getPricingType() == PricingModel.STARTING_FROM)
                 .pricingType(service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED)
                 .isActive(service.getIsActive())
                 .isFeatured(Boolean.TRUE.equals(service.getIsFeatured()))
                 .displayOrder(service.getDisplayOrder() != null ? service.getDisplayOrder() : 0)
                 .defaultSubServiceId(defaultSubId)
                 .bookingTypes(bookingTypes)
+                .instantBookingEnabled(service.getInstantBookingEnabled() != null ? service.getInstantBookingEnabled() : bookingTypes.contains("INSTANT"))
+                .scheduledBookingEnabled(service.getScheduledBookingEnabled() != null ? service.getScheduledBookingEnabled() : bookingTypes.contains("SCHEDULED"))
+                .advanceBookingDays(service.getAdvanceBookingDays() != null ? service.getAdvanceBookingDays() : 14)
+                .minNoticeMinutes(service.getMinNoticeMinutes() != null ? service.getMinNoticeMinutes() : 30)
+                .bufferDurationMinutes(service.getBufferDurationMinutes() != null ? service.getBufferDurationMinutes() : 15)
                 .cancellationPolicy(service.getCancellationPolicy() != null
                         ? service.getCancellationPolicy()
                         : "Free cancellation up to 2 hours before scheduled slot.")
+                .includedTasks(includedTasks)
+                .excludedTasks(excludedTasks)
+                .eligibleSkills(eligibleSkills)
+                .genderPreference(service.getGenderPreference())
+                .equipmentRequirements(service.getEquipmentRequirements())
+                .requireCompletionPhoto(Boolean.TRUE.equals(service.getRequireCompletionPhoto()))
+                .requireStartPin(service.getRequireStartPin() != null ? service.getRequireStartPin() : true)
+                .allPincodesEnabled(service.getAllPincodesEnabled() != null ? service.getAllPincodesEnabled() : true)
+                .availablePincodes(availablePincodes)
+                .pricingVersion(service.getPricingVersion() != null ? service.getPricingVersion() : 1)
                 .serviceAvailability(availability)
                 .durations(durations)
                 .packages(packages)
@@ -283,24 +373,33 @@ public class ServiceDetailService {
                 .build();
     }
 
+    @Transactional(readOnly = true)
     public ResolvedServiceResponse resolveServiceForBooking(UUID serviceId) {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
         SubService defaultSub = resolutionService.resolveDefaultSubService(service);
+        int minDur = (service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0)
+                ? service.getMinDurationMinutes()
+                : resolutionService.resolveEffectiveMinutes(service);
         return ResolvedServiceResponse.builder()
                 .serviceId(service.getServiceId())
+                .serviceCode(service.getServiceCode())
                 .name(service.getName())
                 .slug(service.getSlug())
                 .defaultSubServiceId(defaultSub.getSubServiceId())
                 .basePrice(resolutionService.resolveEffectiveBasePrice(service))
-                .estimatedMinutes(resolutionService.resolveEffectiveMinutes(service))
+                .estimatedMinutes(minDur)
+                .minDurationMinutes(minDur)
+                .maxDurationMinutes(service.getMaxDurationMinutes() != null ? service.getMaxDurationMinutes() : Math.max(minDur, 240))
                 .pricingType(service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED)
+                .pricingVersion(service.getPricingVersion() != null ? service.getPricingVersion() : 1)
                 .bookingTypes(resolutionService.parseBookingTypes(service.getBookingTypes()))
                 .isActive(service.getIsActive())
                 .imageUrl(service.getImageUrl())
                 .build();
     }
 
+    @Transactional(readOnly = true)
     public ServiceQuoteResponse calculateQuote(UUID serviceId, ServiceQuoteRequest req) {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
@@ -308,132 +407,68 @@ public class ServiceDetailService {
             throw new BadRequestException("Service '" + service.getName() + "' is currently unavailable.");
         }
 
-        SubService resolvedSub = resolutionService.validateAndResolveSubService(
-                service, req != null ? req.getSubServiceId() : null, null);
+        List<SubServiceRequestItem> subReq = (req != null && req.getSubServiceId() != null)
+                ? List.of(SubServiceRequestItem.builder()
+                        .subServiceId(req.getSubServiceId())
+                        .quantity(req.getQuantity() != null ? req.getQuantity() : 1)
+                        .build())
+                : null;
 
         int qty = (req != null && req.getQuantity() != null && req.getQuantity() > 0) ? req.getQuantity() : 1;
-        BigDecimal unitPrice = resolutionService.resolveEffectiveBasePrice(service);
-        int estimatedMinutes = resolutionService.resolveEffectiveMinutes(service);
+        ServiceDefaultResolutionService.ResolvedBookingPricing resolved = resolutionService.resolveLineItemsAndPrice(
+                service,
+                null,
+                subReq,
+                qty,
+                req != null ? req.getDurationId() : null,
+                req != null ? req.getRequestedDurationMinutes() : null,
+                req != null ? req.getPackageId() : null,
+                req != null ? req.getAddons() : null,
+                req != null ? req.getCouponCode() : null,
+                req != null ? req.getPincode() : null,
+                null, // quote returns latest pricing without failing with 409; indicates priceChanged instead
+                req != null ? req.getQuoteConfirmed() : null,
+                req != null ? req.getConfirmedQuoteAmount() : null,
+                false,
+                false);
 
-        if (req != null && req.getPackageId() != null) {
-            ServicePackage pkg = packageRepository.findByPackageIdAndService_ServiceId(req.getPackageId(), serviceId)
-                    .orElseThrow(() -> new BadRequestException("Selected package does not belong to service " + serviceId));
-            if (!Boolean.TRUE.equals(pkg.getIsActive())) {
-                throw new BadRequestException("Selected service package is currently inactive.");
-            }
-            unitPrice = pkg.getPrice();
-            if (pkg.getDurationMins() != null && pkg.getDurationMins() > 0) {
-                estimatedMinutes = pkg.getDurationMins();
-            }
-        } else if (req != null && req.getDurationId() != null) {
-            ServiceDuration dur = durationRepository.findByDurationIdAndService_ServiceId(req.getDurationId(), serviceId)
-                    .orElseThrow(() -> new BadRequestException("Selected duration does not belong to service " + serviceId));
-            if (!Boolean.TRUE.equals(dur.getIsActive())) {
-                throw new BadRequestException("Selected duration is currently inactive.");
-            }
-            unitPrice = dur.getPrice();
-            if (dur.getMinutes() != null && dur.getMinutes() > 0) {
-                estimatedMinutes = dur.getMinutes();
-            }
-        } else if (req != null && req.getSubServiceId() != null) {
-            unitPrice = resolvedSub.getBasePrice();
-            if (resolvedSub.getEstimatedMins() != null && resolvedSub.getEstimatedMins() > 0) {
-                estimatedMinutes = resolvedSub.getEstimatedMins();
-            }
-        }
-
-        BigDecimal baseSubtotal = unitPrice.multiply(BigDecimal.valueOf(qty)).setScale(2, RoundingMode.HALF_UP);
-        BigDecimal addonTotal = BigDecimal.ZERO;
-
-        if (req != null && req.getAddons() != null && addonRepository != null) {
-            for (AddonRequestItem addonReq : req.getAddons()) {
-                if (addonReq == null || addonReq.getAddonId() == null) continue;
-                int addonQty = (addonReq.getQuantity() != null && addonReq.getQuantity() > 0) ? addonReq.getQuantity() : 1;
-                ServiceAddon addon = addonRepository.findById(addonReq.getAddonId())
-                        .orElseThrow(() -> new BadRequestException("Add-on not found: " + addonReq.getAddonId()));
-                UUID addonServiceId = addon.getService() != null
-                        ? addon.getService().getServiceId()
-                        : (addon.getSubService() != null && addon.getSubService().getService() != null
-                                ? addon.getSubService().getService().getServiceId()
-                                : null);
-                if (!serviceId.equals(addonServiceId) || !Boolean.TRUE.equals(addon.getIsActive())) {
-                    throw new BadRequestException("Selected add-on is invalid or inactive for this service.");
-                }
-                addonTotal = addonTotal.add(addon.getPrice().multiply(BigDecimal.valueOf(addonQty)));
-            }
-        }
-        addonTotal = addonTotal.setScale(2, RoundingMode.HALF_UP);
-
-        BigDecimal subtotal = baseSubtotal.add(addonTotal).setScale(2, RoundingMode.HALF_UP);
-        BigDecimal platformFee = subtotal.compareTo(BigDecimal.ZERO) > 0 ? STANDARD_CONVENIENCE_FEE : BigDecimal.ZERO;
-        BigDecimal taxAmount = subtotal.add(platformFee).multiply(GST_RATE).setScale(2, RoundingMode.HALF_UP);
-
-        BigDecimal discountAmount = BigDecimal.ZERO;
-        boolean couponApplied = false;
-        String appliedCode = null;
-        String couponMessage = null;
-
-        if (req != null && req.getCouponCode() != null && !req.getCouponCode().isBlank() && couponRepository != null) {
-            String code = req.getCouponCode().trim().toUpperCase(Locale.ROOT);
-            Optional<Coupon> opt = couponRepository.findByCodeAndIsActiveTrue(code);
-            if (opt.isEmpty()) {
-                couponMessage = "Invalid or inactive coupon code.";
-            } else {
-                Coupon c = opt.get();
-                Instant now = Instant.now();
-                boolean timeValid = (c.getValidFrom() == null || !now.isBefore(c.getValidFrom()))
-                        && (c.getValidUntil() == null || !now.isAfter(c.getValidUntil()));
-                boolean usageValid = (c.getUsageLimit() == null || c.getTimesUsed() == null || c.getTimesUsed() < c.getUsageLimit());
-                boolean minOrderValid = (c.getMinOrderValue() == null || subtotal.compareTo(c.getMinOrderValue()) >= 0);
-
-                if (!timeValid) {
-                    couponMessage = "Coupon has expired or is not yet active.";
-                } else if (!usageValid) {
-                    couponMessage = "Coupon usage limit has been reached.";
-                } else if (!minOrderValid) {
-                    couponMessage = "Minimum order value of " + c.getMinOrderValue() + " required.";
-                } else {
-                    if (c.getDiscountType() == DiscountModel.PERCENTAGE) {
-                        BigDecimal pct = c.getDiscountVal() != null ? c.getDiscountVal() : BigDecimal.ZERO;
-                        discountAmount = subtotal.multiply(pct).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
-                        if (c.getMaxDiscountAmount() != null && discountAmount.compareTo(c.getMaxDiscountAmount()) > 0) {
-                            discountAmount = c.getMaxDiscountAmount();
-                        }
-                    } else {
-                        discountAmount = c.getDiscountVal() != null ? c.getDiscountVal() : BigDecimal.ZERO;
-                    }
-                    if (discountAmount.compareTo(subtotal) > 0) {
-                        discountAmount = subtotal;
-                    }
-                    couponApplied = true;
-                    appliedCode = c.getCode();
-                    couponMessage = "Coupon applied successfully.";
-                }
-            }
-        }
-        discountAmount = discountAmount.setScale(2, RoundingMode.HALF_UP);
-
-        BigDecimal totalPayable = subtotal.add(platformFee).add(taxAmount).subtract(discountAmount);
-        if (totalPayable.compareTo(BigDecimal.ZERO) < 0) {
-            totalPayable = BigDecimal.ZERO;
-        }
-        totalPayable = totalPayable.setScale(2, RoundingMode.HALF_UP);
+        boolean priceChanged = req != null
+                && req.getExpectedPricingVersion() != null
+                && !req.getExpectedPricingVersion().equals(resolved.pricingVersion());
+        boolean requireQuote = Boolean.TRUE.equals(service.getRequireConfirmedQuote())
+                || service.getPricingType() == PricingModel.STARTING_FROM;
+        boolean quoteConfirmed = Boolean.TRUE.equals(req != null ? req.getQuoteConfirmed() : null)
+                && resolved.confirmedQuoteAmount() != null;
 
         return ServiceQuoteResponse.builder()
                 .serviceId(serviceId)
-                .defaultSubServiceId(resolvedSub.getSubServiceId())
+                .serviceName(service.getName())
+                .defaultSubServiceId(resolved.firstSubServiceId())
+                .pricingVersion(resolved.pricingVersion())
+                .pricingType(service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED)
                 .quantity(qty)
-                .unitPrice(unitPrice.setScale(2, RoundingMode.HALF_UP))
-                .baseSubtotal(baseSubtotal)
-                .addonTotal(addonTotal)
-                .discountAmount(discountAmount)
-                .platformFee(platformFee)
-                .taxAmount(taxAmount)
-                .totalPayable(totalPayable)
-                .estimatedMinutes(estimatedMinutes)
-                .couponApplied(couponApplied)
-                .couponCode(appliedCode)
-                .couponMessage(couponMessage)
+                .unitPrice(resolved.unitPrice())
+                .mrp(service.getMrp())
+                .baseSubtotal(resolved.baseSubtotal())
+                .additionalDurationMinutes(resolved.additionalDurationMinutes())
+                .additionalDurationCharge(resolved.additionalDurationCharge())
+                .addonTotal(resolved.addonTotal())
+                .discountAmount(resolved.discountAmount())
+                .platformFee(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP))
+                .gstPercentage(resolved.gstPercentage())
+                .taxAmount(resolved.taxAmount())
+                .workerPayout(resolved.workerPayout())
+                .platformCommission(resolved.platformCommission())
+                .totalPayable(resolved.totalAmount())
+                .estimatedMinutes(resolved.totalEstimatedMins())
+                .requireConfirmedQuote(requireQuote)
+                .quoteConfirmed(quoteConfirmed)
+                .confirmedQuoteAmount(resolved.confirmedQuoteAmount())
+                .priceChanged(priceChanged)
+                .quotedAt(Instant.now())
+                .couponApplied(resolved.appliedCoupon() != null)
+                .couponCode(resolved.appliedCoupon() != null ? resolved.appliedCoupon().getCode() : null)
+                .couponMessage(resolved.couponMessage())
                 .build();
     }
 

@@ -161,6 +161,38 @@ public class Booking {
     @Column(name = "service_pincode", length = 6)
     private String servicePincode;
 
+    @Column(name = "service_name_snapshot", length = 150)
+    private String serviceNameSnapshot;
+
+    @Column(name = "pricing_version", nullable = false)
+    @Builder.Default
+    private Integer pricingVersion = 1;
+
+    @Column(name = "pricing_type_snapshot", length = 30)
+    private String pricingTypeSnapshot;
+
+    @Column(name = "duration_minutes")
+    private Integer durationMinutes;
+
+    @Column(name = "tax_amount", nullable = false, precision = 10, scale = 2)
+    @Builder.Default
+    private BigDecimal taxAmount = BigDecimal.ZERO;
+
+    @Column(name = "worker_payout_snapshot", precision = 10, scale = 2)
+    private BigDecimal workerPayoutSnapshot;
+
+    @Column(name = "platform_commission_snapshot", precision = 10, scale = 2)
+    private BigDecimal platformCommissionSnapshot;
+
+    @Column(name = "confirmed_quote_amount", precision = 10, scale = 2)
+    private BigDecimal confirmedQuoteAmount;
+
+    @Column(name = "quote_confirmed_at")
+    private Instant quoteConfirmedAt;
+
+    @Column(name = "confirmed_quote_reference", length = 120)
+    private String confirmedQuoteReference;
+
     @Version
     @Column(name = "version", nullable = false)
     @Builder.Default

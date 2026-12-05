@@ -708,8 +708,13 @@ public class BookingController {
             java.math.BigDecimal totalPrice = session.getFinalPrice() != null
                     ? session.getFinalPrice()
                     : (booking.getTotalAmount() != null ? booking.getTotalAmount() : java.math.BigDecimal.valueOf(499.0));
-            java.math.BigDecimal workerShare = totalPrice.multiply(java.math.BigDecimal.valueOf(0.80)).setScale(2, java.math.RoundingMode.HALF_UP);
-            java.math.BigDecimal platformFee = totalPrice.subtract(workerShare);
+            java.math.BigDecimal workerShare = booking.getWorkerPayoutSnapshot() != null
+                    ? booking.getWorkerPayoutSnapshot()
+                    : totalPrice.multiply(java.math.BigDecimal.valueOf(0.80)).setScale(2, java.math.RoundingMode.HALF_UP);
+            if (workerShare.compareTo(totalPrice) > 0) {
+                workerShare = totalPrice;
+            }
+            java.math.BigDecimal platformFee = totalPrice.subtract(workerShare).max(java.math.BigDecimal.ZERO);
             String settlementKey = "settle-booking-" + booking.getBookingId();
             try {
                 ledgerService.recordJobSettlement(booking, totalPrice, workerShare, platformFee, settlementKey);

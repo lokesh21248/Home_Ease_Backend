@@ -188,12 +188,22 @@ public class CartCheckoutService {
         // 5. Server-authoritative Pricing Calculation
         PricingEngineService.PriceBreakdown pricing = pricingEngineService.calculateCartPricing(items, req.getCouponCode());
 
-        // 6. Primary Service Vertical & SubService Validation
+        // 6. Primary Service Vertical & SubService Validation + Pricing Version / Quote Check
         ServiceEntity primaryService = items.get(0).getService();
         for (BookingCartItem item : items) {
             if (item.getService() == null || !Boolean.TRUE.equals(item.getService().getIsActive())) {
                 throw new BadRequestException("One or more services in your cart are currently unavailable.");
             }
+        }
+        int currentPricingVersion = primaryService.getPricingVersion() != null ? primaryService.getPricingVersion() : 1;
+        if (req.getExpectedPricingVersion() != null && !req.getExpectedPricingVersion().equals(currentPricingVersion)) {
+            throw new com.homeease.backend.exception.StalePricingVersionException(
+                    primaryService.getServiceId(),
+                    primaryService.getName(),
+                    req.getExpectedPricingVersion(),
+                    currentPricingVersion,
+                    primaryService.getBasePrice(),
+                    pricing.getFinalPayableAmount());
         }
         UUID firstSubServiceId = null;
 
@@ -236,6 +246,10 @@ public class CartCheckoutService {
         String pinCode = String.format("%04d", new SecureRandom().nextInt(10000));
 
         // 8. Build & Save Booking
+        java.math.BigDecimal subtotal = pricing.getSubtotal() != null ? pricing.getSubtotal() : java.math.BigDecimal.ZERO;
+        java.math.BigDecimal workerPayoutSnapshot = subtotal.multiply(new java.math.BigDecimal("0.80")).setScale(2, java.math.RoundingMode.HALF_UP);
+        java.math.BigDecimal commissionSnapshot = subtotal.subtract(workerPayoutSnapshot).max(java.math.BigDecimal.ZERO);
+
         Booking booking = Booking.builder()
                 .user(user)
                 .service(primaryService)
@@ -260,6 +274,15 @@ public class CartCheckoutService {
                 .recipientPhone(req.getRecipientPhone())
                 .recipientAddress(req.getAddress())
                 .servicePincode(req.getPincode())
+                .serviceNameSnapshot(primaryService.getName())
+                .pricingVersion(currentPricingVersion)
+                .pricingTypeSnapshot(primaryService.getPricingType() != null ? primaryService.getPricingType().name() : "FIXED")
+                .durationMinutes(totalMinutes)
+                .taxAmount(pricing.getTaxAmount())
+                .workerPayoutSnapshot(workerPayoutSnapshot)
+                .platformCommissionSnapshot(commissionSnapshot)
+                .confirmedQuoteAmount(req.getConfirmedQuoteAmount())
+                .quoteConfirmedAt(req.getConfirmedQuoteAmount() != null ? Instant.now() : null)
                 .build();
 
         booking = bookingRepository.save(booking);
@@ -370,7 +393,14 @@ public class CartCheckoutService {
                 .workerPhone(b.getWorker() != null && b.getWorker().getUser() != null ? b.getWorker().getUser().getPhoneNumber() : null)
                 .workerAvatarUrl(b.getWorker() != null ? b.getWorker().getAvatarUrl() : null)
                 .serviceId(b.getService() != null ? b.getService().getServiceId() : null)
-                .serviceName(b.getService() != null ? b.getService().getName() : null)
+                .serviceName(b.getServiceNameSnapshot() != null ? b.getServiceNameSnapshot() : (b.getService() != null ? b.getService().getName() : null))
+                .serviceNameSnapshot(b.getServiceNameSnapshot())
+                .pricingVersion(b.getPricingVersion())
+                .pricingType(b.getPricingTypeSnapshot())
+                .durationMinutes(b.getDurationMinutes())
+                .taxAmount(b.getTaxAmount())
+                .workerPayout(b.getWorkerPayoutSnapshot())
+                .platformCommission(b.getPlatformCommissionSnapshot())
                 .bookingType(b.getBookingType())
                 .status(b.getStatus())
                 .pinCode(b.getPinCode())

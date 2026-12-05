@@ -392,6 +392,27 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 
+    @ExceptionHandler(StalePricingVersionException.class)
+    public ResponseEntity<Map<String, Object>> handleStalePricingVersion(StalePricingVersionException ex) {
+        log.warn("Stale service pricing version for service {}: expected v{}, current v{}",
+                ex.getServiceId(), ex.getExpectedPricingVersion(), ex.getCurrentPricingVersion());
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", Instant.now().toString());
+        body.put("status", HttpStatus.CONFLICT.value());
+        body.put("error", "PRICING_VERSION_MISMATCH");
+        body.put("code", "PRICING_VERSION_MISMATCH");
+        body.put("message", ex.getMessage());
+        body.put("serviceId", ex.getServiceId() != null ? ex.getServiceId().toString() : null);
+        body.put("serviceName", ex.getServiceName());
+        body.put("expectedPricingVersion", ex.getExpectedPricingVersion());
+        body.put("currentPricingVersion", ex.getCurrentPricingVersion());
+        body.put("latestBasePrice", ex.getLatestBasePrice());
+        body.put("latestTotalPayable", ex.getLatestTotalPayable());
+
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
     /**
      * Fallback for standard application runtime exceptions.
      */

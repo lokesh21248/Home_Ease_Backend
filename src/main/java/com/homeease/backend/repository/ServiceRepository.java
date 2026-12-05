@@ -1,6 +1,7 @@
 package com.homeease.backend.repository;
 
 import com.homeease.backend.model.entity.ServiceEntity;
+import com.homeease.backend.model.enums.ServiceStatus;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -17,12 +18,20 @@ public interface ServiceRepository extends JpaRepository<ServiceEntity, UUID> {
     List<ServiceEntity> findByIsActiveTrue();
     List<ServiceEntity> findByIsActiveTrueOrderByDisplayOrderAscNameAsc();
     List<ServiceEntity> findByIsActiveTrueAndIsFeaturedTrueOrderByDisplayOrderAscNameAsc();
+    List<ServiceEntity> findByIsActiveTrueAndStatusOrderByDisplayOrderAscNameAsc(ServiceStatus status);
+    List<ServiceEntity> findByIsActiveTrueAndIsFeaturedTrueAndStatusOrderByDisplayOrderAscNameAsc(ServiceStatus status);
     List<ServiceEntity> findAllByOrderByDisplayOrderAscCreatedAtDesc();
     Optional<ServiceEntity> findBySlugIgnoreCase(String slug);
     boolean existsBySlugIgnoreCase(String slug);
 
     @Query("SELECT COUNT(s) > 0 FROM ServiceEntity s WHERE LOWER(s.slug) = LOWER(:slug) AND s.serviceId <> :serviceId")
     boolean existsBySlugIgnoreCaseAndServiceIdNot(@Param("slug") String slug, @Param("serviceId") UUID serviceId);
+
+    Optional<ServiceEntity> findByServiceCodeIgnoreCase(String serviceCode);
+    boolean existsByServiceCodeIgnoreCase(String serviceCode);
+
+    @Query("SELECT COUNT(s) > 0 FROM ServiceEntity s WHERE LOWER(s.serviceCode) = LOWER(:serviceCode) AND s.serviceId <> :serviceId")
+    boolean existsByServiceCodeIgnoreCaseAndServiceIdNot(@Param("serviceCode") String serviceCode, @Param("serviceId") UUID serviceId);
 
     Optional<ServiceEntity> findByDefaultSubServiceId(UUID defaultSubServiceId);
 
@@ -34,6 +43,7 @@ public interface ServiceRepository extends JpaRepository<ServiceEntity, UUID> {
           AND (:featured IS NULL OR s.isFeatured = :featured)
           AND (:search IS NULL OR LOWER(s.name) LIKE LOWER(CONCAT('%', :search, '%'))
                OR LOWER(COALESCE(s.slug, '')) LIKE LOWER(CONCAT('%', :search, '%'))
+               OR LOWER(COALESCE(s.serviceCode, '')) LIKE LOWER(CONCAT('%', :search, '%'))
                OR LOWER(COALESCE(s.description, '')) LIKE LOWER(CONCAT('%', :search, '%')))
         ORDER BY s.displayOrder ASC, s.createdAt DESC
         """)
@@ -41,5 +51,23 @@ public interface ServiceRepository extends JpaRepository<ServiceEntity, UUID> {
             @Param("search") String search,
             @Param("active") Boolean active,
             @Param("featured") Boolean featured,
+            Pageable pageable);
+
+    @Query("""
+        SELECT s FROM ServiceEntity s
+        WHERE (:active IS NULL OR s.isActive = :active)
+          AND (:featured IS NULL OR s.isFeatured = :featured)
+          AND (:status IS NULL OR s.status = :status)
+          AND (:search IS NULL OR LOWER(s.name) LIKE LOWER(CONCAT('%', :search, '%'))
+               OR LOWER(COALESCE(s.slug, '')) LIKE LOWER(CONCAT('%', :search, '%'))
+               OR LOWER(COALESCE(s.serviceCode, '')) LIKE LOWER(CONCAT('%', :search, '%'))
+               OR LOWER(COALESCE(s.description, '')) LIKE LOWER(CONCAT('%', :search, '%')))
+        ORDER BY s.displayOrder ASC, s.createdAt DESC
+        """)
+    Page<ServiceEntity> searchAdminServicesWithStatus(
+            @Param("search") String search,
+            @Param("active") Boolean active,
+            @Param("featured") Boolean featured,
+            @Param("status") ServiceStatus status,
             Pageable pageable);
 }

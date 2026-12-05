@@ -142,6 +142,7 @@ public class WorkerDto {
     @Builder
     public static class WorkerBookingRequestResponse {
         private UUID bookingId;
+        private UUID serviceId;
         private String bookingType; // INSTANT, SCHEDULED
         private String status;
         private String serviceName;
@@ -154,6 +155,14 @@ public class WorkerDto {
         private Double userLat;
         private Double userLng;
         private BigDecimal totalAmount;
+        private BigDecimal workerPayout;
+        private Integer durationMinutes;
+        private Integer pricingVersion;
+        private List<String> includedTasks;
+        private List<String> excludedTasks;
+        private String equipmentRequirements;
+        private Boolean requireCompletionPhoto;
+        private Boolean requireStartPin;
         private java.time.Instant scheduledAt;
         private java.time.Instant scheduledEndAt;
         private Integer estimatedArrivalMinutes;
@@ -269,6 +278,47 @@ public class WorkerDto {
         private List<String> serviceNames;
         private List<UUID> subServiceIds;
         private List<String> subServiceNames;
+        private List<WorkerServiceEligibilityItem> services;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WorkerServiceEligibilityItem {
+        private UUID serviceId;
+        private String serviceCode;
+        private String name;
+        private String imageUrl;
+        private BigDecimal basePrice;
+        private BigDecimal workerPayout;
+        private Integer estimatedMinutes;
+        private Integer minDurationMinutes;
+        private Integer maxDurationMinutes;
+        private String pricingType;
+        private String approvalStatus;
+        private String requestedBy;
+        private String notes;
+        private List<String> includedTasks;
+        private List<String> excludedTasks;
+        private String equipmentRequirements;
+        private Boolean requireCompletionPhoto;
+        private Boolean requireStartPin;
+        private String genderPreference;
+        private Integer pricingVersion;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class WorkerRequestServiceApprovalRequest {
+        private List<UUID> serviceIds;
+        private UUID serviceId;
+        private String notes;
     }
 
     @Getter

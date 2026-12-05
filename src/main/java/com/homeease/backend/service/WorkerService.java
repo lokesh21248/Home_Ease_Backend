@@ -7,6 +7,7 @@ import com.homeease.backend.exception.WorkerNotEligibleException;
 import com.homeease.backend.model.entity.*;
 import com.homeease.backend.model.enums.TransactionState;
 import com.homeease.backend.model.enums.UserRole;
+import com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus;
 import com.homeease.backend.repository.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,6 +39,9 @@ public class WorkerService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ServiceDefaultResolutionService resolutionService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerServiceEligibilityRepository eligibilityRepository;
 
     @Value("${homeease.worker.auto-verify:false}")
     private boolean autoVerifyWorker;
@@ -401,7 +405,6 @@ public class WorkerService {
     }
 
     private void linkWorkerServicesInternal(Worker worker, List<String> serviceOrSubServiceIds) {
-        workerServiceLinkRepository.deleteByWorkerId(worker.getWorkerId());
         Set<SubService> resolvedSubs = new LinkedHashSet<>();
 
         for (String idStr : serviceOrSubServiceIds) {
@@ -417,11 +420,18 @@ public class WorkerService {
             // 1. Direct SubService UUID (preserves legacy callers & existing unit test mocks)
             Optional<SubService> directSub = subServiceRepository.findById(id);
             if (directSub.isPresent()) {
-                resolvedSubs.add(directSub.get());
+                SubService ss = directSub.get();
+                UUID parentSvcId = ss.getService() != null ? ss.getService().getServiceId() : null;
+                if (isWorkerSelfLinkAllowed(worker.getWorkerId(), parentSvcId)) {
+                    resolvedSubs.add(ss);
+                }
                 continue;
             }
 
             // 2. Canonical Service UUID -> resolve deterministic default internal sub-service
+            if (!isWorkerSelfLinkAllowed(worker.getWorkerId(), id)) {
+                continue;
+            }
             ServiceEntity serviceEntity = serviceRepository != null ? serviceRepository.findById(id).orElse(null) : null;
             if (serviceEntity != null) {
                 if (resolutionService != null) {
@@ -457,6 +467,8 @@ public class WorkerService {
             }
         }
 
+        workerServiceLinkRepository.deleteByWorkerId(worker.getWorkerId());
+
         Set<UUID> savedSubIds = new HashSet<>();
         for (SubService ss : resolvedSubs) {
             if (ss != null && ss.getSubServiceId() != null && savedSubIds.add(ss.getSubServiceId())) {
@@ -474,14 +486,100 @@ public class WorkerService {
         }
     }
 
+    private boolean isWorkerSelfLinkAllowed(UUID workerId, UUID serviceId) {
+        if (eligibilityRepository == null || workerId == null || serviceId == null) {
+            return true;
+        }
+        return eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(workerId, serviceId)
+                .map(wse -> {
+                    if (wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.REJECTED) {
+                        logger.warn("Worker {} blocked from self-selecting REJECTED service {}", workerId, serviceId);
+                        return false;
+                    }
+                    if (wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.PENDING) {
+                        return false;
+                    }
+                    return true;
+                })
+                .orElse(true);
+    }
+
+    @Transactional
+    public WorkerServicesResponse requestServiceApproval(UUID userId, WorkerRequestServiceApprovalRequest request) {
+        if (eligibilityRepository == null || serviceRepository == null) {
+            throw new IllegalStateException("Service eligibility workflow is not configured.");
+        }
+        Worker worker = ensureWorkerProfileExists(userId);
+        List<UUID> requestedIds = new ArrayList<>();
+        if (request != null && request.getServiceId() != null) {
+            requestedIds.add(request.getServiceId());
+        }
+        if (request != null && request.getServiceIds() != null) {
+            for (UUID id : request.getServiceIds()) {
+                if (id != null && !requestedIds.contains(id)) {
+                    requestedIds.add(id);
+                }
+            }
+        }
+        if (requestedIds.isEmpty()) {
+            throw new IllegalArgumentException("At least one serviceId must be provided.");
+        }
+
+        String notes = request != null && request.getNotes() != null && !request.getNotes().isBlank()
+                ? request.getNotes().trim() : null;
+
+        for (UUID serviceId : requestedIds) {
+            ServiceEntity svc = serviceRepository.findById(serviceId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+            Optional<WorkerServiceEligibility> existingOpt =
+                    eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(worker.getWorkerId(), serviceId);
+            if (existingOpt.isPresent()) {
+                WorkerServiceEligibility existing = existingOpt.get();
+                if (existing.getApprovalStatus() == WorkerEligibilityApprovalStatus.REJECTED) {
+                    throw new IllegalStateException("Eligibility for service '" + svc.getName() + "' was rejected by admin.");
+                }
+                if (existing.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED) {
+                    continue;
+                }
+                if (notes != null) {
+                    existing.setNotes(notes);
+                    eligibilityRepository.save(existing);
+                }
+            } else {
+                WorkerServiceEligibility created = WorkerServiceEligibility.builder()
+                        .worker(worker)
+                        .service(svc)
+                        .approvalStatus(WorkerEligibilityApprovalStatus.PENDING)
+                        .requestedBy("WORKER")
+                        .notes(notes)
+                        .build();
+                eligibilityRepository.save(created);
+            }
+        }
+
+        return getWorkerServices(userId);
+    }
+
     @Transactional(readOnly = true)
     public WorkerServicesResponse getWorkerServices(UUID userId) {
         Worker worker = workerRepository.findByUser_UserId(userId)
                 .or(() -> workerRepository.findById(userId))
                 .orElseThrow(() -> new UserNotFoundException("USER_NOT_FOUND: Worker not found for user ID: " + userId));
 
-        Map<UUID, String> servicesMap = new LinkedHashMap<>();
+        Map<UUID, String> approvedServicesMap = new LinkedHashMap<>();
         Map<UUID, String> subServicesMap = new LinkedHashMap<>();
+        Map<UUID, WorkerServiceEligibilityItem> itemMap = new LinkedHashMap<>();
+
+        if (eligibilityRepository != null) {
+            for (WorkerServiceEligibility wse : eligibilityRepository.findByWorker_WorkerIdOrderByUpdatedAtDesc(worker.getWorkerId())) {
+                ServiceEntity svc = wse.getService();
+                if (svc == null || svc.getServiceId() == null) continue;
+                itemMap.put(svc.getServiceId(), toWorkerEligibilityItem(svc, wse));
+                if (wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED) {
+                    approvedServicesMap.putIfAbsent(svc.getServiceId(), svc.getName());
+                }
+            }
+        }
 
         List<WorkerServiceLink> links = workerServiceLinkRepository.findById_WorkerId(worker.getWorkerId());
         for (WorkerServiceLink link : links) {
@@ -490,17 +588,55 @@ public class WorkerService {
             if (ss.getSubServiceId() != null) {
                 subServicesMap.putIfAbsent(ss.getSubServiceId(), ss.getName());
             }
-            if (ss.getService() != null && ss.getService().getServiceId() != null) {
-                servicesMap.putIfAbsent(ss.getService().getServiceId(), ss.getService().getName());
+            ServiceEntity svc = ss.getService();
+            if (svc != null && svc.getServiceId() != null) {
+                if (!itemMap.containsKey(svc.getServiceId())) {
+                    approvedServicesMap.putIfAbsent(svc.getServiceId(), svc.getName());
+                    itemMap.put(svc.getServiceId(), toWorkerEligibilityItem(svc, null));
+                }
             }
         }
 
         return WorkerServicesResponse.builder()
                 .workerId(worker.getWorkerId())
-                .serviceIds(new ArrayList<>(servicesMap.keySet()))
-                .serviceNames(new ArrayList<>(servicesMap.values()))
+                .serviceIds(new ArrayList<>(approvedServicesMap.keySet()))
+                .serviceNames(new ArrayList<>(approvedServicesMap.values()))
                 .subServiceIds(new ArrayList<>(subServicesMap.keySet()))
                 .subServiceNames(new ArrayList<>(subServicesMap.values()))
+                .services(new ArrayList<>(itemMap.values()))
+                .build();
+    }
+
+    private WorkerServiceEligibilityItem toWorkerEligibilityItem(ServiceEntity svc, WorkerServiceEligibility wse) {
+        List<String> included = resolutionService != null
+                ? resolutionService.parseStringListJson(svc.getIncludedTasksJson())
+                : List.of();
+        List<String> excluded = resolutionService != null
+                ? resolutionService.parseStringListJson(svc.getExcludedTasksJson())
+                : List.of();
+        return WorkerServiceEligibilityItem.builder()
+                .serviceId(svc.getServiceId())
+                .serviceCode(svc.getServiceCode())
+                .name(svc.getName())
+                .imageUrl(svc.getImageUrl())
+                .basePrice(svc.getBasePrice())
+                .workerPayout(svc.getWorkerPayout())
+                .estimatedMinutes(svc.getEstimatedMinutes())
+                .minDurationMinutes(svc.getMinDurationMinutes())
+                .maxDurationMinutes(svc.getMaxDurationMinutes())
+                .pricingType(svc.getPricingType() != null ? svc.getPricingType().name() : "FIXED")
+                .approvalStatus(wse != null && wse.getApprovalStatus() != null
+                        ? wse.getApprovalStatus().name()
+                        : WorkerEligibilityApprovalStatus.APPROVED.name())
+                .requestedBy(wse != null ? wse.getRequestedBy() : "LEGACY_LINK")
+                .notes(wse != null ? wse.getNotes() : null)
+                .includedTasks(included)
+                .excludedTasks(excluded)
+                .equipmentRequirements(svc.getEquipmentRequirements())
+                .requireCompletionPhoto(svc.getRequireCompletionPhoto())
+                .requireStartPin(svc.getRequireStartPin())
+                .genderPreference(svc.getGenderPreference() != null ? svc.getGenderPreference().name() : "ANY")
+                .pricingVersion(svc.getPricingVersion())
                 .build();
     }
 

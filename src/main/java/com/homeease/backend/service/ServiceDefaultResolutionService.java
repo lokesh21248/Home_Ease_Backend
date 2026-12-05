@@ -1,13 +1,18 @@
 package com.homeease.backend.service;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homeease.backend.dto.BookingDto.AddonRequestItem;
 import com.homeease.backend.dto.BookingDto.SubServiceRequestItem;
 import com.homeease.backend.exception.BadRequestException;
 import com.homeease.backend.exception.ResourceNotFoundException;
+import com.homeease.backend.exception.ServiceabilityException;
+import com.homeease.backend.exception.StalePricingVersionException;
 import com.homeease.backend.model.entity.*;
 import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.model.enums.DiscountModel;
 import com.homeease.backend.model.enums.PricingModel;
+import com.homeease.backend.model.enums.ServiceStatus;
 import com.homeease.backend.repository.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -33,10 +38,21 @@ public class ServiceDefaultResolutionService {
     private final ServicePackageRepository packageRepository;
     private final ServiceAddonRepository addonRepository;
     private final CouponRepository couponRepository;
+    private final ServiceAvailablePincodeRepository serviceAvailablePincodeRepository;
+    private final ObjectMapper objectMapper;
 
     public ServiceDefaultResolutionService(ServiceRepository serviceRepository,
                                            SubServiceRepository subServiceRepository) {
-        this(serviceRepository, subServiceRepository, null, null, null, null);
+        this(serviceRepository, subServiceRepository, null, null, null, null, null, new ObjectMapper());
+    }
+
+    public ServiceDefaultResolutionService(ServiceRepository serviceRepository,
+                                           SubServiceRepository subServiceRepository,
+                                           ServiceDurationRepository durationRepository,
+                                           ServicePackageRepository packageRepository,
+                                           ServiceAddonRepository addonRepository,
+                                           CouponRepository couponRepository) {
+        this(serviceRepository, subServiceRepository, durationRepository, packageRepository, addonRepository, couponRepository, null, new ObjectMapper());
     }
 
     @Autowired
@@ -45,13 +61,17 @@ public class ServiceDefaultResolutionService {
                                            ServiceDurationRepository durationRepository,
                                            ServicePackageRepository packageRepository,
                                            ServiceAddonRepository addonRepository,
-                                           CouponRepository couponRepository) {
+                                           CouponRepository couponRepository,
+                                           @Autowired(required = false) ServiceAvailablePincodeRepository serviceAvailablePincodeRepository,
+                                           @Autowired(required = false) ObjectMapper objectMapper) {
         this.serviceRepository = serviceRepository;
         this.subServiceRepository = subServiceRepository;
         this.durationRepository = durationRepository;
         this.packageRepository = packageRepository;
         this.addonRepository = addonRepository;
         this.couponRepository = couponRepository;
+        this.serviceAvailablePincodeRepository = serviceAvailablePincodeRepository;
+        this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
     }
 
     public record ResolvedLineItem(SubService subService, int quantity, BigDecimal unitPrice, int estimatedMins) { }
@@ -62,11 +82,96 @@ public class ServiceDefaultResolutionService {
             UUID firstSubServiceId,
             List<ResolvedLineItem> items,
             List<ResolvedAddonItem> addons,
+            BigDecimal unitPrice,
+            BigDecimal baseSubtotal,
+            int additionalDurationMinutes,
+            BigDecimal additionalDurationCharge,
+            BigDecimal addonTotal,
             BigDecimal baseAmount,
+            BigDecimal gstPercentage,
+            BigDecimal taxAmount,
             BigDecimal discountAmount,
             BigDecimal totalAmount,
+            BigDecimal workerPayout,
+            BigDecimal platformCommission,
             int totalEstimatedMins,
-            Coupon appliedCoupon) { }
+            int pricingVersion,
+            Coupon appliedCoupon,
+            String couponMessage,
+            BigDecimal confirmedQuoteAmount) {
+
+        public ResolvedBookingPricing(
+                UUID firstSubServiceId,
+                List<ResolvedLineItem> items,
+                List<ResolvedAddonItem> addons,
+                BigDecimal baseAmount,
+                BigDecimal discountAmount,
+                BigDecimal totalAmount,
+                int totalEstimatedMins,
+                Coupon appliedCoupon) {
+            this(firstSubServiceId, items, addons,
+                    items != null && !items.isEmpty() ? items.get(0).unitPrice() : baseAmount,
+                    baseAmount, 0, BigDecimal.ZERO, BigDecimal.ZERO, baseAmount,
+                    BigDecimal.ZERO, BigDecimal.ZERO, discountAmount, totalAmount,
+                    totalAmount.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP),
+                    totalAmount.subtract(totalAmount.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP)).max(BigDecimal.ZERO),
+                    totalEstimatedMins, 1, appliedCoupon, null, null);
+        }
+    }
+
+    public String normalizeServiceCode(String rawCode, String fallbackSlug) {
+        String base = (rawCode != null && !rawCode.isBlank()) ? rawCode.trim() : null;
+        if (base == null) {
+            String slugPart = (fallbackSlug != null ? fallbackSlug : "SVC")
+                    .replaceAll("[^A-Za-z0-9]", "")
+                    .toUpperCase(Locale.ROOT);
+            if (slugPart.isEmpty()) slugPart = "SVC";
+            if (slugPart.length() > 8) slugPart = slugPart.substring(0, 8);
+            base = "SVC-" + slugPart + "-" + UUID.randomUUID().toString().substring(0, 4).toUpperCase(Locale.ROOT);
+        } else {
+            base = base.toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9-]+", "-").replaceAll("(^-+|-+$)", "");
+            if (base.isEmpty()) {
+                throw new BadRequestException("Could not derive a valid alphanumeric service code.");
+            }
+        }
+        return base.length() > 40 ? base.substring(0, 40) : base;
+    }
+
+    public void validateUniqueServiceCode(String serviceCode, UUID excludeServiceId) {
+        if (serviceRepository == null || serviceCode == null || serviceCode.isBlank()) return;
+        boolean exists = (excludeServiceId == null)
+                ? serviceRepository.existsByServiceCodeIgnoreCase(serviceCode)
+                : serviceRepository.existsByServiceCodeIgnoreCaseAndServiceIdNot(serviceCode, excludeServiceId);
+        if (exists) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "A service with serviceCode '" + serviceCode + "' already exists.");
+        }
+    }
+
+    public List<String> parseStringListJson(String json) {
+        if (json == null || json.isBlank()) return Collections.emptyList();
+        try {
+            List<String> parsed = objectMapper.readValue(json, new TypeReference<List<String>>() {});
+            if (parsed == null) return Collections.emptyList();
+            return parsed.stream().filter(s -> s != null && !s.isBlank()).map(String::trim).toList();
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    public String toStringListJson(List<String> list) {
+        if (list == null || list.isEmpty()) return "[]";
+        List<String> cleaned = list.stream()
+                .filter(s -> s != null && !s.isBlank())
+                .map(String::trim)
+                .distinct()
+                .toList();
+        try {
+            return objectMapper.writeValueAsString(cleaned);
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
 
     public String normalizeSlug(String rawSlug, String fallbackName) {
         String source = (rawSlug != null && !rawSlug.isBlank()) ? rawSlug : fallbackName;
@@ -138,10 +243,33 @@ public class ServiceDefaultResolutionService {
         if (!Boolean.TRUE.equals(service.getIsActive())) {
             throw new BadRequestException("Service '" + service.getName() + "' is currently inactive and cannot be booked.");
         }
+        if (service.getStatus() == ServiceStatus.DRAFT || service.getStatus() == ServiceStatus.ARCHIVED) {
+            throw new BadRequestException("Service '" + service.getName() + "' is not published for bookings.");
+        }
         if (bookingType != null) {
+            if (bookingType == BookingType.INSTANT && Boolean.FALSE.equals(service.getInstantBookingEnabled())) {
+                throw new BadRequestException("Service '" + service.getName() + "' does not support INSTANT booking.");
+            }
+            if (bookingType == BookingType.SCHEDULED && Boolean.FALSE.equals(service.getScheduledBookingEnabled())) {
+                throw new BadRequestException("Service '" + service.getName() + "' does not support SCHEDULED booking.");
+            }
             List<String> supported = parseBookingTypes(service.getBookingTypes());
             if (!supported.contains(bookingType.name())) {
                 throw new BadRequestException("Service '" + service.getName() + "' does not support " + bookingType.name() + " booking.");
+            }
+        }
+    }
+
+    public void assertServiceAvailableForPincode(ServiceEntity service, String pincode) {
+        if (service == null || pincode == null || pincode.isBlank()) return;
+        String cleanPin = pincode.replaceAll("\\D", "");
+        if (cleanPin.length() != 6) return;
+        if (Boolean.FALSE.equals(service.getAllPincodesEnabled()) && serviceAvailablePincodeRepository != null) {
+            boolean allowed = serviceAvailablePincodeRepository
+                    .existsByService_ServiceIdAndPincodeAndIsActiveTrue(service.getServiceId(), cleanPin);
+            if (!allowed) {
+                throw new ServiceabilityException(
+                        "Service '" + service.getName() + "' is not available in pincode " + cleanPin + ".");
             }
         }
     }
@@ -295,12 +423,57 @@ public class ServiceDefaultResolutionService {
             UUID packageId,
             List<AddonRequestItem> requestedAddons,
             String rawCouponCode) {
+        return resolveLineItemsAndPrice(
+                service,
+                bookingType,
+                requestedSubServices,
+                requestedQuantity,
+                durationId,
+                null,
+                packageId,
+                requestedAddons,
+                rawCouponCode,
+                null,
+                null,
+                null,
+                null,
+                true,
+                true);
+    }
+
+    public ResolvedBookingPricing resolveLineItemsAndPrice(
+            ServiceEntity service,
+            BookingType bookingType,
+            List<SubServiceRequestItem> requestedSubServices,
+            Integer requestedQuantity,
+            UUID durationId,
+            Integer requestedDurationMinutes,
+            UUID packageId,
+            List<AddonRequestItem> requestedAddons,
+            String rawCouponCode,
+            String resolvedPincode,
+            Integer expectedPricingVersion,
+            Boolean quoteConfirmed,
+            BigDecimal confirmedQuoteAmount,
+            boolean incrementCouponUsage,
+            boolean requireConfirmedQuoteOnBooking) {
         assertSupportsBookingType(service, bookingType);
+        assertServiceAvailableForPincode(service, resolvedPincode);
 
         List<ResolvedLineItem> items = new ArrayList<>();
         BigDecimal baseAmount = BigDecimal.ZERO;
         int totalEstimatedMins = 0;
         UUID firstSubServiceId = null;
+
+        BigDecimal effectiveBase = resolveEffectiveBasePrice(service);
+        BigDecimal displayUnitPrice = effectiveBase;
+        int additionalDurationMinutes = 0;
+        BigDecimal additionalDurationCharge = BigDecimal.ZERO;
+        PricingModel pricingModel = service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED;
+        int currentPricingVersion = (service.getPricingVersion() != null && service.getPricingVersion() > 0)
+                ? service.getPricingVersion()
+                : 1;
+        BigDecimal resolvedConfirmedQuote = null;
 
         if (requestedSubServices != null && !requestedSubServices.isEmpty()) {
             for (SubServiceRequestItem reqItem : requestedSubServices) {
@@ -314,12 +487,13 @@ public class ServiceDefaultResolutionService {
                     throw new BadRequestException("Sub-service '" + sub.getName() + "' is currently inactive.");
                 }
                 int qty = (reqItem.getQuantity() != null && reqItem.getQuantity() > 0) ? reqItem.getQuantity() : 1;
-                BigDecimal unitPrice = sub.getBasePrice() != null ? sub.getBasePrice() : resolveEffectiveBasePrice(service);
+                BigDecimal unitPrice = sub.getBasePrice() != null ? sub.getBasePrice() : effectiveBase;
                 int mins = (sub.getEstimatedMins() != null && sub.getEstimatedMins() > 0)
                         ? sub.getEstimatedMins()
                         : resolveEffectiveMinutes(service);
                 if (firstSubServiceId == null) {
                     firstSubServiceId = sub.getSubServiceId();
+                    displayUnitPrice = unitPrice;
                 }
                 items.add(new ResolvedLineItem(sub, qty, unitPrice, mins));
                 baseAmount = baseAmount.add(unitPrice.multiply(BigDecimal.valueOf(qty)));
@@ -329,8 +503,12 @@ public class ServiceDefaultResolutionService {
             SubService defaultSub = resolveDefaultSubService(service);
             firstSubServiceId = defaultSub.getSubServiceId();
             int qty = (requestedQuantity != null && requestedQuantity > 0) ? requestedQuantity : 1;
-            BigDecimal unitPrice = resolveEffectiveBasePrice(service);
-            int mins = resolveEffectiveMinutes(service);
+            BigDecimal unitPrice = effectiveBase;
+            int minDuration = resolveEffectiveMinutes(service);
+            int maxDuration = (service.getMaxDurationMinutes() != null && service.getMaxDurationMinutes() >= minDuration)
+                    ? service.getMaxDurationMinutes()
+                    : Math.max(minDuration, 240);
+            int mins = minDuration;
 
             if (packageId != null && packageRepository != null) {
                 ServicePackage pkg = packageRepository.findByPackageIdAndService_ServiceId(packageId, service.getServiceId())
@@ -352,13 +530,57 @@ public class ServiceDefaultResolutionService {
                 if (dur.getMinutes() != null && dur.getMinutes() > 0) {
                     mins = dur.getMinutes();
                 }
+            } else if (requestedDurationMinutes != null) {
+                if (requestedDurationMinutes < minDuration || requestedDurationMinutes > maxDuration) {
+                    throw new BadRequestException("Requested duration (" + requestedDurationMinutes
+                            + " mins) must be between " + minDuration + " and " + maxDuration + " minutes.");
+                }
+                mins = requestedDurationMinutes;
+                if (mins > minDuration) {
+                    additionalDurationMinutes = mins - minDuration;
+                    BigDecimal intervalPrice = service.getAdditionalIntervalPrice() != null
+                            ? service.getAdditionalIntervalPrice()
+                            : BigDecimal.ZERO;
+                    int intervalMins = (service.getAdditionalIntervalMinutes() != null && service.getAdditionalIntervalMinutes() > 0)
+                            ? service.getAdditionalIntervalMinutes()
+                            : 30;
+                    if (intervalPrice.compareTo(BigDecimal.ZERO) > 0) {
+                        int intervals = (additionalDurationMinutes + intervalMins - 1) / intervalMins;
+                        additionalDurationCharge = intervalPrice.multiply(BigDecimal.valueOf(intervals))
+                                .setScale(2, RoundingMode.HALF_UP);
+                    } else if (pricingModel == PricingModel.HOURLY && minDuration > 0) {
+                        additionalDurationCharge = unitPrice
+                                .multiply(BigDecimal.valueOf(additionalDurationMinutes))
+                                .divide(BigDecimal.valueOf(minDuration), 2, RoundingMode.HALF_UP);
+                    }
+                }
             }
 
-            items.add(new ResolvedLineItem(defaultSub, qty, unitPrice, mins));
-            baseAmount = baseAmount.add(unitPrice.multiply(BigDecimal.valueOf(qty)));
+            if (pricingModel == PricingModel.STARTING_FROM || Boolean.TRUE.equals(service.getRequireConfirmedQuote())) {
+                if (requireConfirmedQuoteOnBooking) {
+                    if (!Boolean.TRUE.equals(quoteConfirmed) || confirmedQuoteAmount == null) {
+                        throw new BadRequestException(
+                                "This Starting From service requires a final confirmed quote before booking can be confirmed.");
+                    }
+                    if (confirmedQuoteAmount.compareTo(effectiveBase) < 0) {
+                        throw new BadRequestException(
+                                "Confirmed quote amount (₹" + confirmedQuoteAmount + ") cannot be below the starting price (₹" + effectiveBase + ").");
+                    }
+                }
+                if (confirmedQuoteAmount != null && confirmedQuoteAmount.compareTo(effectiveBase) >= 0) {
+                    unitPrice = confirmedQuoteAmount.setScale(2, RoundingMode.HALF_UP);
+                    resolvedConfirmedQuote = unitPrice;
+                }
+            }
+
+            displayUnitPrice = unitPrice.setScale(2, RoundingMode.HALF_UP);
+            BigDecimal unitWithExtra = displayUnitPrice.add(additionalDurationCharge).setScale(2, RoundingMode.HALF_UP);
+            items.add(new ResolvedLineItem(defaultSub, qty, unitWithExtra, mins));
+            baseAmount = unitWithExtra.multiply(BigDecimal.valueOf(qty)).setScale(2, RoundingMode.HALF_UP);
             totalEstimatedMins += mins * qty;
         }
 
+        BigDecimal baseSubtotal = baseAmount.setScale(2, RoundingMode.HALF_UP);
         List<ResolvedAddonItem> addonItems = new ArrayList<>();
         BigDecimal addonAmount = BigDecimal.ZERO;
         if (requestedAddons != null && addonRepository != null) {
@@ -382,15 +604,26 @@ public class ServiceDefaultResolutionService {
                 addonAmount = addonAmount.add(addon.getPrice().multiply(BigDecimal.valueOf(qty)));
             }
         }
+        addonAmount = addonAmount.setScale(2, RoundingMode.HALF_UP);
 
-        baseAmount = baseAmount.add(addonAmount).setScale(2, RoundingMode.HALF_UP);
+        baseAmount = baseSubtotal.add(addonAmount).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal gstPercentage = service.getGstPercentage() != null
+                ? service.getGstPercentage().setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal taxAmount = gstPercentage.compareTo(BigDecimal.ZERO) > 0
+                ? baseAmount.multiply(gstPercentage).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+
         BigDecimal discountAmount = BigDecimal.ZERO;
         Coupon appliedCoupon = null;
+        String couponMessage = null;
 
         if (rawCouponCode != null && !rawCouponCode.isBlank() && couponRepository != null) {
             String normalizedCode = rawCouponCode.trim().toUpperCase(Locale.ROOT);
             Optional<Coupon> opt = couponRepository.findByCodeAndIsActiveTrue(normalizedCode);
-            if (opt.isPresent()) {
+            if (opt.isEmpty()) {
+                couponMessage = "Invalid or inactive coupon code.";
+            } else {
                 Coupon c = opt.get();
                 Instant now = Instant.now();
                 boolean timeValid = (c.getValidFrom() == null || !now.isBefore(c.getValidFrom()))
@@ -398,7 +631,13 @@ public class ServiceDefaultResolutionService {
                 boolean usageValid = (c.getUsageLimit() == null || c.getTimesUsed() == null || c.getTimesUsed() < c.getUsageLimit());
                 boolean minOrderValid = (c.getMinOrderValue() == null || baseAmount.compareTo(c.getMinOrderValue()) >= 0);
 
-                if (timeValid && usageValid && minOrderValid) {
+                if (!timeValid) {
+                    couponMessage = "Coupon has expired or is not yet active.";
+                } else if (!usageValid) {
+                    couponMessage = "Coupon usage limit has been reached.";
+                } else if (!minOrderValid) {
+                    couponMessage = "Minimum order value of ₹" + c.getMinOrderValue() + " required.";
+                } else {
                     appliedCoupon = c;
                     if (c.getDiscountType() == DiscountModel.PERCENTAGE) {
                         BigDecimal pct = c.getDiscountVal() != null ? c.getDiscountVal() : BigDecimal.ZERO;
@@ -412,28 +651,72 @@ public class ServiceDefaultResolutionService {
                     if (discountAmount.compareTo(baseAmount) > 0) {
                         discountAmount = baseAmount;
                     }
-                    c.setTimesUsed((c.getTimesUsed() != null ? c.getTimesUsed() : 0) + 1);
-                    couponRepository.save(c);
+                    if (incrementCouponUsage) {
+                        c.setTimesUsed((c.getTimesUsed() != null ? c.getTimesUsed() : 0) + 1);
+                        couponRepository.save(c);
+                    }
+                    couponMessage = "Coupon applied successfully.";
                 }
             }
         }
         discountAmount = discountAmount.setScale(2, RoundingMode.HALF_UP);
 
-        BigDecimal totalAmount = baseAmount.subtract(discountAmount);
+        BigDecimal totalAmount = baseAmount.add(taxAmount).subtract(discountAmount);
         if (totalAmount.compareTo(BigDecimal.ZERO) < 0) {
             totalAmount = BigDecimal.ZERO;
         }
         totalAmount = totalAmount.setScale(2, RoundingMode.HALF_UP);
 
+        // Enforce optimistic pricing version agreement before committing any booking
+        if (expectedPricingVersion != null && !expectedPricingVersion.equals(currentPricingVersion)) {
+            throw new StalePricingVersionException(
+                    service.getServiceId(),
+                    service.getName(),
+                    expectedPricingVersion,
+                    currentPricingVersion,
+                    displayUnitPrice,
+                    totalAmount);
+        }
+
+        // Compute authoritative worker payout & platform commission snapshot
+        BigDecimal workerPayout;
+        if (service.getWorkerPayout() != null && service.getWorkerPayout().compareTo(BigDecimal.ZERO) >= 0) {
+            if (effectiveBase.compareTo(BigDecimal.ZERO) > 0 && baseAmount.compareTo(effectiveBase) != 0) {
+                workerPayout = service.getWorkerPayout()
+                        .multiply(baseAmount)
+                        .divide(effectiveBase, 2, RoundingMode.HALF_UP);
+            } else {
+                workerPayout = service.getWorkerPayout().setScale(2, RoundingMode.HALF_UP);
+            }
+        } else {
+            workerPayout = baseAmount.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP);
+        }
+        if (workerPayout.compareTo(baseAmount) > 0) {
+            workerPayout = baseAmount;
+        }
+        BigDecimal platformCommission = baseAmount.subtract(workerPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+
         return new ResolvedBookingPricing(
                 firstSubServiceId,
                 items,
                 addonItems,
+                displayUnitPrice,
+                baseSubtotal,
+                additionalDurationMinutes,
+                additionalDurationCharge.setScale(2, RoundingMode.HALF_UP),
+                addonAmount,
                 baseAmount,
+                gstPercentage,
+                taxAmount,
                 discountAmount,
                 totalAmount,
+                workerPayout,
+                platformCommission,
                 Math.max(1, totalEstimatedMins),
-                appliedCoupon);
+                currentPricingVersion,
+                appliedCoupon,
+                couponMessage,
+                resolvedConfirmedQuote);
     }
 
     public BigDecimal resolveEffectiveBasePrice(ServiceEntity service) {
@@ -454,6 +737,9 @@ public class ServiceDefaultResolutionService {
     }
 
     public int resolveEffectiveMinutes(ServiceEntity service) {
+        if (service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0) {
+            return service.getMinDurationMinutes();
+        }
         if (service.getEstimatedMinutes() != null && service.getEstimatedMinutes() > 0) {
             return service.getEstimatedMinutes();
         }

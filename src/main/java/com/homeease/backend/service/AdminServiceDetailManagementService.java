@@ -35,6 +35,9 @@ public class AdminServiceDetailManagementService {
     private final ObjectMapper objectMapper;
     private final ServiceDefaultResolutionService resolutionService;
 
+    @Autowired(required = false)
+    private ServiceCatalogSyncService serviceCatalogSyncService;
+
     public AdminServiceDetailManagementService(
             ServiceRepository serviceRepository,
             ServiceDurationRepository durationRepository,
@@ -116,6 +119,7 @@ public class AdminServiceDetailManagementService {
         if (resolutionService != null) {
             resolutionService.ensureAndSyncDefaultSubService(saved);
         }
+        syncOutbox(saved, "SERVICE_CREATED");
         return saved;
     }
 
@@ -165,11 +169,15 @@ public class AdminServiceDetailManagementService {
         if (req.getIsActive() != null) service.setIsActive(req.getIsActive());
         if (req.getIsFeatured() != null) service.setIsFeatured(req.getIsFeatured());
         if (req.getDisplayOrder() != null) service.setDisplayOrder(req.getDisplayOrder());
+        if (req.getBasePrice() != null || req.getStartingPrice() != null || req.getEstimatedMinutes() != null || req.getPricingType() != null) {
+            service.setPricingVersion((service.getPricingVersion() != null ? service.getPricingVersion() : 1) + 1);
+        }
 
         ServiceEntity saved = serviceRepository.save(service);
         if (resolutionService != null) {
             resolutionService.ensureAndSyncDefaultSubService(saved);
         }
+        syncOutbox(saved, "SERVICE_UPDATED");
         return saved;
     }
 
@@ -180,10 +188,14 @@ public class AdminServiceDetailManagementService {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
         service.setIsActive(isActive);
+        service.setStatus(Boolean.TRUE.equals(isActive)
+                ? com.homeease.backend.model.enums.ServiceStatus.PUBLISHED
+                : com.homeease.backend.model.enums.ServiceStatus.ARCHIVED);
         ServiceEntity saved = serviceRepository.save(service);
         if (resolutionService != null) {
             resolutionService.ensureAndSyncDefaultSubService(saved);
         }
+        syncOutbox(saved, Boolean.TRUE.equals(isActive) ? "SERVICE_PUBLISHED" : "SERVICE_DEACTIVATED");
         return saved;
     }
 
@@ -204,6 +216,7 @@ public class AdminServiceDetailManagementService {
                 .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
                 .build();
         d = durationRepository.save(d);
+        bumpPricingAndSync(service, "SERVICE_PRICING_UPDATED");
 
         return DurationDto.builder()
                 .durationId(d.getDurationId())
@@ -230,6 +243,7 @@ public class AdminServiceDetailManagementService {
         if (req.getDisplayOrder() != null) d.setDisplayOrder(req.getDisplayOrder());
 
         d = durationRepository.save(d);
+        bumpPricingAndSync(d.getService(), "SERVICE_PRICING_UPDATED");
 
         return DurationDto.builder()
                 .durationId(d.getDurationId())
@@ -244,10 +258,11 @@ public class AdminServiceDetailManagementService {
     }
 
     public void deleteDuration(UUID durationId) {
-        if (!durationRepository.existsById(durationId)) {
-            throw new ResourceNotFoundException("Duration not found: " + durationId);
-        }
+        ServiceDuration d = durationRepository.findById(durationId)
+                .orElseThrow(() -> new ResourceNotFoundException("Duration not found: " + durationId));
+        ServiceEntity svc = d.getService();
         durationRepository.deleteById(durationId);
+        bumpPricingAndSync(svc, "SERVICE_PRICING_UPDATED");
     }
 
     // --- Packages ---
@@ -277,6 +292,7 @@ public class AdminServiceDetailManagementService {
                 .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
                 .build();
         p = packageRepository.save(p);
+        bumpPricingAndSync(service, "SERVICE_PRICING_UPDATED");
 
         return PackageDto.builder()
                 .packageId(p.getPackageId())
@@ -292,10 +308,11 @@ public class AdminServiceDetailManagementService {
     }
 
     public void deletePackage(UUID packageId) {
-        if (!packageRepository.existsById(packageId)) {
-            throw new ResourceNotFoundException("Package not found: " + packageId);
-        }
+        ServicePackage p = packageRepository.findById(packageId)
+                .orElseThrow(() -> new ResourceNotFoundException("Package not found: " + packageId));
+        ServiceEntity svc = p.getService();
         packageRepository.deleteById(packageId);
+        bumpPricingAndSync(svc, "SERVICE_PRICING_UPDATED");
     }
 
     // --- Features ---
@@ -313,6 +330,7 @@ public class AdminServiceDetailManagementService {
                 .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
                 .build();
         f = featureRepository.save(f);
+        syncOutbox(service, "SERVICE_UPDATED");
 
         return FeatureDto.builder()
                 .featureId(f.getFeatureId())
@@ -325,10 +343,11 @@ public class AdminServiceDetailManagementService {
     }
 
     public void deleteFeature(UUID featureId) {
-        if (!featureRepository.existsById(featureId)) {
-            throw new ResourceNotFoundException("Feature not found: " + featureId);
-        }
+        ServiceFeature f = featureRepository.findById(featureId)
+                .orElseThrow(() -> new ResourceNotFoundException("Feature not found: " + featureId));
+        ServiceEntity svc = f.getService();
         featureRepository.deleteById(featureId);
+        syncOutbox(svc, "SERVICE_UPDATED");
     }
 
     // --- How It Works ---
@@ -345,6 +364,7 @@ public class AdminServiceDetailManagementService {
                 .iconUrl(req.getIconUrl())
                 .build();
         h = howItWorksRepository.save(h);
+        syncOutbox(service, "SERVICE_UPDATED");
 
         return HowItWorksDto.builder()
                 .stepId(h.getStepId())
@@ -356,10 +376,11 @@ public class AdminServiceDetailManagementService {
     }
 
     public void deleteHowItWorks(UUID stepId) {
-        if (!howItWorksRepository.existsById(stepId)) {
-            throw new ResourceNotFoundException("HowItWorks step not found: " + stepId);
-        }
+        ServiceHowItWorks h = howItWorksRepository.findById(stepId)
+                .orElseThrow(() -> new ResourceNotFoundException("HowItWorks step not found: " + stepId));
+        ServiceEntity svc = h.getService();
         howItWorksRepository.deleteById(stepId);
+        syncOutbox(svc, "SERVICE_UPDATED");
     }
 
     // --- Instructions ---
@@ -375,6 +396,7 @@ public class AdminServiceDetailManagementService {
                 .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
                 .build();
         i = instructionRepository.save(i);
+        syncOutbox(service, "SERVICE_UPDATED");
 
         return InstructionDto.builder()
                 .instructionId(i.getInstructionId())
@@ -385,10 +407,11 @@ public class AdminServiceDetailManagementService {
     }
 
     public void deleteInstruction(UUID instructionId) {
-        if (!instructionRepository.existsById(instructionId)) {
-            throw new ResourceNotFoundException("Instruction not found: " + instructionId);
-        }
+        ServiceInstruction i = instructionRepository.findById(instructionId)
+                .orElseThrow(() -> new ResourceNotFoundException("Instruction not found: " + instructionId));
+        ServiceEntity svc = i.getService();
         instructionRepository.deleteById(instructionId);
+        syncOutbox(svc, "SERVICE_UPDATED");
     }
 
     // --- Images ---
@@ -405,6 +428,7 @@ public class AdminServiceDetailManagementService {
                 .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
                 .build();
         img = imageRepository.save(img);
+        syncOutbox(service, "SERVICE_UPDATED");
 
         return ImageDto.builder()
                 .imageId(img.getImageId())
@@ -416,10 +440,24 @@ public class AdminServiceDetailManagementService {
     }
 
     public void deleteImage(UUID imageId) {
-        if (!imageRepository.existsById(imageId)) {
-            throw new ResourceNotFoundException("Image not found: " + imageId);
-        }
+        ServiceImage img = imageRepository.findById(imageId)
+                .orElseThrow(() -> new ResourceNotFoundException("Image not found: " + imageId));
+        ServiceEntity svc = img.getService();
         imageRepository.deleteById(imageId);
+        syncOutbox(svc, "SERVICE_UPDATED");
+    }
+
+    private void bumpPricingAndSync(ServiceEntity service, String eventType) {
+        if (service == null) return;
+        service.setPricingVersion((service.getPricingVersion() != null ? service.getPricingVersion() : 1) + 1);
+        ServiceEntity saved = serviceRepository.save(service);
+        syncOutbox(saved, eventType);
+    }
+
+    private void syncOutbox(ServiceEntity service, String eventType) {
+        if (serviceCatalogSyncService != null && service != null && service.getServiceId() != null) {
+            serviceCatalogSyncService.recordServiceEvent(service, eventType);
+        }
     }
 }
 

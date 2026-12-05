@@ -87,6 +87,9 @@ public class InstantBookingService {
     @Autowired(required = false)
     private ServiceDefaultResolutionService resolutionService;
 
+    @Autowired(required = false)
+    private BookingPricingDetailRepository pricingDetailRepository;
+
     private ServiceDefaultResolutionService resolution() {
         if (resolutionService == null) {
             resolutionService = new ServiceDefaultResolutionService(
@@ -276,26 +279,34 @@ public class InstantBookingService {
 
         Point userLocation = geometryFactory.createPoint(new Coordinate(resolvedLng, resolvedLat));
 
-        // 6. Validate Service Availability & Resolve Canonical Line Items + Pricing
+        // 6. Validate Service Availability & Resolve Canonical Line Items + Authoritative Server Pricing
         ServiceDefaultResolutionService.ResolvedBookingPricing pricing = resolution().resolveLineItemsAndPrice(
                 service,
                 BookingType.INSTANT,
                 request.getSubServices(),
                 request.getQuantity(),
                 request.getDurationId(),
+                request.getRequestedDurationMinutes(),
                 request.getPackageId(),
                 request.getAddons(),
-                request.getCouponCode());
+                request.getCouponCode(),
+                resolvedPincode,
+                request.getExpectedPricingVersion(),
+                request.getQuoteConfirmed(),
+                request.getConfirmedQuoteAmount(),
+                true,
+                true);
         UUID firstSubServiceId = pricing.firstSubServiceId();
         int totalEstimatedMins = pricing.totalEstimatedMins();
         BigDecimal baseAmount = pricing.baseAmount();
+        BigDecimal taxAmount = pricing.taxAmount();
         BigDecimal discountAmount = pricing.discountAmount();
         BigDecimal totalAmount = pricing.totalAmount();
         Coupon coupon = pricing.appliedCoupon();
 
         // Instant booking schedules immediately
         Instant now = Instant.now();
-        Instant scheduledEnd = now.plus(Math.max(60, totalEstimatedMins), ChronoUnit.MINUTES);
+        Instant scheduledEnd = now.plus(Math.max(30, totalEstimatedMins), ChronoUnit.MINUTES);
         String pinCode = String.format("%04d", new SecureRandom().nextInt(10000));
 
         Booking booking = Booking.builder()
@@ -322,9 +333,37 @@ public class InstantBookingService {
                 .recipientPhone(request.getRecipientPhone())
                 .recipientAddress(resolvedAddress)
                 .servicePincode(resolvedPincode)
+                .serviceNameSnapshot(service.getName())
+                .pricingVersion(pricing.pricingVersion())
+                .pricingTypeSnapshot(service.getPricingType() != null ? service.getPricingType().name() : "FIXED")
+                .durationMinutes(totalEstimatedMins)
+                .taxAmount(taxAmount)
+                .workerPayoutSnapshot(pricing.workerPayout())
+                .platformCommissionSnapshot(pricing.platformCommission())
+                .confirmedQuoteAmount(pricing.confirmedQuoteAmount())
+                .quoteConfirmedAt(pricing.confirmedQuoteAmount() != null ? now : null)
+                .confirmedQuoteReference(request.getConfirmedQuoteReference())
                 .build();
 
         booking = bookingRepository.save(booking);
+
+        if (pricingDetailRepository != null) {
+            BookingPricingDetail pd = BookingPricingDetail.builder()
+                    .booking(booking)
+                    .baseServicePrice(baseAmount)
+                    .additionalCharges(pricing.additionalDurationCharge().add(pricing.addonTotal()))
+                    .taxAmount(taxAmount)
+                    .discountAmount(discountAmount)
+                    .couponCode(coupon != null ? coupon.getCode() : null)
+                    .finalPayableAmount(totalAmount)
+                    .pricingVersion(pricing.pricingVersion())
+                    .gstPercentage(pricing.gstPercentage())
+                    .workerPayoutAmount(pricing.workerPayout())
+                    .platformCommissionAmount(pricing.platformCommission())
+                    .durationMinutes(totalEstimatedMins)
+                    .build();
+            pricingDetailRepository.save(pd);
+        }
 
         logger.info("[BOOKING_CREATED] bookingId={}, customerId={}, addressId={}", booking.getBookingId(), userId,
                 request.getAddressId());
@@ -375,6 +414,7 @@ public class InstantBookingService {
     }
 
     public BookingResponse mapToResponse(Booking b) {
+        ServiceEntity svc = b.getService();
         return BookingResponse.builder()
                 .bookingId(b.getBookingId())
                 .userId(b.getUser() != null ? b.getUser().getUserId() : null)
@@ -388,8 +428,9 @@ public class InstantBookingService {
                         ? b.getWorker().getUser().getPhoneNumber()
                         : null)
                 .workerAvatarUrl(b.getWorker() != null ? b.getWorker().getAvatarUrl() : null)
-                .serviceId(b.getService() != null ? b.getService().getServiceId() : null)
-                .serviceName(b.getService() != null ? b.getService().getName() : null)
+                .serviceId(svc != null ? svc.getServiceId() : null)
+                .serviceName(b.getServiceNameSnapshot() != null ? b.getServiceNameSnapshot() : (svc != null ? svc.getName() : null))
+                .serviceNameSnapshot(b.getServiceNameSnapshot())
                 .bookingType(b.getBookingType())
                 .status(b.getStatus())
                 .pinCode(b.getPinCode())
@@ -407,6 +448,19 @@ public class InstantBookingService {
                 .extraAmount(b.getExtraAmount())
                 .discountAmount(b.getDiscountAmount())
                 .totalAmount(b.getTotalAmount())
+                .taxAmount(b.getTaxAmount())
+                .pricingVersion(b.getPricingVersion())
+                .pricingType(b.getPricingTypeSnapshot())
+                .durationMinutes(b.getDurationMinutes())
+                .workerPayout(b.getWorkerPayoutSnapshot())
+                .platformCommission(b.getPlatformCommissionSnapshot())
+                .confirmedQuoteAmount(b.getConfirmedQuoteAmount())
+                .quoteConfirmedAt(b.getQuoteConfirmedAt())
+                .requireCompletionPhoto(svc != null ? svc.getRequireCompletionPhoto() : Boolean.FALSE)
+                .requireStartPin(svc != null ? svc.getRequireStartPin() : Boolean.TRUE)
+                .equipmentRequirements(svc != null ? svc.getEquipmentRequirements() : null)
+                .includedTasks(svc != null ? resolution().parseStringListJson(svc.getIncludedTasksJson()) : null)
+                .excludedTasks(svc != null ? resolution().parseStringListJson(svc.getExcludedTasksJson()) : null)
                 .paymentStatus(b.getPaymentStatus())
                 .paymentMethod(b.getPaymentMethod())
                 .createdAt(b.getCreatedAt())

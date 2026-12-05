@@ -222,21 +222,29 @@ public class ServiceSessionService {
         if (booking == null) return BigDecimal.ZERO;
         BigDecimal base = booking.getBaseAmount() != null ? booking.getBaseAmount() : BigDecimal.ZERO;
         BigDecimal extra = booking.getExtraAmount() != null ? booking.getExtraAmount() : BigDecimal.ZERO;
+        BigDecimal tax = booking.getTaxAmount() != null ? booking.getTaxAmount() : BigDecimal.ZERO;
         BigDecimal discount = booking.getDiscountAmount() != null ? booking.getDiscountAmount() : BigDecimal.ZERO;
-        BigDecimal finalPrice = base.add(extra).subtract(discount);
+        BigDecimal finalPrice = base.add(extra).add(tax).subtract(discount);
         return finalPrice.compareTo(BigDecimal.ZERO) < 0 ? BigDecimal.ZERO : finalPrice;
     }
 
     private void recordWorkerEarnings(Booking booking, BigDecimal totalAmount) {
         try {
-            BigDecimal platformCommissionRate = new BigDecimal("0.15"); // 15%
-            BigDecimal commission = totalAmount.multiply(platformCommissionRate).setScale(2, RoundingMode.HALF_UP);
-            BigDecimal netPayout = totalAmount.subtract(commission);
+            BigDecimal netPayout = booking.getWorkerPayoutSnapshot() != null
+                    ? booking.getWorkerPayoutSnapshot()
+                    : totalAmount.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP);
+            if (netPayout.compareTo(totalAmount) > 0) {
+                netPayout = totalAmount;
+            }
+            BigDecimal commission = totalAmount.subtract(netPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal commissionPct = totalAmount.compareTo(BigDecimal.ZERO) > 0
+                    ? commission.multiply(new BigDecimal("100")).divide(totalAmount, 2, RoundingMode.HALF_UP)
+                    : BigDecimal.ZERO;
 
             Payment payment = Payment.builder()
                     .booking(booking)
                     .grossAmount(totalAmount)
-                    .platformCommissionPercent(new BigDecimal("15.00"))
+                    .platformCommissionPercent(commissionPct)
                     .platformCommissionAmount(commission)
                     .workerPayoutAmount(netPayout)
                     .status(TransactionState.SUCCESS)

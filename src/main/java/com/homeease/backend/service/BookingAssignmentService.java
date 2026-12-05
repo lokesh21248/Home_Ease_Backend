@@ -95,8 +95,48 @@ public class BookingAssignmentService {
     @Autowired(required = false)
     private WorkerAcceptanceGuard acceptanceGuard;
 
+    @Autowired(required = false)
+    private WorkerServiceEligibilityRepository eligibilityRepository;
+
+    @Autowired(required = false)
+    private ServiceRepository serviceRepository;
+
     public void setAcceptanceGuard(WorkerAcceptanceGuard acceptanceGuard) {
         this.acceptanceGuard = acceptanceGuard;
+    }
+
+    public void setEligibilityRepository(WorkerServiceEligibilityRepository eligibilityRepository) {
+        this.eligibilityRepository = eligibilityRepository;
+    }
+
+    public void setServiceRepository(ServiceRepository serviceRepository) {
+        this.serviceRepository = serviceRepository;
+    }
+
+    private ServiceEntity resolveServiceSafe(Booking booking) {
+        if (booking == null) return null;
+        try {
+            ServiceEntity s = booking.getService();
+            if (s != null) {
+                s.getEquipmentRequirements();
+                return s;
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (serviceRepository != null && booking.getService() != null && booking.getService().getServiceId() != null) {
+                return serviceRepository.findById(booking.getService().getServiceId()).orElse(null);
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private List<String> parseJsonStringList(String json) {
+        if (json == null || json.isBlank()) return Collections.emptyList();
+        try {
+            return objectMapper.readValue(json, objectMapper.getTypeFactory().constructCollectionType(List.class, String.class));
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
     }
 
     @Autowired(required = false)
@@ -1362,11 +1402,29 @@ public class BookingAssignmentService {
             }
         }
 
-        // 6. Category / Sub-service trade skill qualification check
+        // 6. V29 Worker-Service Eligibility, Approval Status, Gender Preference & Legacy Link check
+        ServiceEntity targetService = (serviceId != null && serviceRepository != null)
+                ? serviceRepository.findById(serviceId).orElse(null)
+                : null;
+
         if (targetSubServiceId != null || serviceId != null) {
             boolean qualified = false;
 
-            if (targetSubServiceId != null) {
+            if (serviceId != null && eligibilityRepository != null) {
+                Optional<WorkerServiceEligibility> eligibilityOpt =
+                        eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(worker.getWorkerId(), serviceId);
+                if (eligibilityOpt.isPresent()) {
+                    WorkerServiceEligibility wse = eligibilityOpt.get();
+                    if (wse.getApprovalStatus() != WorkerEligibilityApprovalStatus.APPROVED) {
+                        if (rejectionReasons != null)
+                            rejectionReasons.put(wId, "SERVICE_APPROVAL_" + wse.getApprovalStatus().name());
+                        return false;
+                    }
+                    qualified = true;
+                }
+            }
+
+            if (!qualified && targetSubServiceId != null) {
                 qualified = workerServiceLinkRepository.existsById_WorkerIdAndId_SubServiceId(worker.getWorkerId(),
                         targetSubServiceId)
                         || workerServiceLinkRepository.existsByWorkerIdAndSubServiceOrServiceId(worker.getWorkerId(),
@@ -1380,6 +1438,16 @@ public class BookingAssignmentService {
             if (!qualified) {
                 if (rejectionReasons != null)
                     rejectionReasons.put(wId, "SERVICE_NOT_SUPPORTED");
+                return false;
+            }
+        }
+
+        if (targetService != null && targetService.getGenderPreference() != null
+                && targetService.getGenderPreference() != GenderPreference.ANY) {
+            String workerGender = worker.getGender() != null ? worker.getGender().trim() : "";
+            if (!targetService.getGenderPreference().name().equalsIgnoreCase(workerGender)) {
+                if (rejectionReasons != null)
+                    rejectionReasons.put(wId, "GENDER_PREFERENCE_MISMATCH");
                 return false;
             }
         }
@@ -1526,12 +1594,17 @@ public class BookingAssignmentService {
                                 ? booking.getRecipientAddress()
                                 : "Customer Location";
 
+                ServiceEntity svc = resolveServiceSafe(booking);
+                String displayServiceName = booking.getServiceNameSnapshot() != null
+                        ? booking.getServiceNameSnapshot()
+                        : serviceName;
                 requests.add(WorkerBookingRequestResponse.builder()
                         .bookingId(booking.getBookingId())
+                        .serviceId(svc != null ? svc.getServiceId() : null)
                         .bookingType(booking.getBookingType() != null ? booking.getBookingType().name() : "INSTANT")
                         .status(booking.getStatus().name())
-                        .serviceName(serviceName)
-                        .subServiceName(serviceName)
+                        .serviceName(displayServiceName)
+                        .subServiceName(displayServiceName)
                         .customerName(customerName)
                         .customerPhone(customerPhone)
                         .customerAddress(customerAddress)
@@ -1540,6 +1613,16 @@ public class BookingAssignmentService {
                         .userLat(booking.getUserLat())
                         .userLng(booking.getUserLng())
                         .totalAmount(booking.getTotalAmount())
+                        .workerPayout(booking.getWorkerPayoutSnapshot())
+                        .durationMinutes(booking.getDurationMinutes() != null
+                                ? booking.getDurationMinutes()
+                                : (svc != null ? svc.getEstimatedMinutes() : null))
+                        .pricingVersion(booking.getPricingVersion())
+                        .includedTasks(svc != null ? parseJsonStringList(svc.getIncludedTasksJson()) : null)
+                        .excludedTasks(svc != null ? parseJsonStringList(svc.getExcludedTasksJson()) : null)
+                        .equipmentRequirements(svc != null ? svc.getEquipmentRequirements() : null)
+                        .requireCompletionPhoto(svc != null ? svc.getRequireCompletionPhoto() : null)
+                        .requireStartPin(svc != null ? svc.getRequireStartPin() : null)
                         .scheduledAt(booking.getScheduledAt())
                         .scheduledEndAt(booking.getScheduledEndAt())
                         .estimatedArrivalMinutes(booking.getEstimatedArrivalMinutes())
@@ -1577,13 +1660,38 @@ public class BookingAssignmentService {
                 ? booking.getRecipientAddress()
                 : "Customer Location";
 
+        ServiceEntity alertService = resolveServiceSafe(booking);
+        String alertServiceName = booking.getServiceNameSnapshot() != null
+                ? booking.getServiceNameSnapshot()
+                : serviceName;
         Map<String, Object> payload = new HashMap<>();
         payload.put("type", "NEW_JOB_REQUEST");
         payload.put("bookingId", booking.getBookingId().toString());
-        payload.put("serviceName", serviceName);
-        payload.put("subServiceName", serviceName);
+        if (alertService != null && alertService.getServiceId() != null) {
+            payload.put("serviceId", alertService.getServiceId().toString());
+        }
+        payload.put("serviceName", alertServiceName);
+        payload.put("subServiceName", alertServiceName);
         payload.put("bookingType", booking.getBookingType() != null ? booking.getBookingType().name() : "INSTANT");
         payload.put("totalAmount", booking.getTotalAmount());
+        if (booking.getWorkerPayoutSnapshot() != null) {
+            payload.put("workerPayout", booking.getWorkerPayoutSnapshot());
+        }
+        if (booking.getDurationMinutes() != null) {
+            payload.put("durationMinutes", booking.getDurationMinutes());
+        }
+        if (booking.getPricingVersion() != null) {
+            payload.put("pricingVersion", booking.getPricingVersion());
+        }
+        if (alertService != null) {
+            payload.put("includedTasks", parseJsonStringList(alertService.getIncludedTasksJson()));
+            payload.put("excludedTasks", parseJsonStringList(alertService.getExcludedTasksJson()));
+            if (alertService.getEquipmentRequirements() != null) {
+                payload.put("equipmentRequirements", alertService.getEquipmentRequirements());
+            }
+            payload.put("requireCompletionPhoto", Boolean.TRUE.equals(alertService.getRequireCompletionPhoto()));
+            payload.put("requireStartPin", !Boolean.FALSE.equals(alertService.getRequireStartPin()));
+        }
         payload.put("customerName", customerName);
         payload.put("customerPhone", customerPhone);
         payload.put("customerAddress", customerAddress);

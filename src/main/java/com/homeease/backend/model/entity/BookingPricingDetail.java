@@ -52,6 +52,23 @@ public class BookingPricingDetail {
     @Column(name = "final_payable_amount", nullable = false, precision = 10, scale = 2)
     private BigDecimal finalPayableAmount;
 
+    @Column(name = "pricing_version", nullable = false)
+    @Builder.Default
+    private Integer pricingVersion = 1;
+
+    @Column(name = "gst_percentage", nullable = false, precision = 5, scale = 2)
+    @Builder.Default
+    private BigDecimal gstPercentage = BigDecimal.ZERO;
+
+    @Column(name = "worker_payout_amount", precision = 10, scale = 2)
+    private BigDecimal workerPayoutAmount;
+
+    @Column(name = "platform_commission_amount", precision = 10, scale = 2)
+    private BigDecimal platformCommissionAmount;
+
+    @Column(name = "duration_minutes")
+    private Integer durationMinutes;
+
     @Column(name = "price_breakdown_json", columnDefinition = "JSONB")
     private String priceBreakdownJson;
 

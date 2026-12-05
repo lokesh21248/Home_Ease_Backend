@@ -1,6 +1,8 @@
 package com.homeease.backend.dto;
 
+import com.homeease.backend.model.enums.GenderPreference;
 import com.homeease.backend.model.enums.PricingModel;
+import com.homeease.backend.model.enums.ServiceStatus;
 import lombok.*;
 
 import java.math.BigDecimal;
@@ -17,6 +19,8 @@ public class ServiceDetailDto {
     @Builder
     public static class ServiceDetailResponse {
         private UUID serviceId;
+        private String serviceCode;
+        private ServiceStatus status;
         private String serviceName;
         private String slug;
         private String subtitle;
@@ -29,14 +33,38 @@ public class ServiceDetailDto {
         private Integer totalReviews;
         private BigDecimal basePrice;
         private BigDecimal startingPrice;
+        private BigDecimal mrp;
         private Integer estimatedMinutes;
+        private Integer minDurationMinutes;
+        private Integer maxDurationMinutes;
+        private Integer additionalIntervalMinutes;
+        private BigDecimal additionalIntervalPrice;
+        private BigDecimal gstPercentage;
+        private BigDecimal workerPayout;
+        private BigDecimal platformCommission;
+        private Boolean requireConfirmedQuote;
         private PricingModel pricingType;
         private Boolean isActive;
         private Boolean isFeatured;
         private Integer displayOrder;
         private UUID defaultSubServiceId;
         private List<String> bookingTypes;
+        private Boolean instantBookingEnabled;
+        private Boolean scheduledBookingEnabled;
+        private Integer advanceBookingDays;
+        private Integer minNoticeMinutes;
+        private Integer bufferDurationMinutes;
         private String cancellationPolicy;
+        private List<String> includedTasks;
+        private List<String> excludedTasks;
+        private List<String> eligibleSkills;
+        private GenderPreference genderPreference;
+        private String equipmentRequirements;
+        private Boolean requireCompletionPhoto;
+        private Boolean requireStartPin;
+        private Boolean allPincodesEnabled;
+        private List<String> availablePincodes;
+        private Integer pricingVersion;
         private ServiceAvailabilityDto serviceAvailability;
         private List<DurationDto> durations;
         private List<PackageDto> packages;
@@ -57,12 +85,16 @@ public class ServiceDetailDto {
     @Builder
     public static class ResolvedServiceResponse {
         private UUID serviceId;
+        private String serviceCode;
         private String name;
         private String slug;
         private UUID defaultSubServiceId;
         private BigDecimal basePrice;
         private Integer estimatedMinutes;
+        private Integer minDurationMinutes;
+        private Integer maxDurationMinutes;
         private PricingModel pricingType;
+        private Integer pricingVersion;
         private List<String> bookingTypes;
         private Boolean isActive;
         private String imageUrl;
@@ -76,10 +108,15 @@ public class ServiceDetailDto {
     public static class ServiceQuoteRequest {
         private Integer quantity;
         private UUID durationId;
+        private Integer requestedDurationMinutes;
         private UUID packageId;
         private UUID subServiceId;
         private List<BookingDto.AddonRequestItem> addons;
         private String couponCode;
+        private String pincode;
+        private Integer expectedPricingVersion;
+        private Boolean quoteConfirmed;
+        private BigDecimal confirmedQuoteAmount;
     }
 
     @Getter
@@ -89,16 +126,30 @@ public class ServiceDetailDto {
     @Builder
     public static class ServiceQuoteResponse {
         private UUID serviceId;
+        private String serviceName;
         private UUID defaultSubServiceId;
+        private Integer pricingVersion;
+        private PricingModel pricingType;
         private Integer quantity;
         private BigDecimal unitPrice;
+        private BigDecimal mrp;
         private BigDecimal baseSubtotal;
+        private Integer additionalDurationMinutes;
+        private BigDecimal additionalDurationCharge;
         private BigDecimal addonTotal;
         private BigDecimal discountAmount;
         private BigDecimal platformFee;
+        private BigDecimal gstPercentage;
         private BigDecimal taxAmount;
+        private BigDecimal workerPayout;
+        private BigDecimal platformCommission;
         private BigDecimal totalPayable;
         private Integer estimatedMinutes;
+        private Boolean requireConfirmedQuote;
+        private Boolean quoteConfirmed;
+        private BigDecimal confirmedQuoteAmount;
+        private Boolean priceChanged;
+        private Instant quotedAt;
         private Boolean couponApplied;
         private String couponCode;
         private String couponMessage;

@@ -132,6 +132,21 @@ public class WorkerController {
                 .build());
     }
 
+    @PostMapping({"/services/request-approval", "/profile/services/request-approval"})
+    public ResponseEntity<ApiResponse<WorkerServicesResponse>> requestServiceApproval(
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestBody WorkerRequestServiceApprovalRequest request) {
+        UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
+        WorkerServicesResponse resp = workerService.requestServiceApproval(userId, request);
+        return ResponseEntity.ok(ApiResponse.<WorkerServicesResponse>builder()
+                .status("SUCCESS")
+                .message("Service approval request submitted.")
+                .data(resp)
+                .build());
+    }
+
     @PostMapping("/location")
     public ResponseEntity<ApiResponse<String>> updateLiveLocation(
             @RequestParam(value = "userId", required = false) UUID queryUserId,

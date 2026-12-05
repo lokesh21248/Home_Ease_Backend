@@ -94,6 +94,15 @@ public class ScheduledBookingService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ServiceDefaultResolutionService resolutionService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BookingPricingDetailRepository pricingDetailRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerServiceEligibilityRepository eligibilityRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceRepository injectedServiceRepo;
+
     private ServiceDefaultResolutionService resolution() {
         if (resolutionService == null) {
             resolutionService = new ServiceDefaultResolutionService(
@@ -152,15 +161,24 @@ public class ScheduledBookingService {
         // 3. Validate Serviceability
         serviceAreaService.assertServiceable(resolvedPincode);
 
-        // 4. Parse Time Slot
+        // 4. Parse Time Slot & Validate Service Policy Bounds (notice & advance days)
         LocalTime slotStartTime = parseSlotStartTime(request.getTimeSlot());
         LocalDate scheduledDate = request.getScheduledDate();
 
-        // Ensure date/time is at least 30 minutes in future in Asia/Kolkata
+        ServiceEntity preloadedService = serviceRepository.findById(request.getServiceId())
+                .orElseThrow(() -> new ResourceNotFoundException("Service vertical not found: " + request.getServiceId()));
+        int minNoticeMins = (preloadedService.getMinNoticeMinutes() != null && preloadedService.getMinNoticeMinutes() >= 0)
+                ? preloadedService.getMinNoticeMinutes() : 30;
+        int advanceDays = (preloadedService.getAdvanceBookingDays() != null && preloadedService.getAdvanceBookingDays() >= 0)
+                ? preloadedService.getAdvanceBookingDays() : 14;
+
         ZonedDateTime slotStartIst = scheduledDate.atTime(slotStartTime).atZone(IST_ZONE);
         ZonedDateTime nowIst = ZonedDateTime.now(IST_ZONE);
-        if (slotStartIst.isBefore(nowIst.plusMinutes(29))) {
-            throw new IllegalArgumentException("Scheduled time must be at least 30 minutes in the future.");
+        if (minNoticeMins > 0 && slotStartIst.isBefore(nowIst.plusMinutes(Math.max(0, minNoticeMins - 1)))) {
+            throw new IllegalArgumentException("Scheduled time must be at least " + minNoticeMins + " minutes in the future.");
+        }
+        if (advanceDays > 0 && scheduledDate.isAfter(nowIst.toLocalDate().plusDays(advanceDays))) {
+            throw new IllegalArgumentException("Scheduled date cannot be more than " + advanceDays + " days in advance.");
         }
 
         Instant scheduledStartInstant = slotStartIst.toInstant();
@@ -188,37 +206,49 @@ public class ScheduledBookingService {
             ServiceEntity service = serviceRepository.findById(request.getServiceId())
                     .orElseThrow(() -> new ResourceNotFoundException("Service vertical not found: " + request.getServiceId()));
 
-            // 6. Validate Service Availability & Resolve Canonical Line Items + Pricing
+            // 6. Validate Service Availability & Resolve Canonical Line Items + Authoritative Server Pricing
             ServiceDefaultResolutionService.ResolvedBookingPricing pricing = resolution().resolveLineItemsAndPrice(
                     service,
                     BookingType.SCHEDULED,
                     request.getSubServices(),
                     request.getQuantity(),
                     request.getDurationId(),
+                    request.getRequestedDurationMinutes(),
                     request.getPackageId(),
                     request.getAddons(),
-                    request.getCouponCode());
+                    request.getCouponCode(),
+                    resolvedPincode,
+                    request.getExpectedPricingVersion(),
+                    request.getQuoteConfirmed(),
+                    request.getConfirmedQuoteAmount(),
+                    true,
+                    true);
             UUID firstSubServiceId = pricing.firstSubServiceId();
             int totalEstimatedMins = pricing.totalEstimatedMins();
             BigDecimal baseAmount = pricing.baseAmount();
+            BigDecimal taxAmount = pricing.taxAmount();
             BigDecimal discountAmount = pricing.discountAmount();
             BigDecimal totalAmount = pricing.totalAmount();
             Coupon coupon = pricing.appliedCoupon();
 
-            Instant scheduledEndInstant = scheduledStartInstant.plus(Math.max(60, totalEstimatedMins), ChronoUnit.MINUTES);
+            int bufferMins = (service.getBufferDurationMinutes() != null && service.getBufferDurationMinutes() >= 0)
+                    ? service.getBufferDurationMinutes() : 0;
+            Instant scheduledEndInstant = scheduledStartInstant.plus(Math.max(30, totalEstimatedMins), ChronoUnit.MINUTES);
+            Instant bufferedWindowEnd = scheduledEndInstant.plus(bufferMins, ChronoUnit.MINUTES);
             LocalTime slotEndTime = scheduledEndInstant.atZone(IST_ZONE).toLocalTime();
 
             // One scheduled assignment at a time, held until this transaction commits: the Redis lock above is per
             // service and area and is released before commit, so two requests could otherwise pick the same partner.
             workerRepository.lockWorkerAcceptance("scheduled_assignment");
 
-            // 7. Find available worker qualified for this service matching pincode/geography for this slot
+            // 7. Find available worker qualified for this service matching pincode/geography/gender for this slot
             Worker assignedWorker = findBestAvailableWorkerForSlot(
-                    service.getServiceId(), firstSubServiceId, scheduledDate, scheduledStartInstant, scheduledEndInstant,
+                    service, firstSubServiceId, scheduledDate, scheduledStartInstant, bufferedWindowEnd,
                     resolvedPincode, resolvedLat, resolvedLng);
 
             String pinCode = String.format("%04d", new SecureRandom().nextInt(10000));
             Point userLocation = geometryFactory.createPoint(new Coordinate(resolvedLng, resolvedLat));
+            Instant nowTs = Instant.now();
 
             Booking booking = Booking.builder()
                     .user(user)
@@ -230,7 +260,7 @@ public class ScheduledBookingService {
                     .pinCode(pinCode)
                     .scheduledAt(scheduledStartInstant)
                     .scheduledEndAt(scheduledEndInstant)
-                    .workerAssignedAt(assignedWorker != null ? Instant.now() : null)
+                    .workerAssignedAt(assignedWorker != null ? nowTs : null)
                     .userLat(resolvedLat)
                     .userLng(resolvedLng)
                     .userLocation(userLocation)
@@ -246,9 +276,37 @@ public class ScheduledBookingService {
                     .recipientPhone(request.getRecipientPhone())
                     .recipientAddress(resolvedAddress)
                     .servicePincode(resolvedPincode)
+                    .serviceNameSnapshot(service.getName())
+                    .pricingVersion(pricing.pricingVersion())
+                    .pricingTypeSnapshot(service.getPricingType() != null ? service.getPricingType().name() : "FIXED")
+                    .durationMinutes(totalEstimatedMins)
+                    .taxAmount(taxAmount)
+                    .workerPayoutSnapshot(pricing.workerPayout())
+                    .platformCommissionSnapshot(pricing.platformCommission())
+                    .confirmedQuoteAmount(pricing.confirmedQuoteAmount())
+                    .quoteConfirmedAt(pricing.confirmedQuoteAmount() != null ? nowTs : null)
+                    .confirmedQuoteReference(request.getConfirmedQuoteReference())
                     .build();
 
             booking = bookingRepository.save(booking);
+
+            if (pricingDetailRepository != null) {
+                BookingPricingDetail pd = BookingPricingDetail.builder()
+                        .booking(booking)
+                        .baseServicePrice(baseAmount)
+                        .additionalCharges(pricing.additionalDurationCharge().add(pricing.addonTotal()))
+                        .taxAmount(taxAmount)
+                        .discountAmount(discountAmount)
+                        .couponCode(coupon != null ? coupon.getCode() : null)
+                        .finalPayableAmount(totalAmount)
+                        .pricingVersion(pricing.pricingVersion())
+                        .gstPercentage(pricing.gstPercentage())
+                        .workerPayoutAmount(pricing.workerPayout())
+                        .platformCommissionAmount(pricing.platformCommission())
+                        .durationMinutes(totalEstimatedMins)
+                        .build();
+                pricingDetailRepository.save(pd);
+            }
 
             logger.info("BOOKING_CREATED: bookingId={}, customerId={}, addressId={}, selectedPincode={}",
                     booking.getBookingId(), userId, request.getAddressId(), resolvedPincode);
@@ -326,13 +384,31 @@ public class ScheduledBookingService {
     private Worker findBestAvailableWorkerForSlot(UUID serviceId, UUID subServiceId, LocalDate date,
                                                   Instant start, Instant end,
                                                   String servicePincode, Double userLat, Double userLng) {
+        ServiceEntity service = serviceId != null ? serviceRepository.findById(serviceId).orElse(null) : null;
+        return findBestAvailableWorkerForSlot(service, subServiceId, date, start, end, servicePincode, userLat, userLng);
+    }
+
+    private Worker findBestAvailableWorkerForSlot(ServiceEntity service, UUID subServiceId, LocalDate date,
+                                                  Instant start, Instant end,
+                                                  String servicePincode, Double userLat, Double userLng) {
         Map<UUID, Worker> candidateMap = new LinkedHashMap<>();
         Instant now = Instant.now();
+        UUID effectiveServiceId = service != null ? service.getServiceId() : null;
 
-        if (subServiceId != null) {
-            var links = workerServiceLinkRepository.findById_SubServiceId(subServiceId);
-            for (var link : links) {
-                Worker w = link.getWorker();
+        if (effectiveServiceId == null && subServiceId != null) {
+            effectiveServiceId = subServiceRepository.findById(subServiceId)
+                    .map(s -> s.getService() != null ? s.getService().getServiceId() : null)
+                    .orElse(null);
+            if (effectiveServiceId != null && service == null) {
+                service = serviceRepository.findById(effectiveServiceId).orElse(null);
+            }
+        }
+
+        // 1. Direct V29 APPROVED worker-service eligibilities
+        if (effectiveServiceId != null && eligibilityRepository != null) {
+            for (WorkerServiceEligibility wse : eligibilityRepository.findByService_ServiceIdAndApprovalStatus(
+                    effectiveServiceId, WorkerEligibilityApprovalStatus.APPROVED)) {
+                Worker w = wse.getWorker();
                 if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())
                         && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(now))) {
                     candidateMap.putIfAbsent(w.getWorkerId(), w);
@@ -340,11 +416,17 @@ public class ScheduledBookingService {
             }
         }
 
-        UUID effectiveServiceId = serviceId;
-        if (effectiveServiceId == null && subServiceId != null) {
-            effectiveServiceId = subServiceRepository.findById(subServiceId)
-                    .map(s -> s.getService() != null ? s.getService().getServiceId() : null)
-                    .orElse(null);
+        // 2. Legacy sub-service & service links (excluding workers marked PENDING/REJECTED in V29 eligibility)
+        if (subServiceId != null) {
+            var links = workerServiceLinkRepository.findById_SubServiceId(subServiceId);
+            for (var link : links) {
+                Worker w = link.getWorker();
+                if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())
+                        && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(now))
+                        && isWorkerEligibilityAllowed(w.getWorkerId(), effectiveServiceId)) {
+                    candidateMap.putIfAbsent(w.getWorkerId(), w);
+                }
+            }
         }
 
         if (effectiveServiceId != null) {
@@ -352,11 +434,15 @@ public class ScheduledBookingService {
                 if (w != null && w.getWorkerId() != null && !candidateMap.containsKey(w.getWorkerId())
                         && Boolean.TRUE.equals(w.getIsVerified())
                         && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(now))
+                        && isWorkerEligibilityAllowed(w.getWorkerId(), effectiveServiceId)
                         && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), effectiveServiceId)) {
                     candidateMap.put(w.getWorkerId(), w);
                 }
             }
         }
+
+        GenderPreference genderPref = service != null && service.getGenderPreference() != null
+                ? service.getGenderPreference() : GenderPreference.ANY;
 
         List<Worker> eligibleWorkers = new ArrayList<>(candidateMap.values());
 
@@ -365,6 +451,12 @@ public class ScheduledBookingService {
         List<Worker> unconstrainedNearbyMatches = new ArrayList<>();
 
         for (Worker w : eligibleWorkers) {
+            if (genderPref != GenderPreference.ANY) {
+                String wGender = w.getGender() != null ? w.getGender().trim() : "";
+                if (!genderPref.name().equalsIgnoreCase(wGender)) {
+                    continue;
+                }
+            }
             if (!availabilityService.isWorkerAvailableForWindow(w.getWorkerId(), start, end)) {
                 continue;
             }
@@ -395,6 +487,15 @@ public class ScheduledBookingService {
         return unconstrainedNearbyMatches.isEmpty() ? null : unconstrainedNearbyMatches.get(0);
     }
 
+    private boolean isWorkerEligibilityAllowed(UUID workerId, UUID serviceId) {
+        if (eligibilityRepository == null || workerId == null || serviceId == null) {
+            return true;
+        }
+        return eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(workerId, serviceId)
+                .map(wse -> wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED)
+                .orElse(true);
+    }
+
     private LocalTime parseSlotStartTime(String timeSlot) {
         if (timeSlot == null || timeSlot.isBlank()) return LocalTime.of(9, 0);
 
@@ -415,6 +516,7 @@ public class ScheduledBookingService {
     }
 
     public BookingResponse mapToResponse(Booking b) {
+        ServiceEntity s = b.getService();
         return BookingResponse.builder()
                 .bookingId(b.getBookingId())
                 .userId(b.getUser() != null ? b.getUser().getUserId() : null)
@@ -424,8 +526,22 @@ public class ScheduledBookingService {
                 .workerName(b.getWorker() != null && b.getWorker().getUser() != null ? b.getWorker().getUser().getFullName() : null)
                 .workerPhone(b.getWorker() != null && b.getWorker().getUser() != null ? b.getWorker().getUser().getPhoneNumber() : null)
                 .workerAvatarUrl(b.getWorker() != null ? b.getWorker().getAvatarUrl() : null)
-                .serviceId(b.getService() != null ? b.getService().getServiceId() : null)
-                .serviceName(b.getService() != null ? b.getService().getName() : null)
+                .serviceId(s != null ? s.getServiceId() : null)
+                .serviceName(b.getServiceNameSnapshot() != null ? b.getServiceNameSnapshot() : (s != null ? s.getName() : null))
+                .serviceNameSnapshot(b.getServiceNameSnapshot())
+                .pricingVersion(b.getPricingVersion())
+                .pricingType(b.getPricingTypeSnapshot())
+                .durationMinutes(b.getDurationMinutes())
+                .taxAmount(b.getTaxAmount())
+                .workerPayout(b.getWorkerPayoutSnapshot())
+                .platformCommission(b.getPlatformCommissionSnapshot())
+                .confirmedQuoteAmount(b.getConfirmedQuoteAmount())
+                .quoteConfirmedAt(b.getQuoteConfirmedAt())
+                .requireCompletionPhoto(s != null ? s.getRequireCompletionPhoto() : null)
+                .requireStartPin(s != null ? s.getRequireStartPin() : null)
+                .equipmentRequirements(s != null ? s.getEquipmentRequirements() : null)
+                .includedTasks(s != null ? resolution().parseStringListJson(s.getIncludedTasksJson()) : null)
+                .excludedTasks(s != null ? resolution().parseStringListJson(s.getExcludedTasksJson()) : null)
                 .bookingType(b.getBookingType())
                 .status(b.getStatus())
                 .pinCode(b.getPinCode())

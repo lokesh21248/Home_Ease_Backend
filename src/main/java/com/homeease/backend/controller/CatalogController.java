@@ -22,8 +22,9 @@ public class CatalogController {
     }
 
     @GetMapping({"/services", "/catalog/services", "/categories", "/catalog/categories"})
-    public ResponseEntity<List<ServiceResponse>> getAllActiveServices() {
-        return ResponseEntity.ok(catalogService.getAllActiveServices());
+    public ResponseEntity<List<ServiceResponse>> getAllActiveServices(
+            @RequestParam(value = "pincode", required = false) String pincode) {
+        return ResponseEntity.ok(catalogService.getAllActiveServices(pincode));
     }
 
     @GetMapping({"/services/featured", "/catalog/services/featured"})

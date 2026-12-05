@@ -139,6 +139,9 @@ public class CartDto {
         private String recipientPhone;
 
         private String idempotencyKey;
+        private Integer expectedPricingVersion;
+        private Boolean quoteConfirmed;
+        private BigDecimal confirmedQuoteAmount;
     }
 }
 

@@ -496,9 +496,9 @@ class ServicesOnlyArchitecturePostgresTest {
         assertThat(count("SELECT count(*) FROM booking_assignment WHERE booking_id = ? AND worker_id = ?",
                 instantBookingId, unrelatedWorker.getWorkerId())).as("Unqualified worker must never receive offer").isZero();
 
-        // Scheduled booking for tapServiceId -> assigns ONLY unrelatedWorker (tap specialist), never qualifiedWorker (fan only)
+        // Scheduled booking for STARTING_FROM tapServiceId WITHOUT quoteConfirmed must reject with 400
         LocalDate tomorrow = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(2);
-        JsonNode schedCreated = json(mockMvc.perform(as(customer, post("/api/v1/bookings/scheduled"))
+        mockMvc.perform(as(customer, post("/api/v1/bookings/scheduled"))
                         .header("X-Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -511,6 +511,26 @@ class ServicesOnlyArchitecturePostgresTest {
                                   "userLng": %s,
                                   "pincode": "%s",
                                   "paymentMethod": "COD"
+                                }
+                                """.formatted(tapServiceId, tomorrow, CUSTOMER_LAT, CUSTOMER_LNG, PINCODE)))
+                .andExpect(status().isBadRequest());
+
+        // Scheduled booking for STARTING_FROM tapServiceId WITH confirmed quote -> assigns ONLY unrelatedWorker (tap specialist)!
+        JsonNode schedCreated = json(mockMvc.perform(as(customer, post("/api/v1/bookings/scheduled"))
+                        .header("X-Idempotency-Key", UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "serviceId": "%s",
+                                  "quantity": 1,
+                                  "scheduledDate": "%s",
+                                  "timeSlot": "11:00",
+                                  "userLat": %s,
+                                  "userLng": %s,
+                                  "pincode": "%s",
+                                  "paymentMethod": "COD",
+                                  "quoteConfirmed": true,
+                                  "confirmedQuoteAmount": 149.00
                                 }
                                 """.formatted(tapServiceId, tomorrow, CUSTOMER_LAT, CUSTOMER_LNG, PINCODE)))
                 .andExpect(status().isOk())

@@ -55,6 +55,11 @@ public final class BookingRequests {
                 .recipientAddress(request.getRecipientAddress())
                 .holdId(request.getHoldId())
                 .lockToken(request.getLockToken())
+                .requestedDurationMinutes(request.getRequestedDurationMinutes())
+                .expectedPricingVersion(request.getExpectedPricingVersion())
+                .quoteConfirmed(request.getQuoteConfirmed())
+                .confirmedQuoteAmount(request.getConfirmedQuoteAmount())
+                .confirmedQuoteReference(request.getConfirmedQuoteReference())
                 .build();
     }
 
@@ -76,6 +81,11 @@ public final class BookingRequests {
                 .recipientName(request.getRecipientName())
                 .recipientPhone(request.getRecipientPhone())
                 .recipientAddress(request.getRecipientAddress())
+                .requestedDurationMinutes(request.getRequestedDurationMinutes())
+                .expectedPricingVersion(request.getExpectedPricingVersion())
+                .quoteConfirmed(request.getQuoteConfirmed())
+                .confirmedQuoteAmount(request.getConfirmedQuoteAmount())
+                .confirmedQuoteReference(request.getConfirmedQuoteReference())
                 .build();
     }
 }

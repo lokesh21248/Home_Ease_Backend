@@ -92,6 +92,13 @@ public class BookingDto {
         private String lockToken;
         private String timeSlot;
         private LocalDate scheduledDate;
+
+        // Services-Only Pricing Sync & Quote Confirmation (V29)
+        private Integer requestedDurationMinutes;
+        private Integer expectedPricingVersion;
+        private Boolean quoteConfirmed;
+        private BigDecimal confirmedQuoteAmount;
+        private String confirmedQuoteReference;
     }
 
     @Getter
@@ -126,6 +133,13 @@ public class BookingDto {
         private String recipientName;
         private String recipientPhone;
         private String recipientAddress;
+
+        // V29 Pricing Sync & Duration
+        private Integer requestedDurationMinutes;
+        private Integer expectedPricingVersion;
+        private Boolean quoteConfirmed;
+        private BigDecimal confirmedQuoteAmount;
+        private String confirmedQuoteReference;
     }
 
     @Getter
@@ -170,6 +184,13 @@ public class BookingDto {
         // Slot Hold
         private UUID holdId;
         private String lockToken;
+
+        // V29 Pricing Sync & Duration
+        private Integer requestedDurationMinutes;
+        private Integer expectedPricingVersion;
+        private Boolean quoteConfirmed;
+        private BigDecimal confirmedQuoteAmount;
+        private String confirmedQuoteReference;
     }
 
     @Getter
@@ -312,5 +333,21 @@ public class BookingDto {
         private String  pincode;
         private String  customerAddress;
         private String  addressId;
+
+        // V29 Immutable Booking Snapshot & Execution Rules
+        private String serviceNameSnapshot;
+        private Integer pricingVersion;
+        private String pricingType;
+        private Integer durationMinutes;
+        private BigDecimal taxAmount;
+        private BigDecimal workerPayout;
+        private BigDecimal platformCommission;
+        private BigDecimal confirmedQuoteAmount;
+        private Instant quoteConfirmedAt;
+        private Boolean requireCompletionPhoto;
+        private Boolean requireStartPin;
+        private String equipmentRequirements;
+        private List<String> includedTasks;
+        private List<String> excludedTasks;
     }
 }
