@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # DEVELOPMENT-ONLY configuration  (activate with: --spring.profiles.active=dev)
 #
 # Nothing here is a production credential. It points at a LOCAL database and uses a throw-away JWT secret that

@@ -33,6 +33,10 @@ public interface ServiceablePincodeRepository extends JpaRepository<ServiceableP
 
     long countByState_StateId(UUID stateId);
 
+    List<ServiceablePincode> findByState_StateId(UUID stateId);
+
+    List<ServiceablePincode> findByCity_CityId(UUID cityId);
+
     /**
      * Flexible paginated search with optional stateId / cityId / isActive filters.
      * Uses LEFT JOINs so records without optional city/state metadata are not dropped.

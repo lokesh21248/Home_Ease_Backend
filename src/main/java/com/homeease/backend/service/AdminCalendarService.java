@@ -269,9 +269,7 @@ public class AdminCalendarService {
             Specification<Booking> spec = (root, q, cb) -> cb.between(root.get("scheduledAt"), dayStart, dayEnd);
             long totalBookingsCount = bookingRepository.count(spec);
 
-            long activeWorkersCount = workerRepository.findAll().stream()
-                    .filter(w -> Boolean.TRUE.equals(w.getIsOnline()))
-                    .count();
+            long activeWorkersCount = workerRepository.countByIsOnlineTrue();
 
             result.add(CalendarDayAvailabilityDto.builder()
                     .date(cur.toString())

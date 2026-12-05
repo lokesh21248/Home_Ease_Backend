@@ -44,6 +44,44 @@ public class WorkerDto {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class UpdateWorkerProfileRequest {
+        private UUID userId;
+        private String fullName;
+        private String email;
+        private String address;
+        private String avatarUrl;
+        private String gender;
+        private LocalDate dob;
+        private Integer experienceYears;
+        private String panNumber;
+        private String panDocUrl;
+        private String aadhaarDocUrl;
+        private String workingPincodes;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class UpdateBankDetailsRequest {
+        private UUID userId;
+        private String accountHolderName;
+        private String bankAccountNo;
+        private String accountNumber;
+        private String bankIfsc;
+        private String ifscCode;
+        private String bankName;
+        private String upiId;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
     public static class KycSubmissionResponse {
         private UUID workerId;
         private Boolean isVerified;

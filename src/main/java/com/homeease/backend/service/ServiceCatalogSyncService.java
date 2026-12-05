@@ -49,6 +49,8 @@ public class ServiceCatalogSyncService {
     public static final String CACHE_SLUG_PREFIX = "catalog:service:slug:";
     public static final String CACHE_PINCODE_PREFIX = "catalog:services:pincode:";
     public static final String CACHE_CALENDAR_PREFIX = "calendar:";
+    public static final String CACHE_INDEX_SET = "catalog:index:keys";
+    public static final String CALENDAR_INDEX_SET = "calendar:index:keys";
     public static final Duration DEFAULT_CACHE_TTL = Duration.ofMinutes(5);
 
     private final ServiceOutboxEventRepository outboxRepository;
@@ -119,6 +121,9 @@ public class ServiceCatalogSyncService {
         try {
             String json = objectMapper.writeValueAsString(value);
             redisTemplate.opsForValue().set(key, json, DEFAULT_CACHE_TTL);
+            String indexSet = key.startsWith(CACHE_CALENDAR_PREFIX) ? CALENDAR_INDEX_SET : CACHE_INDEX_SET;
+            redisTemplate.opsForSet().add(indexSet, key);
+            redisTemplate.expire(indexSet, Duration.ofMinutes(30));
         } catch (Exception e) {
             log.debug("Catalog Redis SET skipped for {}: {}", key, e.getMessage());
         }
@@ -266,16 +271,26 @@ public class ServiceCatalogSyncService {
      */
     public void invalidateServiceCachesStrict(UUID serviceId, String slug) {
         if (redisTemplate == null) return;
-        List<String> directKeys = new ArrayList<>();
-        directKeys.add(CACHE_ALL_SERVICES);
-        directKeys.add(CACHE_FEATURED_SERVICES);
+        Set<String> keysToDelete = new LinkedHashSet<>();
+        keysToDelete.add(CACHE_ALL_SERVICES);
+        keysToDelete.add(CACHE_FEATURED_SERVICES);
         if (serviceId != null) {
-            directKeys.add(detailCacheKey(serviceId));
+            keysToDelete.add(detailCacheKey(serviceId));
         }
         if (slug != null && !slug.isBlank()) {
-            directKeys.add(slugCacheKey(slug));
+            keysToDelete.add(slugCacheKey(slug));
         }
-        redisTemplate.delete(directKeys);
+        Set<String> indexedCatalogKeys = redisTemplate.opsForSet().members(CACHE_INDEX_SET);
+        if (indexedCatalogKeys != null && !indexedCatalogKeys.isEmpty()) {
+            keysToDelete.addAll(indexedCatalogKeys);
+        }
+        Set<String> indexedCalendarKeys = redisTemplate.opsForSet().members(CALENDAR_INDEX_SET);
+        if (indexedCalendarKeys != null && !indexedCalendarKeys.isEmpty()) {
+            keysToDelete.addAll(indexedCalendarKeys);
+        }
+        keysToDelete.add(CACHE_INDEX_SET);
+        keysToDelete.add(CALENDAR_INDEX_SET);
+        redisTemplate.delete(keysToDelete);
 
         scanAndDeleteByPrefix(CACHE_PINCODE_PREFIX);
         scanAndDeleteByPrefix(CACHE_CALENDAR_PREFIX);

@@ -39,6 +39,14 @@ public interface WorkerRepository extends JpaRepository<Worker, UUID> {
 
     List<Worker> findByIsOnlineTrueAndIsVerifiedTrue();
 
+    long countByIsOnlineTrue();
+
+    @Query("SELECT w FROM Worker w JOIN FETCH w.user WHERE w.isOnline = true")
+    List<Worker> findOnlineWorkersWithUser();
+
+    @Query("SELECT w FROM Worker w WHERE w.isVerified = true AND w.isOnline = true AND w.currentLat IS NOT NULL AND w.currentLng IS NOT NULL")
+    List<Worker> findActiveLocatedWorkers();
+
     List<Worker> findByWorkingPincodesContaining(String pincode);
 
     /**

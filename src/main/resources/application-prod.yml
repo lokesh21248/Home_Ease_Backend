@@ -1,0 +1,25 @@
+# ==============================================================================
+# PRODUCTION configuration  (activate with: --spring.profiles.active=prod)
+#
+# Secrets (DB_USER, DB_PASS, JWT_SECRET, REDIS_URL, etc.) MUST be supplied from
+# the host environment (/etc/homeease/backend.env) and are validated at startup
+# by RequiredSecretsEnvironmentPostProcessor.
+# ==============================================================================
+server:
+  port: ${SERVER_PORT:8080}
+
+homeease:
+  worker:
+    auto-verify: ${AUTO_VERIFY_WORKERS:false}
+  auth:
+    guest-booking-enabled: ${HOMEEASE_AUTH_GUEST_BOOKING_ENABLED:false}
+    guest-booking-allow-in-production: ${HOMEEASE_AUTH_GUEST_BOOKING_ALLOW_IN_PRODUCTION:false}
+  security:
+    strict-worker-topics: ${STRICT_WORKER_TOPICS:true}
+    strict-jwt-tracking: ${STRICT_JWT_TRACKING:true}
+
+logging:
+  level:
+    root: INFO
+    com.homeease.backend: INFO
+    org.hibernate.SQL: WARN

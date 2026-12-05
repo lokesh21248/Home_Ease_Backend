@@ -119,13 +119,13 @@ public class WorkerService {
             worker.setAvatarUrl(request.getAvatarUrl());
         }
         if (request.getGender() != null && !request.getGender().isBlank()) {
-            worker.setGender(request.getGender());
+            worker.setGender(ServiceQualificationPolicy.normalizeGender(request.getGender()));
         }
         if (request.getDob() != null) {
-            worker.setDob(request.getDob());
+            worker.setDob(ServiceQualificationPolicy.validateAdultDob(request.getDob()));
         }
         if (request.getExperienceYears() != null) {
-            worker.setExperienceYears(request.getExperienceYears());
+            worker.setExperienceYears(ServiceQualificationPolicy.normalizeExperienceYears(request.getExperienceYears()));
         }
 
         boolean hasDocs = (worker.getPanDocUrl() != null && !worker.getPanDocUrl().isBlank()) ||
@@ -275,12 +275,56 @@ public class WorkerService {
         boolean hasServices = false;
         if (worker != null && worker.getWorkerId() != null) {
             try {
-                hasServices = !workerServiceLinkRepository.findById_WorkerId(worker.getWorkerId()).isEmpty();
+                hasServices = hasAtLeastOneQualifiedService(worker);
             } catch (Exception e) {
                 logger.warn("Could not load services for eligibility of worker {}: {}", worker.getWorkerId(), e.getMessage());
             }
         }
         return evaluateEligibility(worker, hasServices, freshFixSupplied);
+    }
+
+    private boolean hasAtLeastOneQualifiedService(Worker worker) {
+        if (worker == null || worker.getWorkerId() == null) {
+            return false;
+        }
+        if (eligibilityRepository != null) {
+            List<WorkerServiceEligibility> approved = eligibilityRepository
+                    .findByWorker_WorkerIdOrderByUpdatedAtDesc(worker.getWorkerId())
+                    .stream()
+                    .filter(e -> e.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED)
+                    .toList();
+            if (!approved.isEmpty()) {
+                return true;
+            }
+        }
+        List<WorkerServiceLink> links = workerServiceLinkRepository.findById_WorkerId(worker.getWorkerId());
+        for (WorkerServiceLink link : links) {
+            SubService ss = link != null ? link.getSubService() : null;
+            ServiceEntity svc = ss != null ? ss.getService() : null;
+            if (svc == null || svc.getServiceId() == null) {
+                if (link != null) {
+                    return true;
+                }
+                continue;
+            }
+            if (isWorkerCurrentlyQualifiedForService(worker.getWorkerId(), svc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isWorkerCurrentlyQualifiedForService(UUID workerId, ServiceEntity svc) {
+        if (svc == null || svc.getServiceId() == null) {
+            return true;
+        }
+        boolean restricted = ServiceQualificationPolicy.requiresExplicitApproval(svc, requireServiceApproval);
+        if (eligibilityRepository == null || workerId == null) {
+            return !restricted;
+        }
+        return eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(workerId, svc.getServiceId())
+                .map(wse -> wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED)
+                .orElse(!restricted);
     }
 
     WorkerEligibility evaluateEligibility(Worker worker, boolean hasServices, boolean freshFixSupplied) {
@@ -388,6 +432,78 @@ public class WorkerService {
     }
 
     @Transactional
+    public WorkerProfileResponse updateWorkerProfile(UUID userId, UpdateWorkerProfileRequest request) {
+        Worker worker = ensureWorkerProfileExists(userId);
+        User user = worker.getUser();
+        if (request != null) {
+            if (user != null) {
+                boolean userDirty = false;
+                if (request.getFullName() != null && !request.getFullName().isBlank()) {
+                    user.setFullName(request.getFullName().trim());
+                    userDirty = true;
+                }
+                if (request.getEmail() != null && !request.getEmail().isBlank()) {
+                    user.setEmail(request.getEmail().trim());
+                    userDirty = true;
+                }
+                if (userDirty) {
+                    userRepository.save(user);
+                }
+            }
+            if (request.getAddress() != null && !request.getAddress().isBlank()) {
+                worker.setAddress(request.getAddress().trim());
+            }
+            if (request.getAvatarUrl() != null && !request.getAvatarUrl().isBlank()) {
+                worker.setAvatarUrl(request.getAvatarUrl().trim());
+            }
+            if (request.getGender() != null && !request.getGender().isBlank()) {
+                worker.setGender(ServiceQualificationPolicy.normalizeGender(request.getGender()));
+            }
+            if (request.getDob() != null) {
+                worker.setDob(ServiceQualificationPolicy.validateAdultDob(request.getDob()));
+            }
+            if (request.getExperienceYears() != null) {
+                worker.setExperienceYears(ServiceQualificationPolicy.normalizeExperienceYears(request.getExperienceYears()));
+            }
+            if (request.getPanNumber() != null && !request.getPanNumber().isBlank()) {
+                worker.setPanNumber(request.getPanNumber().trim().toUpperCase());
+            }
+            if (request.getPanDocUrl() != null && !request.getPanDocUrl().isBlank()) {
+                worker.setPanDocUrl(request.getPanDocUrl().trim());
+            }
+            if (request.getAadhaarDocUrl() != null && !request.getAadhaarDocUrl().isBlank()) {
+                worker.setAadhaarDocUrl(request.getAadhaarDocUrl().trim());
+            }
+            if (request.getWorkingPincodes() != null) {
+                worker.setWorkingPincodes(request.getWorkingPincodes().trim());
+            }
+            worker = workerRepository.save(worker);
+        }
+        return mapToProfileResponse(worker);
+    }
+
+    @Transactional
+    public WorkerProfileResponse updateBankDetails(UUID userId, UpdateBankDetailsRequest request) {
+        Worker worker = ensureWorkerProfileExists(userId);
+        if (request != null) {
+            String acct = request.getBankAccountNo() != null && !request.getBankAccountNo().isBlank()
+                    ? request.getBankAccountNo().trim()
+                    : (request.getAccountNumber() != null ? request.getAccountNumber().trim() : null);
+            String ifsc = request.getBankIfsc() != null && !request.getBankIfsc().isBlank()
+                    ? request.getBankIfsc().trim().toUpperCase()
+                    : (request.getIfscCode() != null ? request.getIfscCode().trim().toUpperCase() : null);
+            if (acct != null && !acct.isEmpty()) {
+                worker.setBankAccountNo(acct);
+            }
+            if (ifsc != null && !ifsc.isEmpty()) {
+                worker.setBankIfsc(ifsc);
+            }
+            worker = workerRepository.save(worker);
+        }
+        return mapToProfileResponse(worker);
+    }
+
+    @Transactional
     public WorkerProfileResponse updateWorkerServices(UUID userId, List<String> serviceOrSubServiceIds) {
         return updateWorkerServices(userId, serviceOrSubServiceIds, null);
     }
@@ -474,6 +590,26 @@ public class WorkerService {
             }
         }
 
+        // Preserve existing approved worker skills when new pending/restricted requests are submitted,
+        // and always retain admin-APPROVED WorkerServiceEligibility links.
+        if (worker.getWorkerId() != null) {
+            if (eligibilityRepository != null) {
+                for (WorkerServiceEligibility wse : eligibilityRepository.findByWorker_WorkerIdOrderByUpdatedAtDesc(worker.getWorkerId())) {
+                    if (wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED && wse.getService() != null) {
+                        resolveDefaultSubForApprovedService(wse.getService()).ifPresent(resolvedSubs::add);
+                    }
+                }
+            }
+            if (blockedByApproval) {
+                for (WorkerServiceLink existingLink : workerServiceLinkRepository.findById_WorkerId(worker.getWorkerId())) {
+                    SubService existingSub = existingLink != null ? existingLink.getSubService() : null;
+                    if (existingSub != null && isWorkerCurrentlyQualifiedForService(worker.getWorkerId(), existingSub.getService())) {
+                        resolvedSubs.add(existingSub);
+                    }
+                }
+            }
+        }
+
         // Never wipe a worker's existing approved links when every submitted selection is PENDING/REJECTED.
         if (resolvedSubs.isEmpty() && blockedByApproval) {
             logger.info("Preserving existing approved links for worker {} because submitted services require approval or are rejected",
@@ -500,10 +636,32 @@ public class WorkerService {
         }
     }
 
+    private Optional<SubService> resolveDefaultSubForApprovedService(ServiceEntity serviceEntity) {
+        if (serviceEntity == null || serviceEntity.getServiceId() == null) {
+            return Optional.empty();
+        }
+        if (resolutionService != null) {
+            try {
+                return Optional.ofNullable(resolutionService.resolveDefaultSubService(serviceEntity));
+            } catch (Exception ignored) {
+            }
+        }
+        if (serviceEntity.getDefaultSubServiceId() != null) {
+            Optional<SubService> byId = subServiceRepository.findById(serviceEntity.getDefaultSubServiceId());
+            if (byId.isPresent()) return byId;
+        }
+        return subServiceRepository.findByService_ServiceIdAndIsDefaultTrue(serviceEntity.getServiceId());
+    }
+
     private boolean isWorkerSelfLinkAllowed(Worker worker, UUID serviceId) {
         UUID workerId = worker != null ? worker.getWorkerId() : null;
+        ServiceEntity targetSvc = (serviceRepository != null && serviceId != null)
+                ? serviceRepository.findById(serviceId).orElse(null)
+                : null;
+        boolean restricted = ServiceQualificationPolicy.requiresExplicitApproval(targetSvc, requireServiceApproval);
+
         if (eligibilityRepository == null || workerId == null || serviceId == null) {
-            return true;
+            return !restricted;
         }
         Optional<WorkerServiceEligibility> existingOpt =
                 eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(workerId, serviceId);
@@ -515,16 +673,16 @@ public class WorkerService {
             }
             return status == WorkerEligibilityApprovalStatus.APPROVED;
         }
-        if (requireServiceApproval && serviceRepository != null) {
-            serviceRepository.findById(serviceId).ifPresent(svc -> {
+        if (restricted) {
+            if (targetSvc != null) {
                 WorkerServiceEligibility pending = WorkerServiceEligibility.builder()
                         .worker(worker)
-                        .service(svc)
+                        .service(targetSvc)
                         .approvalStatus(WorkerEligibilityApprovalStatus.PENDING)
                         .requestedBy("WORKER_SELF_SELECT")
                         .build();
                 eligibilityRepository.save(pending);
-            });
+            }
             return false;
         }
         return true;
@@ -617,8 +775,10 @@ public class WorkerService {
             ServiceEntity svc = ss.getService();
             if (svc != null && svc.getServiceId() != null) {
                 if (!itemMap.containsKey(svc.getServiceId())) {
-                    approvedServicesMap.putIfAbsent(svc.getServiceId(), svc.getName());
-                    itemMap.put(svc.getServiceId(), toWorkerEligibilityItem(svc, null));
+                    if (isWorkerCurrentlyQualifiedForService(worker.getWorkerId(), svc)) {
+                        approvedServicesMap.putIfAbsent(svc.getServiceId(), svc.getName());
+                        itemMap.put(svc.getServiceId(), toWorkerEligibilityItem(svc, null));
+                    }
                 }
             }
         }
@@ -754,12 +914,23 @@ public class WorkerService {
         List<String> subServiceIds = new ArrayList<>();
         if (worker.getWorkerId() != null) {
             try {
+                if (eligibilityRepository != null) {
+                    for (WorkerServiceEligibility wse : eligibilityRepository.findByWorker_WorkerIdOrderByUpdatedAtDesc(worker.getWorkerId())) {
+                        if (wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED
+                                && wse.getService() != null && wse.getService().getServiceId() != null) {
+                            serviceIdSet.add(wse.getService().getServiceId().toString());
+                        }
+                    }
+                }
                 List<WorkerServiceLink> links = workerServiceLinkRepository.findById_WorkerId(worker.getWorkerId());
                 for (WorkerServiceLink link : links) {
                     if (link.getSubService() != null && link.getSubService().getSubServiceId() != null) {
-                        subServiceIds.add(link.getSubService().getSubServiceId().toString());
-                        if (link.getSubService().getService() != null && link.getSubService().getService().getServiceId() != null) {
-                            serviceIdSet.add(link.getSubService().getService().getServiceId().toString());
+                        ServiceEntity parentSvc = link.getSubService().getService();
+                        if (parentSvc == null || isWorkerCurrentlyQualifiedForService(worker.getWorkerId(), parentSvc)) {
+                            subServiceIds.add(link.getSubService().getSubServiceId().toString());
+                            if (parentSvc != null && parentSvc.getServiceId() != null) {
+                                serviceIdSet.add(parentSvc.getServiceId().toString());
+                            }
                         }
                     }
                 }
@@ -769,7 +940,7 @@ public class WorkerService {
         }
 
         // The backend's verdict travels with the profile so the app never has to infer it from cached fields.
-        WorkerEligibility eligibility = evaluateEligibility(worker, !subServiceIds.isEmpty(), false);
+        WorkerEligibility eligibility = evaluateEligibility(worker, !subServiceIds.isEmpty() || !serviceIdSet.isEmpty(), false);
 
         return WorkerProfileResponse.builder()
                 .dispatchEligible(eligibility.eligible())
@@ -784,7 +955,7 @@ public class WorkerService {
                 .avatarUrl(worker.getAvatarUrl())
                 .panNumber(worker.getPanNumber())
                 .panDocUrl(worker.getPanDocUrl())
-                .aadhaarNumber(worker.getAadhaarNumber())
+                .aadhaarNumber(ServiceQualificationPolicy.maskAadhaar(worker.getAadhaarNumber()))
                 .aadhaarDocUrl(worker.getAadhaarDocUrl())
                 .bankAccountNo(worker.getBankAccountNo())
                 .bankIfsc(worker.getBankIfsc())

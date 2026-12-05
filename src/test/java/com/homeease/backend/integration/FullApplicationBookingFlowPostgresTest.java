@@ -170,7 +170,10 @@ class FullApplicationBookingFlowPostgresTest {
         ServiceEntity service = serviceRepository.save(ServiceEntity.builder()
                 .name("Electrician " + label).imageUrl("https://example.invalid/e.png").isActive(true).build());
         SubService sub = subServiceRepository.save(SubService.builder().service(service).name("Fan repair " + label)
-                .basePrice(new BigDecimal("199.00")).estimatedMins(30).imageUrl("https://example.invalid/f.png").isActive(true).build());
+                .basePrice(new BigDecimal("199.00")).estimatedMins(30).imageUrl("https://example.invalid/f.png").isActive(true)
+                .isDefault(true).build());
+        service.setDefaultSubServiceId(sub.getSubServiceId());
+        service = serviceRepository.save(service);
         User customer = userRepository.save(User.builder().fullName("Customer " + label)
                 .phoneNumber("+91" + PHONES.incrementAndGet()).email("c." + PHONES.get() + "@it.invalid").role(UserRole.CUSTOMER).build());
         User workerUser = userRepository.save(User.builder().fullName("Worker " + label)
@@ -238,17 +241,67 @@ class FullApplicationBookingFlowPostgresTest {
 
     @Test
     @DisplayName("The whole application starts on the schema built by the real Flyway migrations, and every migration succeeded")
-    void applicationStarted_onTheRealMigrationChain() {
-        assertThat(count("SELECT count(*) FROM flyway_schema_history WHERE success = false")).as("failed migrations").isZero();
-        assertThat(count("SELECT count(*) FROM flyway_schema_history WHERE version IS NOT NULL")).as("applied versioned migrations").isEqualTo(29);
-        assertThat(jdbc.queryForObject("SELECT max(version::int) FROM flyway_schema_history WHERE version ~ '^[0-9]+$'", Integer.class))
-                .isEqualTo(29);
+    void applicationStarted_onTheRealMigrationChain() throws IOException {
+        Path migrationDir = Path.of("src/main/resources/db/migration/postgresql");
+        List<Integer> expectedVersions;
+        try (var files = Files.list(migrationDir)) {
+            expectedVersions = files
+                    .map(p -> p.getFileName().toString())
+                    .filter(name -> name.matches("^V[0-9]+__.*\\.sql$"))
+                    .map(name -> Integer.parseInt(name.substring(1, name.indexOf("__"))))
+                    .sorted()
+                    .toList();
+        }
+
+        assertThat(expectedVersions)
+                .as("discovered versioned PostgreSQL Flyway migrations")
+                .isNotEmpty();
+        int maxExpectedVersion = expectedVersions.get(expectedVersions.size() - 1);
+        assertThat(maxExpectedVersion).as("latest migration version includes V28 and V29").isGreaterThanOrEqualTo(29);
+        for (int i = 0; i < expectedVersions.size(); i++) {
+            assertThat(expectedVersions.get(i))
+                    .as("contiguous Flyway migration version sequence at index " + i)
+                    .isEqualTo(i + 1);
+        }
+
+        assertThat(count("SELECT count(*) FROM flyway_schema_history WHERE success = false"))
+                .as("failed migrations in flyway_schema_history")
+                .isZero();
+        assertThat(count("SELECT count(*) FROM flyway_schema_history WHERE version IS NOT NULL AND checksum IS NULL"))
+                .as("versioned migrations missing Flyway checksum")
+                .isZero();
+
+        List<Integer> appliedVersions = jdbc.queryForList(
+                "SELECT version::int FROM flyway_schema_history WHERE version ~ '^[0-9]+$' ORDER BY installed_rank ASC",
+                Integer.class);
+        assertThat(appliedVersions)
+                .as("applied Flyway versions in installed_rank order match classpath migrations exactly")
+                .containsExactlyElementsOf(expectedVersions);
+
+        List<Integer> installedRanks = jdbc.queryForList(
+                "SELECT installed_rank FROM flyway_schema_history WHERE version ~ '^[0-9]+$' ORDER BY installed_rank ASC",
+                Integer.class);
+        assertThat(installedRanks).isSorted().doesNotHaveDuplicates();
+
         assertThat(count("SELECT count(*) FROM information_schema.tables WHERE table_name = 'booking_location_history'"))
                 .as("V27 created the durable tracking-history table").isEqualTo(1);
         assertThat(count("SELECT count(*) FROM information_schema.tables WHERE table_name = 'catalog_migration_audit'"))
                 .as("V28 created the catalog migration audit table").isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM information_schema.tables WHERE table_name = 'worker_service_eligibility'"))
+                .as("V29 created worker_service_eligibility").isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM information_schema.tables WHERE table_name = 'service_available_pincodes'"))
+                .as("V29 created service_available_pincodes").isEqualTo(1);
         assertThat(count("SELECT count(*) FROM information_schema.tables WHERE table_name = 'service_outbox_events'"))
                 .as("V29 created the service outbox events table").isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM information_schema.columns WHERE table_name = 'services' AND column_name = 'default_sub_service_id'"))
+                .as("V28 added services.default_sub_service_id").isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM information_schema.columns WHERE table_name = 'bookings' AND column_name = 'worker_payout_snapshot'"))
+                .as("V29 added bookings.worker_payout_snapshot").isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM information_schema.columns WHERE table_name = 'bookings' AND column_name = 'platform_commission_snapshot'"))
+                .as("V29 added bookings.platform_commission_snapshot").isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM services WHERE default_sub_service_id IS NULL"))
+                .as("every seeded service has a deterministic 1-to-1 default_sub_service_id after V28+V29")
+                .isZero();
     }
 
     @Test

@@ -73,6 +73,8 @@ public class PricingEngineService {
      */
     public PriceBreakdown calculateCartPricing(List<BookingCartItem> items, String rawCouponCode) {
         BigDecimal subtotal = BigDecimal.ZERO;
+        BigDecimal perServiceTaxAccumulator = BigDecimal.ZERO;
+        boolean hasExplicitServiceGst = false;
         List<ItemLineSnapshot> snapshots = new ArrayList<>();
 
         if (items != null) {
@@ -81,6 +83,15 @@ public class PricingEngineService {
                 BigDecimal unitPrice = item.getUnitPrice() != null ? item.getUnitPrice() : BigDecimal.ZERO;
                 BigDecimal lineTotal = unitPrice.multiply(BigDecimal.valueOf(qty)).setScale(2, RoundingMode.HALF_UP);
                 subtotal = subtotal.add(lineTotal);
+
+                if (item.getService() != null && item.getService().getGstPercentage() != null) {
+                    hasExplicitServiceGst = true;
+                    BigDecimal gstPct = item.getService().getGstPercentage().max(BigDecimal.ZERO);
+                    if (gstPct.compareTo(BigDecimal.ZERO) > 0) {
+                        perServiceTaxAccumulator = perServiceTaxAccumulator.add(
+                                lineTotal.multiply(gstPct).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP));
+                    }
+                }
 
                 String serviceName = item.getService() != null ? item.getService().getName() : "Home Service";
                 String durationLabel = item.getDuration() != null
@@ -107,11 +118,18 @@ public class PricingEngineService {
         }
 
         subtotal = subtotal.setScale(2, RoundingMode.HALF_UP);
-        BigDecimal additionalCharges = subtotal.compareTo(BigDecimal.ZERO) > 0 ? STANDARD_CONVENIENCE_FEE : BigDecimal.ZERO;
-
-        // Taxes: 18% GST on (subtotal + additionalCharges)
-        BigDecimal taxableAmount = subtotal.add(additionalCharges);
-        BigDecimal taxAmount = taxableAmount.multiply(GST_RATE).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal additionalCharges;
+        BigDecimal taxAmount;
+        if (hasExplicitServiceGst) {
+            // V29 Services-Only authoritative pricing: per-service GST rate and ₹0 convenience fee,
+            // matching /services/{id}/quote, InstantBookingService, and ScheduledBookingService.
+            additionalCharges = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+            taxAmount = perServiceTaxAccumulator.setScale(2, RoundingMode.HALF_UP);
+        } else {
+            additionalCharges = subtotal.compareTo(BigDecimal.ZERO) > 0 ? STANDARD_CONVENIENCE_FEE : BigDecimal.ZERO;
+            BigDecimal taxableAmount = subtotal.add(additionalCharges);
+            taxAmount = taxableAmount.multiply(GST_RATE).setScale(2, RoundingMode.HALF_UP);
+        }
 
         // Coupon calculation
         BigDecimal discountAmount = BigDecimal.ZERO;

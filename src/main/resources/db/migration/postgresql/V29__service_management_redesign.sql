@@ -15,12 +15,14 @@ ALTER TABLE services
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE TABLE IF NOT EXISTS catalog_migration_audit (
-    audit_id     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_type  VARCHAR(40) NOT NULL,
-    source_id    UUID NOT NULL,
-    action_taken VARCHAR(80) NOT NULL,
-    details      TEXT,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    audit_id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_type            VARCHAR(40) NOT NULL,
+    source_id              UUID NOT NULL,
+    canonical_service_id   UUID REFERENCES services(service_id) ON DELETE SET NULL,
+    default_sub_service_id UUID REFERENCES sub_services(sub_service_id) ON DELETE SET NULL,
+    action_taken           VARCHAR(80) NOT NULL,
+    details                TEXT,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT uq_catalog_migration_audit_source UNIQUE (source_type, source_id)
 );
 
@@ -69,7 +71,7 @@ SET slug = COALESCE(
                     'SVC'
                 ),
                 8
-            ) || '-' || UPPER(LEFT(REPLACE(s.service_id::text, '-', ''), 4))
+            ) || '-' || UPPER(LEFT(REPLACE(s.service_id::text, '-', ''), 8))
         ELSE UPPER(TRIM(s.service_code))
     END,
     status = CASE
@@ -242,7 +244,14 @@ ALTER TABLE booking_pricing_details
 
 -- Backfill historical booking snapshots WITHOUT changing historical prices/amounts
 UPDATE bookings b
-SET service_name_snapshot = s.name,
+SET tax_amount = bpd.tax_amount
+FROM booking_pricing_details bpd
+WHERE bpd.booking_id = b.booking_id
+  AND COALESCE(b.tax_amount, 0.00) = 0.00
+  AND COALESCE(bpd.tax_amount, 0.00) > 0.00;
+
+UPDATE bookings b
+SET service_name_snapshot = COALESCE(b.service_name_snapshot, s.name),
     pricing_type_snapshot = COALESCE(b.pricing_type_snapshot, s.pricing_type, 'FIXED'),
     duration_minutes = COALESCE(
         b.duration_minutes,
@@ -252,11 +261,42 @@ SET service_name_snapshot = s.name,
             ELSE COALESCE(s.estimated_minutes, 60)
         END
     ),
-    worker_payout_snapshot = COALESCE(b.worker_payout_snapshot, ROUND(COALESCE(b.total_amount, 0.00) * 0.80, 2)),
-    platform_commission_snapshot = COALESCE(b.platform_commission_snapshot, GREATEST(0.00, COALESCE(b.total_amount, 0.00) - COALESCE(b.worker_payout_snapshot, ROUND(COALESCE(b.total_amount, 0.00) * 0.80, 2))))
+    worker_payout_snapshot = COALESCE(
+        b.worker_payout_snapshot,
+        ROUND(GREATEST(0.00, COALESCE(b.total_amount, 0.00) - COALESCE(b.tax_amount, 0.00)) * 0.80, 2)
+    ),
+    platform_commission_snapshot = COALESCE(
+        b.platform_commission_snapshot,
+        GREATEST(
+            0.00,
+            GREATEST(0.00, COALESCE(b.total_amount, 0.00) - COALESCE(b.tax_amount, 0.00))
+                - COALESCE(
+                    b.worker_payout_snapshot,
+                    ROUND(GREATEST(0.00, COALESCE(b.total_amount, 0.00) - COALESCE(b.tax_amount, 0.00)) * 0.80, 2)
+                )
+        )
+    )
 FROM services s
 WHERE b.service_id = s.service_id
-  AND (b.service_name_snapshot IS NULL OR b.pricing_type_snapshot IS NULL OR b.duration_minutes IS NULL);
+  AND (
+      b.service_name_snapshot IS NULL
+      OR b.pricing_type_snapshot IS NULL
+      OR b.duration_minutes IS NULL
+      OR b.worker_payout_snapshot IS NULL
+      OR b.platform_commission_snapshot IS NULL
+  );
+
+UPDATE booking_pricing_details bpd
+SET worker_payout_amount = COALESCE(bpd.worker_payout_amount, b.worker_payout_snapshot),
+    platform_commission_amount = COALESCE(bpd.platform_commission_amount, b.platform_commission_snapshot),
+    duration_minutes = COALESCE(bpd.duration_minutes, b.duration_minutes)
+FROM bookings b
+WHERE bpd.booking_id = b.booking_id
+  AND (
+      bpd.worker_payout_amount IS NULL
+      OR bpd.platform_commission_amount IS NULL
+      OR bpd.duration_minutes IS NULL
+  );
 
 -- 7. Record legacy schema dependency audit entry before any future drop of sub_services / explore_services
 INSERT INTO catalog_migration_audit (source_type, source_id, action_taken, details)

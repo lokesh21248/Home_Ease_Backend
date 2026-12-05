@@ -261,10 +261,21 @@ public class ServiceDefaultResolutionService {
     }
 
     public void assertServiceAvailableForPincode(ServiceEntity service, String pincode) {
-        if (service == null || pincode == null || pincode.isBlank()) return;
-        String cleanPin = pincode.replaceAll("\\D", "");
-        if (cleanPin.length() != 6) return;
-        if (Boolean.FALSE.equals(service.getAllPincodesEnabled()) && serviceAvailablePincodeRepository != null) {
+        assertServiceAvailableForPincode(service, pincode, false);
+    }
+
+    public void assertServiceAvailableForPincode(ServiceEntity service, String pincode, boolean strictRequirePincode) {
+        if (service == null) return;
+        boolean restrictedPincodes = Boolean.FALSE.equals(service.getAllPincodesEnabled());
+        String cleanPin = pincode != null ? pincode.replaceAll("\\D", "") : "";
+        if (cleanPin.length() != 6) {
+            if (restrictedPincodes && strictRequirePincode && serviceAvailablePincodeRepository != null) {
+                throw new ServiceabilityException(
+                        "A valid 6-digit pincode is required to book restricted service '" + service.getName() + "'.");
+            }
+            return;
+        }
+        if (restrictedPincodes && serviceAvailablePincodeRepository != null) {
             boolean allowed = serviceAvailablePincodeRepository
                     .existsByService_ServiceIdAndPincodeAndIsActiveTrue(service.getServiceId(), cleanPin);
             if (!allowed) {
@@ -458,7 +469,7 @@ public class ServiceDefaultResolutionService {
             boolean incrementCouponUsage,
             boolean requireConfirmedQuoteOnBooking) {
         assertSupportsBookingType(service, bookingType);
-        assertServiceAvailableForPincode(service, resolvedPincode);
+        assertServiceAvailableForPincode(service, resolvedPincode, requireConfirmedQuoteOnBooking);
 
         List<ResolvedLineItem> items = new ArrayList<>();
         BigDecimal baseAmount = BigDecimal.ZERO;

@@ -1409,6 +1409,7 @@ public class BookingAssignmentService {
 
         if (targetSubServiceId != null || serviceId != null) {
             boolean qualified = false;
+            boolean restrictedService = ServiceQualificationPolicy.requiresExplicitApproval(targetService, false);
 
             if (serviceId != null && eligibilityRepository != null) {
                 Optional<WorkerServiceEligibility> eligibilityOpt =
@@ -1421,7 +1422,15 @@ public class BookingAssignmentService {
                         return false;
                     }
                     qualified = true;
+                } else if (restrictedService) {
+                    if (rejectionReasons != null)
+                        rejectionReasons.put(wId, "SERVICE_APPROVAL_REQUIRED");
+                    return false;
                 }
+            } else if (restrictedService) {
+                if (rejectionReasons != null)
+                    rejectionReasons.put(wId, "SERVICE_APPROVAL_REQUIRED");
+                return false;
             }
 
             if (!qualified && targetSubServiceId != null) {

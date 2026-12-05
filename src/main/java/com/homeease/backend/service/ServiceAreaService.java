@@ -165,9 +165,7 @@ public class ServiceAreaService {
         }
 
         if (cascade) {
-            List<ServiceablePincode> pins = pincodeRepository.findAll().stream()
-                    .filter(p -> p.getState() != null && stateId.equals(p.getState().getStateId()))
-                    .collect(Collectors.toList());
+            List<ServiceablePincode> pins = pincodeRepository.findByState_StateId(stateId);
             if (!pins.isEmpty()) {
                 pincodeRepository.deleteAll(pins);
             }
@@ -271,9 +269,7 @@ public class ServiceAreaService {
         }
 
         if (cascade && pincodeCount > 0) {
-            List<ServiceablePincode> pins = pincodeRepository.findAll().stream()
-                    .filter(p -> p.getCity() != null && cityId.equals(p.getCity().getCityId()))
-                    .collect(Collectors.toList());
+            List<ServiceablePincode> pins = pincodeRepository.findByCity_CityId(cityId);
             if (!pins.isEmpty()) {
                 pincodeRepository.deleteAll(pins);
             }

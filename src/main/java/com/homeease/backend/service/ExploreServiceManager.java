@@ -4,14 +4,17 @@ import com.homeease.backend.dto.ExploreServiceDto.*;
 import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.ExploreService;
 import com.homeease.backend.model.entity.ServiceEntity;
+import com.homeease.backend.model.enums.PricingModel;
 import com.homeease.backend.repository.ExploreServiceRepository;
 import com.homeease.backend.repository.ServiceRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
@@ -26,6 +29,9 @@ public class ExploreServiceManager {
 
     private final ExploreServiceRepository exploreServiceRepository;
     private final ServiceRepository serviceRepository;
+
+    @Autowired(required = false)
+    private ServiceCatalogSyncService serviceCatalogSyncService;
 
     public ExploreServiceManager(
             ExploreServiceRepository exploreServiceRepository,
@@ -102,6 +108,8 @@ public class ExploreServiceManager {
                     .orElse(fallbackCatId);
         }
 
+        BigDecimal effectiveOriginalPrice = request.getMrp() != null ? request.getMrp() : request.getOriginalPrice();
+
         ExploreService entity = ExploreService.builder()
                 .name(request.getName().trim())
                 .slug(slug)
@@ -110,7 +118,7 @@ public class ExploreServiceManager {
                 .canonicalServiceId(canonicalServiceId)
                 .imageUrl(request.getImageUrl())
                 .price(request.getPrice())
-                .originalPrice(request.getOriginalPrice())
+                .originalPrice(effectiveOriginalPrice)
                 .rating(request.getRating() != null ? request.getRating() : new BigDecimal("4.8"))
                 .reviewCount(request.getReviewCount() != null ? request.getReviewCount() : 0)
                 .displayOrder(request.getDisplayOrder() != null ? request.getDisplayOrder() : 0)
@@ -119,6 +127,7 @@ public class ExploreServiceManager {
                 .build();
 
         ExploreService saved = exploreServiceRepository.save(entity);
+        syncCanonicalServiceFields(saved.getCanonicalServiceId(), request, effectiveOriginalPrice);
         log.info("Created explore service: id={}, name='{}', slug='{}'", saved.getId(), saved.getName(),
                 saved.getSlug());
         return toResponse(saved);
@@ -156,9 +165,10 @@ public class ExploreServiceManager {
                             .map(ServiceEntity::getServiceId)
                             .orElse(fallbackUpdateCatId));
         }
+        BigDecimal effectiveUpdateMrp = request.getMrp() != null ? request.getMrp() : request.getOriginalPrice();
         entity.setImageUrl(request.getImageUrl());
         entity.setPrice(request.getPrice());
-        entity.setOriginalPrice(request.getOriginalPrice());
+        entity.setOriginalPrice(effectiveUpdateMrp);
         if (request.getRating() != null) {
             entity.setRating(request.getRating());
         }
@@ -176,6 +186,7 @@ public class ExploreServiceManager {
         }
 
         ExploreService saved = exploreServiceRepository.save(entity);
+        syncCanonicalServiceFields(saved.getCanonicalServiceId(), request, effectiveUpdateMrp);
         log.info("Updated explore service: id={}, name='{}'", saved.getId(), saved.getName());
         return toResponse(saved);
     }
@@ -259,21 +270,122 @@ public class ExploreServiceManager {
         }
     }
 
+    private void syncCanonicalServiceFields(UUID canonicalServiceId, ExploreServiceRequest request, BigDecimal effectiveMrp) {
+        if (canonicalServiceId == null || request == null) {
+            return;
+        }
+        boolean hasExtendedPricing = request.getGstPercentage() != null
+                || effectiveMrp != null
+                || request.getEstimatedMinutes() != null
+                || request.getMinDurationMinutes() != null
+                || request.getMaxDurationMinutes() != null
+                || request.getWorkerPayout() != null
+                || request.getPricingType() != null;
+        if (!hasExtendedPricing) {
+            return;
+        }
+        serviceRepository.findById(canonicalServiceId).ifPresent(svc -> {
+            if (request.getPrice() != null) {
+                BigDecimal base = request.getPrice().setScale(2, RoundingMode.HALF_UP);
+                svc.setBasePrice(base);
+                svc.setStartingPrice(base);
+            }
+            if (effectiveMrp != null) {
+                svc.setMrp(effectiveMrp.setScale(2, RoundingMode.HALF_UP));
+            }
+            if (request.getGstPercentage() != null) {
+                svc.setGstPercentage(request.getGstPercentage().setScale(2, RoundingMode.HALF_UP));
+            }
+            Integer minDur = request.getMinDurationMinutes() != null
+                    ? request.getMinDurationMinutes()
+                    : request.getEstimatedMinutes();
+            if (minDur != null && minDur > 0) {
+                svc.setMinDurationMinutes(minDur);
+                svc.setEstimatedMinutes(minDur);
+            }
+            if (request.getMaxDurationMinutes() != null && request.getMaxDurationMinutes() > 0) {
+                int floor = svc.getMinDurationMinutes() != null ? svc.getMinDurationMinutes() : 60;
+                svc.setMaxDurationMinutes(Math.max(floor, request.getMaxDurationMinutes()));
+            }
+            if (request.getPricingType() != null) {
+                svc.setPricingType(request.getPricingType());
+                if (request.getPricingType() == PricingModel.STARTING_FROM) {
+                    svc.setRequireConfirmedQuote(true);
+                }
+            }
+            BigDecimal baseForPayout = svc.getBasePrice() != null ? svc.getBasePrice() : BigDecimal.ZERO;
+            if (request.getWorkerPayout() != null) {
+                BigDecimal payout = request.getWorkerPayout().min(baseForPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+                svc.setWorkerPayout(payout);
+                svc.setPlatformCommission(baseForPayout.subtract(payout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
+            } else if (svc.getWorkerPayout() == null) {
+                BigDecimal payout = baseForPayout.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP);
+                svc.setWorkerPayout(payout);
+                svc.setPlatformCommission(baseForPayout.subtract(payout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
+            }
+            svc.setPricingVersion((svc.getPricingVersion() != null ? svc.getPricingVersion() : 1) + 1);
+            ServiceEntity savedSvc = serviceRepository.save(svc);
+            if (serviceCatalogSyncService != null) {
+                serviceCatalogSyncService.recordServiceEvent(savedSvc, "SERVICE_PRICING_UPDATED");
+            }
+        });
+    }
+
     // --- Helper: Entity to Response DTO ---
     private ExploreServiceResponse toResponse(ExploreService entity) {
+        UUID resolvedCanonicalId = entity.getCanonicalServiceId() != null
+                ? entity.getCanonicalServiceId()
+                : (entity.getCategory() != null ? entity.getCategory().getServiceId() : null);
+        ServiceEntity canonical = resolvedCanonicalId != null
+                ? serviceRepository.findById(resolvedCanonicalId).orElse(entity.getCategory())
+                : entity.getCategory();
+        BigDecimal effectivePrice = entity.getPrice() != null
+                ? entity.getPrice()
+                : (canonical != null ? canonical.getBasePrice() : BigDecimal.ZERO);
+        BigDecimal effectiveMrp = entity.getOriginalPrice() != null
+                ? entity.getOriginalPrice()
+                : (canonical != null ? canonical.getMrp() : null);
+        BigDecimal workerPayout = canonical != null && canonical.getWorkerPayout() != null
+                ? canonical.getWorkerPayout()
+                : (effectivePrice != null ? effectivePrice.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP) : null);
+        BigDecimal platformCommission = canonical != null && canonical.getPlatformCommission() != null
+                ? canonical.getPlatformCommission()
+                : (effectivePrice != null && workerPayout != null
+                    ? effectivePrice.subtract(workerPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP)
+                    : null);
+        Integer minDur = canonical != null && canonical.getMinDurationMinutes() != null
+                ? canonical.getMinDurationMinutes()
+                : (canonical != null && canonical.getEstimatedMinutes() != null ? canonical.getEstimatedMinutes() : 60);
+        Integer maxDur = canonical != null && canonical.getMaxDurationMinutes() != null
+                ? canonical.getMaxDurationMinutes()
+                : Math.max(minDur, 240);
+
         return ExploreServiceResponse.builder()
                 .id(entity.getId())
                 .name(entity.getName())
                 .slug(entity.getSlug())
                 .description(entity.getDescription())
                 .categoryId(entity.getCategory() != null ? entity.getCategory().getServiceId() : null)
-                .canonicalServiceId(entity.getCanonicalServiceId() != null
-                        ? entity.getCanonicalServiceId()
-                        : (entity.getCategory() != null ? entity.getCategory().getServiceId() : null))
+                .canonicalServiceId(resolvedCanonicalId)
                 .categoryName(entity.getCategory() != null ? entity.getCategory().getName() : null)
                 .imageUrl(entity.getImageUrl())
-                .price(entity.getPrice())
-                .originalPrice(entity.getOriginalPrice())
+                .price(effectivePrice)
+                .originalPrice(effectiveMrp)
+                .mrp(effectiveMrp)
+                .gstPercentage(canonical != null && canonical.getGstPercentage() != null
+                        ? canonical.getGstPercentage()
+                        : new BigDecimal("18.00"))
+                .estimatedMinutes(minDur)
+                .minDurationMinutes(minDur)
+                .maxDurationMinutes(maxDur)
+                .workerPayout(workerPayout)
+                .platformCommission(platformCommission)
+                .pricingType(canonical != null && canonical.getPricingType() != null
+                        ? canonical.getPricingType()
+                        : PricingModel.FIXED)
+                .pricingVersion(canonical != null && canonical.getPricingVersion() != null
+                        ? canonical.getPricingVersion()
+                        : 1)
                 .rating(entity.getRating())
                 .reviewCount(entity.getReviewCount())
                 .displayOrder(entity.getDisplayOrder())

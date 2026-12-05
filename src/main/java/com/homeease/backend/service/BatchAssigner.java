@@ -71,10 +71,7 @@ public class BatchAssigner {
         logger.info("T-120 Assigner: Found {} unassigned scheduled bookings starting between {} and {}",
                 unassignedBookings.size(), windowStart, windowEnd);
 
-        List<Worker> activeWorkers = workerRepository.findAll().stream()
-                .filter(w -> Boolean.TRUE.equals(w.getIsVerified()))
-                .filter(w -> Boolean.TRUE.equals(w.getIsOnline()))
-                .toList();
+        List<Worker> activeWorkers = workerRepository.findByIsOnlineTrueAndIsVerifiedTrue();
 
         BatchAssignmentResult result = assignBatch(unassignedBookings, activeWorkers);
 

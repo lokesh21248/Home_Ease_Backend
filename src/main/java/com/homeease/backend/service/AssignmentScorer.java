@@ -2,13 +2,16 @@ package com.homeease.backend.service;
 
 import com.homeease.backend.model.entity.*;
 import com.homeease.backend.model.enums.BookingStage;
+import com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus;
 import com.homeease.backend.repository.AssignmentWeightConfigRepository;
 import com.homeease.backend.repository.BookingRepository;
+import com.homeease.backend.repository.WorkerServiceEligibilityRepository;
 import com.homeease.backend.repository.WorkerServiceLinkRepository;
 import lombok.Builder;
 import lombok.Getter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
@@ -25,6 +28,9 @@ public class AssignmentScorer {
     private final AssignmentWeightConfigRepository weightConfigRepository;
     private final WorkerServiceLinkRepository workerServiceLinkRepository;
     private final BookingRepository bookingRepository;
+
+    @Autowired(required = false)
+    private WorkerServiceEligibilityRepository eligibilityRepository;
 
     public AssignmentScorer(AssignmentWeightConfigRepository weightConfigRepository,
             WorkerServiceLinkRepository workerServiceLinkRepository,
@@ -84,11 +90,29 @@ public class AssignmentScorer {
             return "LOCATION_INVALID";
         }
 
-        // 5. Category / skill qualification filter
-        UUID serviceId = booking.getService() != null ? booking.getService().getServiceId() : null;
+        // 5. V29 Service Qualification, Approval Status, Gender Preference & Pincode filter
+        ServiceEntity targetService = booking.getService();
+        UUID serviceId = targetService != null ? targetService.getServiceId() : null;
         if (targetSubServiceId != null || serviceId != null) {
             boolean qualified = false;
-            if (targetSubServiceId != null) {
+            boolean restricted = ServiceQualificationPolicy.requiresExplicitApproval(targetService, false);
+
+            if (serviceId != null && eligibilityRepository != null) {
+                Optional<WorkerServiceEligibility> wseOpt =
+                        eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(worker.getWorkerId(), serviceId);
+                if (wseOpt.isPresent()) {
+                    if (wseOpt.get().getApprovalStatus() != WorkerEligibilityApprovalStatus.APPROVED) {
+                        return "SERVICE_APPROVAL_" + wseOpt.get().getApprovalStatus().name();
+                    }
+                    qualified = true;
+                } else if (restricted) {
+                    return "SERVICE_APPROVAL_REQUIRED";
+                }
+            } else if (restricted) {
+                return "SERVICE_APPROVAL_REQUIRED";
+            }
+
+            if (!qualified && targetSubServiceId != null) {
                 qualified = workerServiceLinkRepository.existsById_WorkerIdAndId_SubServiceId(worker.getWorkerId(),
                         targetSubServiceId)
                         || workerServiceLinkRepository.existsByWorkerIdAndSubServiceOrServiceId(worker.getWorkerId(),
@@ -99,6 +123,23 @@ public class AssignmentScorer {
             }
             if (!qualified) {
                 return "SKILL_MISMATCH";
+            }
+        }
+
+        if (!ServiceQualificationPolicy.matchesGenderPreference(worker, targetService)) {
+            return "GENDER_PREFERENCE_MISMATCH";
+        }
+
+        if (booking.getServicePincode() != null && !booking.getServicePincode().isBlank()
+                && worker.getWorkingPincodes() != null && !worker.getWorkingPincodes().isBlank()) {
+            String cleanPin = booking.getServicePincode().replaceAll("\\D", "");
+            if (cleanPin.length() == 6) {
+                boolean pinAllowed = Arrays.stream(worker.getWorkingPincodes().split("[,;|\\s]+"))
+                        .map(s -> s.replaceAll("\\D", ""))
+                        .anyMatch(cleanPin::equals);
+                if (!pinAllowed) {
+                    return "PINCODE_NOT_SERVICED";
+                }
             }
         }
 

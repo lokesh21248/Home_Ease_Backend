@@ -232,48 +232,75 @@ public class ServiceSessionService {
         try {
             BigDecimal base = booking.getBaseAmount() != null ? booking.getBaseAmount() : BigDecimal.ZERO;
             BigDecimal extra = booking.getExtraAmount() != null ? booking.getExtraAmount() : BigDecimal.ZERO;
+            BigDecimal tax = booking.getTaxAmount() != null ? booking.getTaxAmount() : BigDecimal.ZERO;
             BigDecimal commissionableBase = base.add(extra);
             if (commissionableBase.compareTo(BigDecimal.ZERO) <= 0) {
-                BigDecimal tax = booking.getTaxAmount() != null ? booking.getTaxAmount() : BigDecimal.ZERO;
                 commissionableBase = totalAmount.subtract(tax).max(BigDecimal.ZERO);
             }
-            if (commissionableBase.compareTo(BigDecimal.ZERO) <= 0) {
-                commissionableBase = totalAmount;
+
+            BigDecimal netPayout;
+            BigDecimal commission;
+            BigDecimal commissionPct;
+
+            if (booking.getWorkerPayoutSnapshot() != null) {
+                BigDecimal basePayout = booking.getWorkerPayoutSnapshot().setScale(2, RoundingMode.HALF_UP);
+                BigDecimal baseComm = booking.getPlatformCommissionSnapshot() != null
+                        ? booking.getPlatformCommissionSnapshot().setScale(2, RoundingMode.HALF_UP)
+                        : base.subtract(basePayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+                if (extra.compareTo(BigDecimal.ZERO) > 0) {
+                    BigDecimal payoutRatio = base.compareTo(BigDecimal.ZERO) > 0
+                            ? basePayout.divide(base, 6, RoundingMode.HALF_UP).min(BigDecimal.ONE).max(BigDecimal.ZERO)
+                            : new BigDecimal("0.80");
+                    BigDecimal extraPayout = extra.multiply(payoutRatio).setScale(2, RoundingMode.HALF_UP);
+                    BigDecimal extraComm = extra.subtract(extraPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+                    netPayout = basePayout.add(extraPayout);
+                    commission = baseComm.add(extraComm);
+                } else {
+                    netPayout = basePayout;
+                    commission = baseComm;
+                }
+                if (commissionableBase.compareTo(BigDecimal.ZERO) > 0 && netPayout.compareTo(commissionableBase) > 0) {
+                    netPayout = commissionableBase;
+                    commission = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+                }
+                if (netPayout.compareTo(totalAmount) > 0) {
+                    netPayout = totalAmount;
+                }
+                BigDecimal pctDenominator = commissionableBase.compareTo(BigDecimal.ZERO) > 0
+                        ? commissionableBase
+                        : totalAmount;
+                commissionPct = pctDenominator.compareTo(BigDecimal.ZERO) > 0
+                        ? commission.multiply(new BigDecimal("100")).divide(pctDenominator, 2, RoundingMode.HALF_UP)
+                        : BigDecimal.ZERO;
+                if (commissionPct.compareTo(new BigDecimal("100.00")) > 0) {
+                    commissionPct = new BigDecimal("100.00");
+                }
+            } else {
+                // Legacy pre-V29 bookings without snapshots: 15% platform commission on pre-tax net revenue (excluding GST).
+                BigDecimal preTaxNet = totalAmount.subtract(tax).max(BigDecimal.ZERO);
+                BigDecimal legacyBasis = preTaxNet.compareTo(BigDecimal.ZERO) > 0 ? preTaxNet : commissionableBase;
+                if (booking.getPlatformCommissionSnapshot() != null) {
+                    commission = booking.getPlatformCommissionSnapshot().setScale(2, RoundingMode.HALF_UP);
+                    netPayout = legacyBasis.subtract(commission).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+                    commissionPct = legacyBasis.compareTo(BigDecimal.ZERO) > 0
+                            ? commission.multiply(new BigDecimal("100")).divide(legacyBasis, 2, RoundingMode.HALF_UP)
+                            : BigDecimal.ZERO;
+                } else {
+                    commission = legacyBasis.multiply(new BigDecimal("0.15")).setScale(2, RoundingMode.HALF_UP);
+                    netPayout = legacyBasis.subtract(commission).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+                    commissionPct = new BigDecimal("15.00");
+                }
             }
 
-            BigDecimal netPayout = booking.getWorkerPayoutSnapshot() != null
-                    ? booking.getWorkerPayoutSnapshot().setScale(2, RoundingMode.HALF_UP)
-                    : commissionableBase.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP);
-            if (netPayout.compareTo(commissionableBase) > 0 && commissionableBase.compareTo(BigDecimal.ZERO) > 0) {
-                netPayout = commissionableBase;
-            }
-            if (netPayout.compareTo(totalAmount) > 0) {
-                netPayout = totalAmount;
-            }
-
-            // Never fold GST (taxAmount) into platform commission: use the immutable pre-tax commission snapshot.
-            BigDecimal commission = booking.getPlatformCommissionSnapshot() != null
-                    ? booking.getPlatformCommissionSnapshot().setScale(2, RoundingMode.HALF_UP)
-                    : commissionableBase.subtract(netPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
-
-            BigDecimal pctDenominator = commissionableBase.compareTo(BigDecimal.ZERO) > 0
-                    ? commissionableBase
-                    : totalAmount;
-            BigDecimal commissionPct = pctDenominator.compareTo(BigDecimal.ZERO) > 0
-                    ? commission.multiply(new BigDecimal("100")).divide(pctDenominator, 2, RoundingMode.HALF_UP)
-                    : BigDecimal.ZERO;
-            if (commissionPct.compareTo(new BigDecimal("100.00")) > 0) {
-                commissionPct = new BigDecimal("100.00");
-            }
-
-            Payment payment = Payment.builder()
-                    .booking(booking)
-                    .grossAmount(totalAmount)
-                    .platformCommissionPercent(commissionPct)
-                    .platformCommissionAmount(commission)
-                    .workerPayoutAmount(netPayout)
-                    .status(TransactionState.SUCCESS)
-                    .build();
+            Payment payment = paymentRepository.findByBooking_BookingId(booking.getBookingId())
+                    .orElseGet(() -> Payment.builder()
+                            .booking(booking)
+                            .build());
+            payment.setGrossAmount(totalAmount);
+            payment.setPlatformCommissionPercent(commissionPct);
+            payment.setPlatformCommissionAmount(commission);
+            payment.setWorkerPayoutAmount(netPayout);
+            payment.setStatus(TransactionState.SUCCESS);
             paymentRepository.save(payment);
         } catch (Exception e) {
             logger.warn("Worker payment record exception: {}", e.getMessage());

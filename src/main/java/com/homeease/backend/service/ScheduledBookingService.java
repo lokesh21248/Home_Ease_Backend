@@ -423,7 +423,7 @@ public class ScheduledBookingService {
                 Worker w = link.getWorker();
                 if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())
                         && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(now))
-                        && isWorkerEligibilityAllowed(w.getWorkerId(), effectiveServiceId)) {
+                        && isWorkerEligibilityAllowed(w.getWorkerId(), effectiveServiceId, service)) {
                     candidateMap.putIfAbsent(w.getWorkerId(), w);
                 }
             }
@@ -434,7 +434,7 @@ public class ScheduledBookingService {
                 if (w != null && w.getWorkerId() != null && !candidateMap.containsKey(w.getWorkerId())
                         && Boolean.TRUE.equals(w.getIsVerified())
                         && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(now))
-                        && isWorkerEligibilityAllowed(w.getWorkerId(), effectiveServiceId)
+                        && isWorkerEligibilityAllowed(w.getWorkerId(), effectiveServiceId, service)
                         && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), effectiveServiceId)) {
                     candidateMap.put(w.getWorkerId(), w);
                 }
@@ -487,13 +487,14 @@ public class ScheduledBookingService {
         return unconstrainedNearbyMatches.isEmpty() ? null : unconstrainedNearbyMatches.get(0);
     }
 
-    private boolean isWorkerEligibilityAllowed(UUID workerId, UUID serviceId) {
+    private boolean isWorkerEligibilityAllowed(UUID workerId, UUID serviceId, ServiceEntity service) {
+        boolean restricted = ServiceQualificationPolicy.requiresExplicitApproval(service, false);
         if (eligibilityRepository == null || workerId == null || serviceId == null) {
-            return true;
+            return !restricted;
         }
         return eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(workerId, serviceId)
                 .map(wse -> wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED)
-                .orElse(true);
+                .orElse(!restricted);
     }
 
     private LocalTime parseSlotStartTime(String timeSlot) {

@@ -94,8 +94,7 @@ public class WaveDispatchService {
 
         // Fallback: if Redis GEO is empty, query Postgres active verified workers within radius
         if (activeWorkerIds.isEmpty()) {
-            List<Worker> dbWorkers = workerRepository.findAll().stream()
-                    .filter(w -> Boolean.TRUE.equals(w.getIsVerified()) && Boolean.TRUE.equals(w.getIsOnline()))
+            List<Worker> dbWorkers = workerRepository.findActiveLocatedWorkers().stream()
                     .filter(w -> {
                         if (w.getCurrentLat() == null || w.getCurrentLng() == null) return false;
                         double dist = BookingAssignmentService.calculateHaversineDistance(

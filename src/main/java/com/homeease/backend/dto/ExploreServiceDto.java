@@ -1,7 +1,10 @@
 package com.homeease.backend.dto;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.homeease.backend.model.enums.PricingModel;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import lombok.*;
@@ -38,6 +41,28 @@ public class ExploreServiceDto {
 
         private BigDecimal originalPrice;
 
+        @JsonAlias({"mrp"})
+        @DecimalMin(value = "0.0", message = "MRP cannot be negative")
+        private BigDecimal mrp;
+
+        @DecimalMin(value = "0.0", message = "GST percentage must be >= 0")
+        @DecimalMax(value = "100.0", message = "GST percentage must be <= 100")
+        private BigDecimal gstPercentage;
+
+        @Min(value = 1, message = "Estimated duration must be >= 1 minute")
+        private Integer estimatedMinutes;
+
+        @Min(value = 1, message = "Minimum duration must be >= 1 minute")
+        private Integer minDurationMinutes;
+
+        @Min(value = 1, message = "Maximum duration must be >= 1 minute")
+        private Integer maxDurationMinutes;
+
+        @DecimalMin(value = "0.0", message = "Worker payout cannot be negative")
+        private BigDecimal workerPayout;
+
+        private PricingModel pricingType;
+
         @DecimalMin(value = "0.0", message = "Rating must be between 0 and 5")
         @DecimalMax(value = "5.0", message = "Rating must be between 0 and 5")
         private BigDecimal rating;
@@ -67,6 +92,15 @@ public class ExploreServiceDto {
         private String imageUrl;
         private BigDecimal price;
         private BigDecimal originalPrice;
+        private BigDecimal mrp;
+        private BigDecimal gstPercentage;
+        private Integer estimatedMinutes;
+        private Integer minDurationMinutes;
+        private Integer maxDurationMinutes;
+        private BigDecimal workerPayout;
+        private BigDecimal platformCommission;
+        private PricingModel pricingType;
+        private Integer pricingVersion;
         private BigDecimal rating;
         private Integer reviewCount;
         private Integer displayOrder;

@@ -44,6 +44,38 @@ public class WorkerController {
                 .build());
     }
 
+    @RequestMapping(value = {"/profile/update", "/profile"}, method = {RequestMethod.POST, RequestMethod.PUT, RequestMethod.PATCH})
+    public ResponseEntity<ApiResponse<WorkerProfileResponse>> updateWorkerProfile(
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestBody UpdateWorkerProfileRequest request) {
+        UUID directId = request != null && request.getUserId() != null ? request.getUserId() : queryUserId;
+        UUID userId = resolveUserId(authHeader, headerUserId, directId);
+        WorkerProfileResponse profile = workerService.updateWorkerProfile(userId, request);
+        return ResponseEntity.ok(ApiResponse.<WorkerProfileResponse>builder()
+                .status("SUCCESS")
+                .message("Worker profile updated successfully.")
+                .data(profile)
+                .build());
+    }
+
+    @RequestMapping(value = "/bank-details", method = {RequestMethod.POST, RequestMethod.PUT})
+    public ResponseEntity<ApiResponse<WorkerProfileResponse>> updateBankDetails(
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestBody UpdateBankDetailsRequest request) {
+        UUID directId = request != null && request.getUserId() != null ? request.getUserId() : queryUserId;
+        UUID userId = resolveUserId(authHeader, headerUserId, directId);
+        WorkerProfileResponse profile = workerService.updateBankDetails(userId, request);
+        return ResponseEntity.ok(ApiResponse.<WorkerProfileResponse>builder()
+                .status("SUCCESS")
+                .message("Bank details updated successfully.")
+                .data(profile)
+                .build());
+    }
+
     /**
      * GET /api/v1/workers/eligibility
      *

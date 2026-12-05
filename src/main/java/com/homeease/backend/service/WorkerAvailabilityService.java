@@ -289,9 +289,31 @@ public class WorkerAvailabilityService {
     public void invalidateCalendarCache() {
         if (redisTemplate != null) {
             try {
-                Set<String> keys = redisTemplate.keys("calendar:*");
-                if (keys != null && !keys.isEmpty()) {
-                    redisTemplate.delete(keys);
+                Set<String> indexed = redisTemplate.opsForSet().members("calendar:index:keys");
+                if (indexed != null && !indexed.isEmpty()) {
+                    redisTemplate.delete(indexed);
+                }
+                redisTemplate.delete("calendar:index:keys");
+
+                org.springframework.data.redis.core.ScanOptions options =
+                        org.springframework.data.redis.core.ScanOptions.scanOptions()
+                                .match("calendar:*")
+                                .count(200)
+                                .build();
+                Set<String> batch = new LinkedHashSet<>();
+                try (org.springframework.data.redis.core.Cursor<String> cursor = redisTemplate.scan(options)) {
+                    if (cursor != null) {
+                        while (cursor.hasNext()) {
+                            batch.add(cursor.next());
+                            if (batch.size() >= 200) {
+                                redisTemplate.delete(batch);
+                                batch.clear();
+                            }
+                        }
+                    }
+                }
+                if (!batch.isEmpty()) {
+                    redisTemplate.delete(batch);
                 }
             } catch (Exception e) {
                 logger.warn("Could not invalidate Redis calendar cache: {}", e.getMessage());
@@ -719,15 +741,22 @@ public class WorkerAvailabilityService {
                         : com.homeease.backend.model.enums.GenderPreference.ANY;
 
         final UUID filterServiceId = effectiveServiceId;
+        final boolean restrictedService = ServiceQualificationPolicy.requiresExplicitApproval(targetService, false);
         List<Worker> raw = matched.values().stream()
                 .filter(w -> {
                     if (filterServiceId != null && eligibilityRepository != null) {
                         Optional<WorkerServiceEligibility> wse =
                                 eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(w.getWorkerId(), filterServiceId);
-                        if (wse.isPresent() && wse.get().getApprovalStatus()
-                                != com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus.APPROVED) {
+                        if (wse.isPresent()) {
+                            if (wse.get().getApprovalStatus()
+                                    != com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus.APPROVED) {
+                                return false;
+                            }
+                        } else if (restrictedService) {
                             return false;
                         }
+                    } else if (restrictedService) {
+                        return false;
                     }
                     if (genderPref != com.homeease.backend.model.enums.GenderPreference.ANY) {
                         String wg = w.getGender() != null ? w.getGender().trim() : "";

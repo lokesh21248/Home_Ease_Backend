@@ -98,6 +98,69 @@ public class CartCheckoutService {
         return resolutionService;
     }
 
+    private java.math.BigDecimal resolveAuthoritativeCartItemUnitPrice(BookingCartItem item, Integer requestedDurationMinutes) {
+        ServiceEntity svc = item.getService();
+        if (item.getServicePackage() != null) {
+            ServicePackage pkg = item.getServicePackage();
+            if (Boolean.FALSE.equals(pkg.getIsActive())) {
+                throw new BadRequestException("Selected package '" + pkg.getName() + "' is no longer active.");
+            }
+            if (pkg.getPrice() != null) {
+                return pkg.getPrice().setScale(2, java.math.RoundingMode.HALF_UP);
+            }
+        }
+        if (item.getDuration() != null) {
+            ServiceDuration dur = item.getDuration();
+            if (Boolean.FALSE.equals(dur.getIsActive())) {
+                throw new BadRequestException("Selected duration option '" + dur.getLabel() + "' is no longer active.");
+            }
+            if (dur.getPrice() != null) {
+                return dur.getPrice().setScale(2, java.math.RoundingMode.HALF_UP);
+            }
+        }
+        if (item.getSubService() != null) {
+            SubService sub = item.getSubService();
+            if (Boolean.FALSE.equals(sub.getIsActive())) {
+                throw new BadRequestException("Selected service option '" + sub.getName() + "' is no longer active.");
+            }
+            if (sub.getBasePrice() != null && sub.getBasePrice().compareTo(java.math.BigDecimal.ZERO) > 0) {
+                return sub.getBasePrice().setScale(2, java.math.RoundingMode.HALF_UP);
+            }
+        }
+
+        java.math.BigDecimal base = svc != null ? resolution().resolveEffectiveBasePrice(svc) : java.math.BigDecimal.ZERO;
+        if (base.compareTo(java.math.BigDecimal.ZERO) <= 0 && item.getUnitPrice() != null) {
+            base = item.getUnitPrice();
+        }
+        if (svc != null && requestedDurationMinutes != null && requestedDurationMinutes > 0) {
+            int minDur = resolution().resolveEffectiveMinutes(svc);
+            int maxDur = (svc.getMaxDurationMinutes() != null && svc.getMaxDurationMinutes() >= minDur)
+                    ? svc.getMaxDurationMinutes()
+                    : Math.max(minDur, 240);
+            if (requestedDurationMinutes < minDur || requestedDurationMinutes > maxDur) {
+                throw new BadRequestException("Requested duration (" + requestedDurationMinutes
+                        + " mins) must be between " + minDur + " and " + maxDur + " minutes.");
+            }
+            if (requestedDurationMinutes > minDur) {
+                int extraMins = requestedDurationMinutes - minDur;
+                java.math.BigDecimal intervalPrice = svc.getAdditionalIntervalPrice() != null
+                        ? svc.getAdditionalIntervalPrice()
+                        : java.math.BigDecimal.ZERO;
+                int intervalMins = (svc.getAdditionalIntervalMinutes() != null && svc.getAdditionalIntervalMinutes() > 0)
+                        ? svc.getAdditionalIntervalMinutes()
+                        : 30;
+                if (intervalPrice.compareTo(java.math.BigDecimal.ZERO) > 0) {
+                    int intervals = (extraMins + intervalMins - 1) / intervalMins;
+                    base = base.add(intervalPrice.multiply(java.math.BigDecimal.valueOf(intervals)));
+                } else if (svc.getPricingType() == PricingModel.HOURLY && minDur > 0) {
+                    base = base.add(base.multiply(java.math.BigDecimal.valueOf(extraMins))
+                            .divide(java.math.BigDecimal.valueOf(minDur), 2, java.math.RoundingMode.HALF_UP));
+                }
+            }
+        }
+        return base.setScale(2, java.math.RoundingMode.HALF_UP);
+    }
+
     public void setTransactionManager(PlatformTransactionManager transactionManager) {
         this.transactionManager = transactionManager;
     }
@@ -188,12 +251,19 @@ public class CartCheckoutService {
             throw new BadRequestException("Cart is empty. Please add services before checkout.");
         }
 
-        // 5. Server-authoritative Pricing Calculation
-        PricingEngineService.PriceBreakdown pricing = pricingEngineService.calculateCartPricing(items, req.getCouponCode());
+        // 5. Authoritative Service, Pincode, BookingType, Pricing Version, Quote & Live Unit-Price Resolution
+        BookingType bType;
+        try {
+            bType = BookingType.valueOf(req.getBookingType().toUpperCase());
+        } catch (Exception e) {
+            bType = BookingType.INSTANT;
+        }
 
-        // 6. Primary Service Vertical & SubService Validation + Pincode + Pricing Version + Confirmed Quote Check
         ServiceEntity primaryService = items.get(0).getService();
         String cleanPin = req.getPincode() != null ? req.getPincode().replaceAll("\\D", "") : "";
+        boolean hasStartingFromItem = false;
+        java.math.BigDecimal minimumSubtotalBeforeQuote = java.math.BigDecimal.ZERO;
+
         for (BookingCartItem item : items) {
             ServiceEntity itemSvc = item.getService();
             if (itemSvc == null || !Boolean.TRUE.equals(itemSvc.getIsActive())
@@ -201,6 +271,8 @@ public class CartCheckoutService {
                     || itemSvc.getStatus() == ServiceStatus.ARCHIVED) {
                 throw new BadRequestException("One or more services in your cart are currently unavailable.");
             }
+            resolution().assertSupportsBookingType(itemSvc, bType);
+
             if (availablePincodeRepository != null && Boolean.FALSE.equals(itemSvc.getAllPincodesEnabled())) {
                 if (cleanPin.length() != 6 || !availablePincodeRepository.existsByService_ServiceIdAndPincodeAndIsActiveTrue(
                         itemSvc.getServiceId(), cleanPin)) {
@@ -208,27 +280,69 @@ public class CartCheckoutService {
                             "Service '" + itemSvc.getName() + "' is not available in pincode " + cleanPin + ".");
                 }
             }
-            if ((Boolean.TRUE.equals(itemSvc.getRequireConfirmedQuote())
-                    || itemSvc.getPricingType() == PricingModel.STARTING_FROM)
-                    && !Boolean.TRUE.equals(req.getQuoteConfirmed())) {
-                throw new BadRequestException(
-                        "Confirmed final quote is required for Starting From service '" + itemSvc.getName() + "' before placing booking.");
+
+            // Recompute authoritative server unit price from live database entities (never trust stale cart snapshot)
+            java.math.BigDecimal authoritativeUnit = resolveAuthoritativeCartItemUnitPrice(item, items.size() == 1 ? req.getRequestedDurationMinutes() : null);
+            item.setUnitPrice(authoritativeUnit);
+
+            int qty = (item.getQuantity() != null && item.getQuantity() > 0) ? item.getQuantity() : 1;
+            minimumSubtotalBeforeQuote = minimumSubtotalBeforeQuote.add(
+                    authoritativeUnit.multiply(java.math.BigDecimal.valueOf(qty)).setScale(2, java.math.RoundingMode.HALF_UP));
+
+            boolean itemRequiresQuote = Boolean.TRUE.equals(itemSvc.getRequireConfirmedQuote())
+                    || itemSvc.getPricingType() == PricingModel.STARTING_FROM;
+            if (itemRequiresQuote) {
+                hasStartingFromItem = true;
+                if (!Boolean.TRUE.equals(req.getQuoteConfirmed())) {
+                    throw new BadRequestException(
+                            "Confirmed final quote is required for Starting From service '" + itemSvc.getName() + "' before placing booking.");
+                }
             }
+
             Integer expectedItemVer = (req.getServicePricingVersions() != null && itemSvc.getServiceId() != null)
                     ? req.getServicePricingVersions().get(itemSvc.getServiceId())
                     : null;
             int itemCurVer = itemSvc.getPricingVersion() != null ? itemSvc.getPricingVersion() : 1;
             if (expectedItemVer != null && !expectedItemVer.equals(itemCurVer)) {
+                PricingEngineService.PriceBreakdown latestPreview = pricingEngineService.calculateCartPricing(items, req.getCouponCode());
                 throw new com.homeease.backend.exception.StalePricingVersionException(
                         itemSvc.getServiceId(),
                         itemSvc.getName(),
                         expectedItemVer,
                         itemCurVer,
-                        itemSvc.getBasePrice(),
-                        pricing.getFinalPayableAmount());
+                        authoritativeUnit,
+                        latestPreview.getFinalPayableAmount());
             }
         }
+
+        if (hasStartingFromItem) {
+            if (req.getConfirmedQuoteAmount() != null) {
+                if (req.getConfirmedQuoteAmount().compareTo(minimumSubtotalBeforeQuote) < 0) {
+                    throw new BadRequestException("Confirmed quote amount (₹" + req.getConfirmedQuoteAmount()
+                            + ") cannot be below the starting subtotal (₹" + minimumSubtotalBeforeQuote + ").");
+                }
+                if (items.size() == 1) {
+                    int singleQty = (items.get(0).getQuantity() != null && items.get(0).getQuantity() > 0) ? items.get(0).getQuantity() : 1;
+                    items.get(0).setUnitPrice(
+                            req.getConfirmedQuoteAmount().divide(java.math.BigDecimal.valueOf(singleQty), 2, java.math.RoundingMode.HALF_UP));
+                } else if (req.getConfirmedQuoteAmount().compareTo(minimumSubtotalBeforeQuote) > 0) {
+                    java.math.BigDecimal delta = req.getConfirmedQuoteAmount().subtract(minimumSubtotalBeforeQuote);
+                    for (BookingCartItem item : items) {
+                        ServiceEntity s = item.getService();
+                        if (s != null && (Boolean.TRUE.equals(s.getRequireConfirmedQuote()) || s.getPricingType() == PricingModel.STARTING_FROM)) {
+                            int q = (item.getQuantity() != null && item.getQuantity() > 0) ? item.getQuantity() : 1;
+                            item.setUnitPrice(item.getUnitPrice().add(delta.divide(java.math.BigDecimal.valueOf(q), 2, java.math.RoundingMode.HALF_UP)));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                throw new BadRequestException("Confirmed quote amount is required when confirming a Starting From service.");
+            }
+        }
+
         int currentPricingVersion = primaryService.getPricingVersion() != null ? primaryService.getPricingVersion() : 1;
+        PricingEngineService.PriceBreakdown pricing = pricingEngineService.calculateCartPricing(items, req.getCouponCode());
         if (req.getExpectedPricingVersion() != null && !req.getExpectedPricingVersion().equals(currentPricingVersion)) {
             throw new com.homeease.backend.exception.StalePricingVersionException(
                     primaryService.getServiceId(),
@@ -257,14 +371,6 @@ public class CartCheckoutService {
             }
         }
         totalMinutes = Math.max(30, totalMinutes);
-
-        BookingType bType;
-        try {
-            bType = BookingType.valueOf(req.getBookingType().toUpperCase());
-        } catch (Exception e) {
-            bType = BookingType.INSTANT;
-        }
-        resolution().assertSupportsBookingType(primaryService, bType);
 
         Instant scheduledAt;
         Instant scheduledEndAt;
@@ -389,6 +495,11 @@ public class CartCheckoutService {
                 .couponCode(pricing.getCouponCode())
                 .finalPayableAmount(pricing.getFinalPayableAmount())
                 .priceBreakdownJson(pricing.getBreakdownJson())
+                .pricingVersion(currentPricingVersion)
+                .gstPercentage(primaryService.getGstPercentage() != null ? primaryService.getGstPercentage() : java.math.BigDecimal.ZERO)
+                .workerPayoutAmount(workerPayoutSnapshot)
+                .platformCommissionAmount(commissionSnapshot)
+                .durationMinutes(totalMinutes)
                 .build();
         pricingDetailRepository.save(pricingDetail);
 

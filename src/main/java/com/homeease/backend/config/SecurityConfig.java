@@ -64,7 +64,8 @@ public class SecurityConfig {
                 .requestMatchers("/api/v1/bookings/slots/**", "/api/bookings/slots/**").permitAll()
                 .requestMatchers("/api/v1/booking/slots/**", "/api/booking/slots/**").permitAll()
                 .requestMatchers("/api/v1/bookings/nearby-workers/**", "/api/bookings/nearby-workers/**").permitAll()
-                // Public service areas, geo, app version, health, serviceability
+                // Public service areas, geo, app version, health, serviceability, public uploaded assets
+                .requestMatchers(HttpMethod.GET, "/api/v1/upload/assets/**", "/api/upload/assets/**").permitAll()
                 .requestMatchers("/api/v1/service-areas/**", "/api/service-areas/**").permitAll()
                 .requestMatchers("/api/v1/serviceability/**", "/api/serviceability/**", "/serviceability/**").permitAll()
                 .requestMatchers("/api/v1/geo/**", "/api/geo/**").permitAll()

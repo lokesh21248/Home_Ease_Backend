@@ -521,7 +521,7 @@ class ServiceAreaServiceTest {
         when(stateRepository.findById(telanganaState.getStateId())).thenReturn(Optional.of(telanganaState));
         when(cityRepository.countByState_StateId(telanganaState.getStateId())).thenReturn(1L);
         when(pincodeRepository.countByState_StateId(telanganaState.getStateId())).thenReturn(1L);
-        when(pincodeRepository.findAll()).thenReturn(List.of(pincode500072));
+        when(pincodeRepository.findByState_StateId(telanganaState.getStateId())).thenReturn(List.of(pincode500072));
         when(cityRepository.findByState_StateIdOrderByNameAsc(telanganaState.getStateId())).thenReturn(List.of(hyderabadCity));
 
         assertDoesNotThrow(() -> serviceAreaService.deleteState(adminId, telanganaState.getStateId(), true));

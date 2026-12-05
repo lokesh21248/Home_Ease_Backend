@@ -46,29 +46,21 @@ public class AdminService {
     public AdminDashboardStats getDashboardStats() {
         long totalUsers = userRepository.countByRole(UserRole.CUSTOMER);
         long totalWorkers = workerRepository.count();
-        long activeWorkers = workerRepository.findAll().stream().filter(w -> Boolean.TRUE.equals(w.getIsOnline())).count();
+        long activeWorkers = workerRepository.countByIsOnlineTrue();
         long totalBookings = bookingRepository.count();
+        long completedPayments = paymentRepository.countByStatus(TransactionState.SUCCESS);
 
-        var payments = paymentRepository.findAll().stream()
-                .filter(p -> p.getStatus() == TransactionState.SUCCESS)
-                .toList();
-
-        BigDecimal grossRevenue = BigDecimal.ZERO;
-        BigDecimal platformCommission = BigDecimal.ZERO;
-
-        for (var p : payments) {
-            grossRevenue = grossRevenue.add(p.getGrossAmount());
-            platformCommission = platformCommission.add(p.getPlatformCommissionAmount());
-        }
+        BigDecimal grossRevenue = paymentRepository.sumGrossAmountByStatus(TransactionState.SUCCESS);
+        BigDecimal platformCommission = paymentRepository.sumPlatformCommissionByStatus(TransactionState.SUCCESS);
 
         return AdminDashboardStats.builder()
                 .totalUsersCount(totalUsers)
                 .totalWorkersCount(totalWorkers)
                 .activeWorkersCount(activeWorkers)
                 .totalBookingsCount(totalBookings)
-                .completedBookingsCount(payments.size())
-                .totalRevenue(grossRevenue)
-                .totalPlatformCommission(platformCommission)
+                .completedBookingsCount(completedPayments)
+                .totalRevenue(grossRevenue != null ? grossRevenue : BigDecimal.ZERO)
+                .totalPlatformCommission(platformCommission != null ? platformCommission : BigDecimal.ZERO)
                 .build();
     }
 
@@ -191,8 +183,7 @@ public class AdminService {
     // --- Live Location Tracking APIs ---
     @Transactional(readOnly = true)
     public List<LiveWorkerLocationResponse> getLiveWorkerLocations() {
-        return workerRepository.findAll().stream()
-                .filter(w -> Boolean.TRUE.equals(w.getIsOnline()))
+        return workerRepository.findOnlineWorkersWithUser().stream()
                 .map(w -> LiveWorkerLocationResponse.builder()
                         .workerId(w.getWorkerId())
                         .userId(w.getUser().getUserId())
@@ -209,8 +200,8 @@ public class AdminService {
 
     @Transactional(readOnly = true)
     public List<LiveCustomerLocationResponse> getLiveCustomerLocations() {
-        return bookingRepository.findAll().stream()
-                .filter(b -> b.getStatus() != BookingStage.COMPLETED && b.getStatus() != BookingStage.CANCELLED)
+        return bookingRepository.findActiveBookingsWithDetails(
+                        List.of(BookingStage.COMPLETED, BookingStage.CANCELLED)).stream()
                 .map(b -> LiveCustomerLocationResponse.builder()
                         .bookingId(b.getBookingId())
                         .userId(b.getUser().getUserId())

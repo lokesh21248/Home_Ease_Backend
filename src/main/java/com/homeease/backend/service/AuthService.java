@@ -363,11 +363,11 @@ public class AuthService {
                             .build());
             boolean dirty = worker.getWorkerId() == null;
             if (request.getGender() != null && !request.getGender().isBlank()) {
-                worker.setGender(request.getGender().trim());
+                worker.setGender(ServiceQualificationPolicy.normalizeGender(request.getGender()));
                 dirty = true;
             }
             if (request.getDob() != null) {
-                worker.setDob(request.getDob());
+                worker.setDob(ServiceQualificationPolicy.validateAdultDob(request.getDob()));
                 dirty = true;
             }
             if (request.getAddress() != null && !request.getAddress().isBlank()) {
@@ -375,7 +375,7 @@ public class AuthService {
                 dirty = true;
             }
             if (request.getExperienceYears() != null) {
-                worker.setExperienceYears(request.getExperienceYears());
+                worker.setExperienceYears(ServiceQualificationPolicy.normalizeExperienceYears(request.getExperienceYears()));
                 dirty = true;
             }
             if (dirty) {

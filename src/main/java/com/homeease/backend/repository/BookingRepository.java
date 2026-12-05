@@ -30,6 +30,15 @@ public interface BookingRepository extends JpaRepository<Booking, UUID>, JpaSpec
     List<Booking> findByWorker_WorkerIdAndScheduledAtBetweenOrderByScheduledAtAsc(UUID workerId, Instant start, Instant end);
     List<Booking> findByStatus(BookingStage status);
     List<Booking> findByStatusIn(Collection<BookingStage> statuses);
+    List<Booking> findByStatusNotIn(Collection<BookingStage> excludedStatuses);
+
+    @Query("SELECT b FROM Booking b " +
+           "JOIN FETCH b.user " +
+           "LEFT JOIN FETCH b.service " +
+           "LEFT JOIN FETCH b.worker w " +
+           "LEFT JOIN FETCH w.user " +
+           "WHERE b.status NOT IN :excludedStatuses")
+    List<Booking> findActiveBookingsWithDetails(@Param("excludedStatuses") Collection<BookingStage> excludedStatuses);
 
     /**
      * Protection against overlapping worker bookings: counts active bookings for this worker
