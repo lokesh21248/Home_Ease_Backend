@@ -430,7 +430,7 @@ public class ScheduledBookingService {
         }
 
         if (effectiveServiceId != null) {
-            for (Worker w : workerRepository.findAll()) {
+            for (Worker w : workerRepository.findVerifiedActiveWorkersForService(effectiveServiceId, now)) {
                 if (w != null && w.getWorkerId() != null && !candidateMap.containsKey(w.getWorkerId())
                         && Boolean.TRUE.equals(w.getIsVerified())
                         && (w.getBlockedUntil() == null || !w.getBlockedUntil().isAfter(now))

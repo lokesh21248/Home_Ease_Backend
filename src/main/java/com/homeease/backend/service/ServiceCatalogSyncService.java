@@ -6,21 +6,27 @@ import com.homeease.backend.model.entity.ServiceEntity;
 import com.homeease.backend.model.entity.ServiceOutboxEvent;
 import com.homeease.backend.model.enums.OutboxStatus;
 import com.homeease.backend.repository.ServiceOutboxEventRepository;
+import com.zaxxer.hikari.HikariDataSource;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.sql.DataSource;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -50,6 +56,16 @@ public class ServiceCatalogSyncService {
     private final ObjectMapper objectMapper;
     private final SimpMessagingTemplate messagingTemplate;
     private final PlatformTransactionManager transactionManager;
+
+    @Autowired(required = false)
+    private DataSource dataSource;
+
+    private volatile boolean shuttingDown = false;
+
+    @PreDestroy
+    void onShutdown() {
+        this.shuttingDown = true;
+    }
 
     @Value("${homeease.service-sync.max-attempts:5}")
     private int maxAttempts = 5;
@@ -181,12 +197,31 @@ public class ServiceCatalogSyncService {
      */
     @Scheduled(fixedDelayString = "${homeease.service-sync.poll-interval-ms:2000}")
     public void pollAndRetryPendingEvents() {
-        List<ServiceOutboxEvent> due = outboxRepository.findDueEvents(
-                OutboxStatus.PENDING, Instant.now(), PageRequest.of(0, 50));
+        if (shuttingDown || isDataSourceClosed()) {
+            return;
+        }
+        List<ServiceOutboxEvent> due;
+        try {
+            due = outboxRepository.findDueEvents(
+                    OutboxStatus.PENDING, Instant.now(), PageRequest.of(0, 50));
+        } catch (CannotCreateTransactionException | IllegalStateException ex) {
+            if (shuttingDown || isDataSourceClosed()) {
+                log.debug("[SERVICE_SYNC] Outbox retry poll skipped because datasource is shutting down");
+                return;
+            }
+            throw ex;
+        }
         if (due == null || due.isEmpty()) return;
         for (ServiceOutboxEvent event : due) {
+            if (shuttingDown || isDataSourceClosed()) {
+                return;
+            }
             deliverEventOutsideTx(event);
         }
+    }
+
+    private boolean isDataSourceClosed() {
+        return dataSource instanceof HikariDataSource hikari && hikari.isClosed();
     }
 
     public boolean dispatchOutboxById(UUID eventId, String fallbackSlug) {
@@ -242,15 +277,32 @@ public class ServiceCatalogSyncService {
         }
         redisTemplate.delete(directKeys);
 
-        Set<String> pincodeKeys = redisTemplate.keys(CACHE_PINCODE_PREFIX + "*");
-        if (pincodeKeys != null && !pincodeKeys.isEmpty()) {
-            redisTemplate.delete(pincodeKeys);
-        }
-        Set<String> calendarKeys = redisTemplate.keys(CACHE_CALENDAR_PREFIX + "*");
-        if (calendarKeys != null && !calendarKeys.isEmpty()) {
-            redisTemplate.delete(calendarKeys);
-        }
+        scanAndDeleteByPrefix(CACHE_PINCODE_PREFIX);
+        scanAndDeleteByPrefix(CACHE_CALENDAR_PREFIX);
         log.debug("[SERVICE_SYNC] Invalidated Redis catalog caches for serviceId={}", serviceId);
+    }
+
+    private void scanAndDeleteByPrefix(String prefix) {
+        ScanOptions options = ScanOptions.scanOptions()
+                .match(prefix + "*")
+                .count(200)
+                .build();
+        Set<String> batch = new LinkedHashSet<>();
+        try (Cursor<String> cursor = redisTemplate.scan(options)) {
+            if (cursor == null) {
+                return;
+            }
+            while (cursor.hasNext()) {
+                batch.add(cursor.next());
+                if (batch.size() >= 200) {
+                    redisTemplate.delete(batch);
+                    batch.clear();
+                }
+            }
+        }
+        if (!batch.isEmpty()) {
+            redisTemplate.delete(batch);
+        }
     }
 
     private void broadcastServiceEvent(ServiceOutboxEvent event) {

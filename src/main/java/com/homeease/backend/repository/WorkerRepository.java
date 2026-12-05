@@ -6,12 +6,28 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 @Repository
 public interface WorkerRepository extends JpaRepository<Worker, UUID> {
+
+    List<Worker> findByIsVerifiedTrue();
+
+    @Query("""
+        SELECT DISTINCT w FROM Worker w
+        WHERE w.isVerified = true
+          AND (w.blockedUntil IS NULL OR w.blockedUntil < :now)
+          AND EXISTS (
+              SELECT 1 FROM WorkerServiceLink wsl
+              LEFT JOIN wsl.subService ss
+              WHERE wsl.worker.workerId = w.workerId
+                AND (ss.service.serviceId = :serviceId OR wsl.id.subServiceId = :serviceId)
+          )
+    """)
+    List<Worker> findVerifiedActiveWorkersForService(@Param("serviceId") UUID serviceId, @Param("now") Instant now);
 
     Optional<Worker> findByUser_UserId(UUID userId);
 

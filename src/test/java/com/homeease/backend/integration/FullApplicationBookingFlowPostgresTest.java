@@ -240,13 +240,15 @@ class FullApplicationBookingFlowPostgresTest {
     @DisplayName("The whole application starts on the schema built by the real Flyway migrations, and every migration succeeded")
     void applicationStarted_onTheRealMigrationChain() {
         assertThat(count("SELECT count(*) FROM flyway_schema_history WHERE success = false")).as("failed migrations").isZero();
-        assertThat(count("SELECT count(*) FROM flyway_schema_history WHERE version IS NOT NULL")).as("applied versioned migrations").isEqualTo(28);
+        assertThat(count("SELECT count(*) FROM flyway_schema_history WHERE version IS NOT NULL")).as("applied versioned migrations").isEqualTo(29);
         assertThat(jdbc.queryForObject("SELECT max(version::int) FROM flyway_schema_history WHERE version ~ '^[0-9]+$'", Integer.class))
-                .isEqualTo(28);
+                .isEqualTo(29);
         assertThat(count("SELECT count(*) FROM information_schema.tables WHERE table_name = 'booking_location_history'"))
                 .as("V27 created the durable tracking-history table").isEqualTo(1);
         assertThat(count("SELECT count(*) FROM information_schema.tables WHERE table_name = 'catalog_migration_audit'"))
                 .as("V28 created the catalog migration audit table").isEqualTo(1);
+        assertThat(count("SELECT count(*) FROM information_schema.tables WHERE table_name = 'service_outbox_events'"))
+                .as("V29 created the service outbox events table").isEqualTo(1);
     }
 
     @Test

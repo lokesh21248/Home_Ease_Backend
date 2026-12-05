@@ -88,6 +88,9 @@ public class CartCheckoutService {
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
 
+    @Autowired(required = false)
+    private ServiceAvailablePincodeRepository availablePincodeRepository;
+
     private ServiceDefaultResolutionService resolution() {
         if (resolutionService == null) {
             resolutionService = new ServiceDefaultResolutionService(null, subServiceRepository);
@@ -188,11 +191,41 @@ public class CartCheckoutService {
         // 5. Server-authoritative Pricing Calculation
         PricingEngineService.PriceBreakdown pricing = pricingEngineService.calculateCartPricing(items, req.getCouponCode());
 
-        // 6. Primary Service Vertical & SubService Validation + Pricing Version / Quote Check
+        // 6. Primary Service Vertical & SubService Validation + Pincode + Pricing Version + Confirmed Quote Check
         ServiceEntity primaryService = items.get(0).getService();
+        String cleanPin = req.getPincode() != null ? req.getPincode().replaceAll("\\D", "") : "";
         for (BookingCartItem item : items) {
-            if (item.getService() == null || !Boolean.TRUE.equals(item.getService().getIsActive())) {
+            ServiceEntity itemSvc = item.getService();
+            if (itemSvc == null || !Boolean.TRUE.equals(itemSvc.getIsActive())
+                    || itemSvc.getStatus() == ServiceStatus.DRAFT
+                    || itemSvc.getStatus() == ServiceStatus.ARCHIVED) {
                 throw new BadRequestException("One or more services in your cart are currently unavailable.");
+            }
+            if (availablePincodeRepository != null && Boolean.FALSE.equals(itemSvc.getAllPincodesEnabled())) {
+                if (cleanPin.length() != 6 || !availablePincodeRepository.existsByService_ServiceIdAndPincodeAndIsActiveTrue(
+                        itemSvc.getServiceId(), cleanPin)) {
+                    throw new com.homeease.backend.exception.ServiceabilityException(
+                            "Service '" + itemSvc.getName() + "' is not available in pincode " + cleanPin + ".");
+                }
+            }
+            if ((Boolean.TRUE.equals(itemSvc.getRequireConfirmedQuote())
+                    || itemSvc.getPricingType() == PricingModel.STARTING_FROM)
+                    && !Boolean.TRUE.equals(req.getQuoteConfirmed())) {
+                throw new BadRequestException(
+                        "Confirmed final quote is required for Starting From service '" + itemSvc.getName() + "' before placing booking.");
+            }
+            Integer expectedItemVer = (req.getServicePricingVersions() != null && itemSvc.getServiceId() != null)
+                    ? req.getServicePricingVersions().get(itemSvc.getServiceId())
+                    : null;
+            int itemCurVer = itemSvc.getPricingVersion() != null ? itemSvc.getPricingVersion() : 1;
+            if (expectedItemVer != null && !expectedItemVer.equals(itemCurVer)) {
+                throw new com.homeease.backend.exception.StalePricingVersionException(
+                        itemSvc.getServiceId(),
+                        itemSvc.getName(),
+                        expectedItemVer,
+                        itemCurVer,
+                        itemSvc.getBasePrice(),
+                        pricing.getFinalPayableAmount());
             }
         }
         int currentPricingVersion = primaryService.getPricingVersion() != null ? primaryService.getPricingVersion() : 1;
@@ -217,8 +250,10 @@ public class CartCheckoutService {
                 totalMinutes += item.getServicePackage().getDurationMins() * qty;
             } else if (item.getSubService() != null && item.getSubService().getEstimatedMins() != null) {
                 totalMinutes += item.getSubService().getEstimatedMins() * qty;
+            } else if (items.size() == 1 && req.getRequestedDurationMinutes() != null && req.getRequestedDurationMinutes() > 0) {
+                totalMinutes += req.getRequestedDurationMinutes() * qty;
             } else {
-                totalMinutes += 60 * qty;
+                totalMinutes += resolution().resolveEffectiveMinutes(item.getService()) * qty;
             }
         }
         totalMinutes = Math.max(30, totalMinutes);
@@ -245,10 +280,44 @@ public class CartCheckoutService {
         Point userLocation = geometryFactory.createPoint(new Coordinate(req.getUserLng(), req.getUserLat()));
         String pinCode = String.format("%04d", new SecureRandom().nextInt(10000));
 
-        // 8. Build & Save Booking
+        // 8. Build & Save Booking (authoritative per-service payout snapshots)
         java.math.BigDecimal subtotal = pricing.getSubtotal() != null ? pricing.getSubtotal() : java.math.BigDecimal.ZERO;
-        java.math.BigDecimal workerPayoutSnapshot = subtotal.multiply(new java.math.BigDecimal("0.80")).setScale(2, java.math.RoundingMode.HALF_UP);
-        java.math.BigDecimal commissionSnapshot = subtotal.subtract(workerPayoutSnapshot).max(java.math.BigDecimal.ZERO);
+        java.math.BigDecimal workerPayoutSnapshot = java.math.BigDecimal.ZERO;
+        for (BookingCartItem item : items) {
+            int qty = item.getQuantity() != null ? item.getQuantity() : 1;
+            java.math.BigDecimal unitPrice = item.getUnitPrice() != null ? item.getUnitPrice() : java.math.BigDecimal.ZERO;
+            java.math.BigDecimal lineTotal = unitPrice.multiply(java.math.BigDecimal.valueOf(qty))
+                    .setScale(2, java.math.RoundingMode.HALF_UP);
+            ServiceEntity itemSvc = item.getService();
+            java.math.BigDecimal itemPayout;
+            if (itemSvc != null && itemSvc.getWorkerPayout() != null
+                    && itemSvc.getWorkerPayout().compareTo(java.math.BigDecimal.ZERO) >= 0) {
+                java.math.BigDecimal svcBase = itemSvc.getBasePrice() != null && itemSvc.getBasePrice().compareTo(java.math.BigDecimal.ZERO) > 0
+                        ? itemSvc.getBasePrice()
+                        : itemSvc.getStartingPrice();
+                if (svcBase != null && svcBase.compareTo(java.math.BigDecimal.ZERO) > 0 && lineTotal.compareTo(svcBase) != 0) {
+                    itemPayout = itemSvc.getWorkerPayout()
+                            .multiply(lineTotal)
+                            .divide(svcBase, 2, java.math.RoundingMode.HALF_UP);
+                } else {
+                    itemPayout = itemSvc.getWorkerPayout()
+                            .multiply(java.math.BigDecimal.valueOf(qty))
+                            .setScale(2, java.math.RoundingMode.HALF_UP);
+                }
+            } else {
+                itemPayout = lineTotal.multiply(new java.math.BigDecimal("0.80")).setScale(2, java.math.RoundingMode.HALF_UP);
+            }
+            if (itemPayout.compareTo(lineTotal) > 0) {
+                itemPayout = lineTotal;
+            }
+            workerPayoutSnapshot = workerPayoutSnapshot.add(itemPayout);
+        }
+        workerPayoutSnapshot = workerPayoutSnapshot.setScale(2, java.math.RoundingMode.HALF_UP);
+        if (workerPayoutSnapshot.compareTo(subtotal) > 0) {
+            workerPayoutSnapshot = subtotal;
+        }
+        java.math.BigDecimal commissionSnapshot = subtotal.subtract(workerPayoutSnapshot).max(java.math.BigDecimal.ZERO)
+                .setScale(2, java.math.RoundingMode.HALF_UP);
 
         Booking booking = Booking.builder()
                 .user(user)

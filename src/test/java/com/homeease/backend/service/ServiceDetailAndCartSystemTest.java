@@ -283,5 +283,130 @@ public class ServiceDetailAndCartSystemTest {
         );
         verify(cartItemRepository, times(1)).deleteByCart_CartId(cartId);
     }
+
+    @Test
+    @DisplayName("Cart Checkout enforces STARTING_FROM quote confirmation and honors ServiceEntity.workerPayout")
+    void testCartCheckoutEnforcesStartingFromAndWorkerPayoutSnapshot() {
+        UUID cartId = UUID.randomUUID();
+        BookingCart cart = BookingCart.builder().cartId(cartId).user(user).build();
+
+        ServiceEntity sfService = ServiceEntity.builder()
+                .serviceId(serviceId)
+                .name("AC Deep Overhaul")
+                .basePrice(new BigDecimal("200.00"))
+                .startingPrice(new BigDecimal("200.00"))
+                .pricingType(PricingModel.STARTING_FROM)
+                .requireConfirmedQuote(true)
+                .workerPayout(new BigDecimal("155.00"))
+                .platformCommission(new BigDecimal("45.00"))
+                .bookingTypes("INSTANT,SCHEDULED")
+                .isActive(true)
+                .build();
+
+        BookingCartItem item = BookingCartItem.builder()
+                .cartItemId(UUID.randomUUID())
+                .service(sfService)
+                .unitPrice(new BigDecimal("200.00"))
+                .quantity(1)
+                .build();
+
+        SubService defaultSub = SubService.builder()
+                .subServiceId(UUID.randomUUID())
+                .service(sfService)
+                .name("AC Deep Overhaul")
+                .pricingType(PricingModel.STARTING_FROM)
+                .basePrice(new BigDecimal("200.00"))
+                .estimatedMins(60)
+                .imageUrl("https://firstdoor.com/ac.png")
+                .isActive(true)
+                .isDefault(true)
+                .build();
+
+        when(cartRepository.findByUser_UserId(userId)).thenReturn(Optional.of(cart));
+        when(cartItemRepository.findByCart_CartId(cartId)).thenReturn(List.of(item));
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(subServiceRepository.findByService_ServiceIdAndIsDefaultTrue(serviceId)).thenReturn(Optional.of(defaultSub));
+        when(bookingRepository.save(any(Booking.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        CheckoutFromCartRequest unconfirmed = CheckoutFromCartRequest.builder()
+                .bookingType("INSTANT")
+                .userLat(12.9716)
+                .userLng(77.5946)
+                .address("123 Indiranagar, Bangalore")
+                .pincode("560038")
+                .paymentMethod(PaymentMode.UPI)
+                .quoteConfirmed(false)
+                .build();
+
+        assertThrows(com.homeease.backend.exception.BadRequestException.class,
+                () -> checkoutService.checkout(userId, unconfirmed));
+
+        CheckoutFromCartRequest confirmed = CheckoutFromCartRequest.builder()
+                .bookingType("INSTANT")
+                .userLat(12.9716)
+                .userLng(77.5946)
+                .address("123 Indiranagar, Bangalore")
+                .pincode("560038")
+                .paymentMethod(PaymentMode.UPI)
+                .quoteConfirmed(true)
+                .confirmedQuoteAmount(new BigDecimal("200.00"))
+                .idempotencyKey(UUID.randomUUID().toString())
+                .build();
+
+        BookingResponse response = checkoutService.checkout(userId, confirmed);
+        assertEquals(0, new BigDecimal("155.00").compareTo(response.getWorkerPayout()));
+        assertEquals(0, new BigDecimal("45.00").compareTo(response.getPlatformCommission()));
+    }
+
+    @Test
+    @DisplayName("ServiceSessionService records pre-tax commission snapshot without folding GST into platformCommissionAmount")
+    void testSessionCompletionExcludesGstFromPlatformCommission() {
+        ServiceSessionRepository sessionRepo = mock(ServiceSessionRepository.class);
+        PaymentRepository paymentRepo = mock(PaymentRepository.class);
+        FcmNotificationService fcm = mock(FcmNotificationService.class);
+        org.springframework.messaging.simp.SimpMessagingTemplate stomp =
+                mock(org.springframework.messaging.simp.SimpMessagingTemplate.class);
+        ServiceSessionService sessionService = new ServiceSessionService(
+                sessionRepo, bookingRepository, paymentRepo, domainEventService, fcm, stomp);
+
+        UUID workerUserId = UUID.randomUUID();
+        User workerUser = User.builder().userId(workerUserId).role(UserRole.WORKER).build();
+        Worker worker = Worker.builder().workerId(UUID.randomUUID()).user(workerUser).build();
+        Booking booking = Booking.builder()
+                .bookingId(UUID.randomUUID())
+                .user(user)
+                .worker(worker)
+                .service(service)
+                .baseAmount(new BigDecimal("500.00"))
+                .extraAmount(BigDecimal.ZERO)
+                .taxAmount(new BigDecimal("90.00"))
+                .discountAmount(BigDecimal.ZERO)
+                .workerPayoutSnapshot(new BigDecimal("400.00"))
+                .platformCommissionSnapshot(new BigDecimal("100.00"))
+                .status(BookingStage.IN_PROGRESS)
+                .build();
+        ServiceSession activeSession = ServiceSession.builder()
+                .sessionId(UUID.randomUUID())
+                .booking(booking)
+                .worker(worker)
+                .customer(user)
+                .startedAt(Instant.now().minusSeconds(1800))
+                .status(ServiceSessionStatus.ACTIVE)
+                .build();
+
+        when(sessionRepo.findActiveSessionForBooking(booking.getBookingId())).thenReturn(Optional.of(activeSession));
+        when(sessionRepo.save(any(ServiceSession.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(bookingRepository.save(any(Booking.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(paymentRepo.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        sessionService.completeSession(booking, workerUserId);
+
+        verify(paymentRepo).save(argThat(p ->
+                p.getGrossAmount().compareTo(new BigDecimal("590.00")) == 0
+                        && p.getWorkerPayoutAmount().compareTo(new BigDecimal("400.00")) == 0
+                        && p.getPlatformCommissionAmount().compareTo(new BigDecimal("100.00")) == 0
+                        && p.getPlatformCommissionPercent().compareTo(new BigDecimal("20.00")) == 0
+        ));
+    }
 }
 

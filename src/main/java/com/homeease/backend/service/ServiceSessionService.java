@@ -230,16 +230,41 @@ public class ServiceSessionService {
 
     private void recordWorkerEarnings(Booking booking, BigDecimal totalAmount) {
         try {
+            BigDecimal base = booking.getBaseAmount() != null ? booking.getBaseAmount() : BigDecimal.ZERO;
+            BigDecimal extra = booking.getExtraAmount() != null ? booking.getExtraAmount() : BigDecimal.ZERO;
+            BigDecimal commissionableBase = base.add(extra);
+            if (commissionableBase.compareTo(BigDecimal.ZERO) <= 0) {
+                BigDecimal tax = booking.getTaxAmount() != null ? booking.getTaxAmount() : BigDecimal.ZERO;
+                commissionableBase = totalAmount.subtract(tax).max(BigDecimal.ZERO);
+            }
+            if (commissionableBase.compareTo(BigDecimal.ZERO) <= 0) {
+                commissionableBase = totalAmount;
+            }
+
             BigDecimal netPayout = booking.getWorkerPayoutSnapshot() != null
-                    ? booking.getWorkerPayoutSnapshot()
-                    : totalAmount.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP);
+                    ? booking.getWorkerPayoutSnapshot().setScale(2, RoundingMode.HALF_UP)
+                    : commissionableBase.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP);
+            if (netPayout.compareTo(commissionableBase) > 0 && commissionableBase.compareTo(BigDecimal.ZERO) > 0) {
+                netPayout = commissionableBase;
+            }
             if (netPayout.compareTo(totalAmount) > 0) {
                 netPayout = totalAmount;
             }
-            BigDecimal commission = totalAmount.subtract(netPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
-            BigDecimal commissionPct = totalAmount.compareTo(BigDecimal.ZERO) > 0
-                    ? commission.multiply(new BigDecimal("100")).divide(totalAmount, 2, RoundingMode.HALF_UP)
+
+            // Never fold GST (taxAmount) into platform commission: use the immutable pre-tax commission snapshot.
+            BigDecimal commission = booking.getPlatformCommissionSnapshot() != null
+                    ? booking.getPlatformCommissionSnapshot().setScale(2, RoundingMode.HALF_UP)
+                    : commissionableBase.subtract(netPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+
+            BigDecimal pctDenominator = commissionableBase.compareTo(BigDecimal.ZERO) > 0
+                    ? commissionableBase
+                    : totalAmount;
+            BigDecimal commissionPct = pctDenominator.compareTo(BigDecimal.ZERO) > 0
+                    ? commission.multiply(new BigDecimal("100")).divide(pctDenominator, 2, RoundingMode.HALF_UP)
                     : BigDecimal.ZERO;
+            if (commissionPct.compareTo(new BigDecimal("100.00")) > 0) {
+                commissionPct = new BigDecimal("100.00");
+            }
 
             Payment payment = Payment.builder()
                     .booking(booking)

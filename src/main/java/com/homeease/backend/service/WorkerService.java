@@ -46,6 +46,9 @@ public class WorkerService {
     @Value("${homeease.worker.auto-verify:false}")
     private boolean autoVerifyWorker;
 
+    @Value("${homeease.worker.require-service-approval:false}")
+    private boolean requireServiceApproval;
+
     /** How recent a stored location must be to count as "valid GPS" when no fresh fix accompanies the request. */
     @Value("${homeease.worker.eligibility.location-max-age-seconds:120}")
     private long locationMaxAgeSeconds = 120;
@@ -406,6 +409,7 @@ public class WorkerService {
 
     private void linkWorkerServicesInternal(Worker worker, List<String> serviceOrSubServiceIds) {
         Set<SubService> resolvedSubs = new LinkedHashSet<>();
+        boolean blockedByApproval = false;
 
         for (String idStr : serviceOrSubServiceIds) {
             if (idStr == null || idStr.isBlank()) continue;
@@ -422,14 +426,17 @@ public class WorkerService {
             if (directSub.isPresent()) {
                 SubService ss = directSub.get();
                 UUID parentSvcId = ss.getService() != null ? ss.getService().getServiceId() : null;
-                if (isWorkerSelfLinkAllowed(worker.getWorkerId(), parentSvcId)) {
+                if (isWorkerSelfLinkAllowed(worker, parentSvcId)) {
                     resolvedSubs.add(ss);
+                } else {
+                    blockedByApproval = true;
                 }
                 continue;
             }
 
             // 2. Canonical Service UUID -> resolve deterministic default internal sub-service
-            if (!isWorkerSelfLinkAllowed(worker.getWorkerId(), id)) {
+            if (!isWorkerSelfLinkAllowed(worker, id)) {
+                blockedByApproval = true;
                 continue;
             }
             ServiceEntity serviceEntity = serviceRepository != null ? serviceRepository.findById(id).orElse(null) : null;
@@ -467,6 +474,13 @@ public class WorkerService {
             }
         }
 
+        // Never wipe a worker's existing approved links when every submitted selection is PENDING/REJECTED.
+        if (resolvedSubs.isEmpty() && blockedByApproval) {
+            logger.info("Preserving existing approved links for worker {} because submitted services require approval or are rejected",
+                    worker.getWorkerId());
+            return;
+        }
+
         workerServiceLinkRepository.deleteByWorkerId(worker.getWorkerId());
 
         Set<UUID> savedSubIds = new HashSet<>();
@@ -486,22 +500,34 @@ public class WorkerService {
         }
     }
 
-    private boolean isWorkerSelfLinkAllowed(UUID workerId, UUID serviceId) {
+    private boolean isWorkerSelfLinkAllowed(Worker worker, UUID serviceId) {
+        UUID workerId = worker != null ? worker.getWorkerId() : null;
         if (eligibilityRepository == null || workerId == null || serviceId == null) {
             return true;
         }
-        return eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(workerId, serviceId)
-                .map(wse -> {
-                    if (wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.REJECTED) {
-                        logger.warn("Worker {} blocked from self-selecting REJECTED service {}", workerId, serviceId);
-                        return false;
-                    }
-                    if (wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.PENDING) {
-                        return false;
-                    }
-                    return true;
-                })
-                .orElse(true);
+        Optional<WorkerServiceEligibility> existingOpt =
+                eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(workerId, serviceId);
+        if (existingOpt.isPresent()) {
+            WorkerEligibilityApprovalStatus status = existingOpt.get().getApprovalStatus();
+            if (status == WorkerEligibilityApprovalStatus.REJECTED) {
+                logger.warn("Worker {} blocked from self-selecting REJECTED service {}", workerId, serviceId);
+                return false;
+            }
+            return status == WorkerEligibilityApprovalStatus.APPROVED;
+        }
+        if (requireServiceApproval && serviceRepository != null) {
+            serviceRepository.findById(serviceId).ifPresent(svc -> {
+                WorkerServiceEligibility pending = WorkerServiceEligibility.builder()
+                        .worker(worker)
+                        .service(svc)
+                        .approvalStatus(WorkerEligibilityApprovalStatus.PENDING)
+                        .requestedBy("WORKER_SELF_SELECT")
+                        .build();
+                eligibilityRepository.save(pending);
+            });
+            return false;
+        }
+        return true;
     }
 
     @Transactional
@@ -679,11 +705,8 @@ public class WorkerService {
                 .or(() -> workerRepository.findById(userId))
                 .orElseThrow(() -> new ResourceNotFoundException("Worker profile not found"));
 
-        List<Payment> payments = paymentRepository.findAll().stream()
-                .filter(p -> p.getBooking() != null && p.getBooking().getWorker() != null &&
-                        p.getBooking().getWorker().getWorkerId().equals(worker.getWorkerId()) &&
-                        p.getStatus() == TransactionState.SUCCESS)
-                .toList();
+        List<Payment> payments = paymentRepository
+                .findByBooking_Worker_WorkerIdAndStatus(worker.getWorkerId(), TransactionState.SUCCESS);
 
         BigDecimal gross = BigDecimal.ZERO;
         BigDecimal commission = BigDecimal.ZERO;
@@ -723,11 +746,8 @@ public class WorkerService {
 
         long jobsCompleted = 0;
         if (worker.getWorkerId() != null) {
-            jobsCompleted = paymentRepository.findAll().stream()
-                    .filter(p -> p.getBooking() != null && p.getBooking().getWorker() != null &&
-                            p.getBooking().getWorker().getWorkerId().equals(worker.getWorkerId()) &&
-                            p.getStatus() == TransactionState.SUCCESS)
-                    .count();
+            jobsCompleted = paymentRepository
+                    .countByBooking_Worker_WorkerIdAndStatus(worker.getWorkerId(), TransactionState.SUCCESS);
         }
 
         Set<String> serviceIdSet = new LinkedHashSet<>();

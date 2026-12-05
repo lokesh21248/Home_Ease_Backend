@@ -6,7 +6,9 @@ import com.homeease.backend.dto.AdminServiceManagementDto.*;
 import com.homeease.backend.dto.ServiceDetailDto.*;
 import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.*;
+import com.homeease.backend.model.enums.GenderPreference;
 import com.homeease.backend.model.enums.PricingModel;
+import com.homeease.backend.model.enums.ServiceStatus;
 import com.homeease.backend.repository.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,6 +17,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
@@ -94,7 +98,37 @@ public class AdminServiceDetailManagementService {
                 ? resolutionService.formatAndValidateBookingTypes(req.getBookingTypesList(), req.getBookingTypes())
                 : (req.getBookingTypes() != null ? req.getBookingTypes() : "INSTANT,SCHEDULED");
 
+        int minDur = (req.getMinDurationMinutes() != null && req.getMinDurationMinutes() > 0)
+                ? req.getMinDurationMinutes()
+                : mins;
+        int maxDur = (req.getMaxDurationMinutes() != null && req.getMaxDurationMinutes() >= minDur)
+                ? req.getMaxDurationMinutes()
+                : Math.max(minDur, 240);
+        int intervalMins = (req.getAdditionalIntervalMinutes() != null && req.getAdditionalIntervalMinutes() > 0)
+                ? req.getAdditionalIntervalMinutes()
+                : 30;
+        BigDecimal intervalPrice = req.getAdditionalIntervalPrice() != null
+                ? req.getAdditionalIntervalPrice().setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO;
+        BigDecimal workerPayout = req.getWorkerPayout() != null
+                ? req.getWorkerPayout().min(price).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP)
+                : price.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal commission = price.subtract(workerPayout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+        PricingModel model = req.getPricingType() != null ? req.getPricingType() : PricingModel.FIXED;
+        ServiceStatus status = req.getStatus() != null
+                ? req.getStatus()
+                : (Boolean.FALSE.equals(req.getIsActive()) ? ServiceStatus.ARCHIVED : ServiceStatus.PUBLISHED);
+        boolean active = status == ServiceStatus.PUBLISHED && (req.getIsActive() == null || Boolean.TRUE.equals(req.getIsActive()));
+        boolean instantEnabled = req.getInstantBookingEnabled() != null
+                ? req.getInstantBookingEnabled()
+                : (bookingTypesCsv == null || bookingTypesCsv.contains("INSTANT"));
+        boolean scheduledEnabled = req.getScheduledBookingEnabled() != null
+                ? req.getScheduledBookingEnabled()
+                : (bookingTypesCsv == null || bookingTypesCsv.contains("SCHEDULED"));
+
         ServiceEntity service = ServiceEntity.builder()
+                .serviceCode(req.getServiceCode() != null && !req.getServiceCode().isBlank() ? req.getServiceCode().trim().toUpperCase() : null)
+                .status(status)
                 .name(cleanName)
                 .slug(slug)
                 .subtitle(req.getShortDescription() != null ? req.getShortDescription() : req.getSubtitle())
@@ -105,13 +139,41 @@ public class AdminServiceDetailManagementService {
                 .totalReviews(req.getTotalReviews() != null ? req.getTotalReviews() : 0)
                 .basePrice(price)
                 .startingPrice(req.getStartingPrice() != null ? req.getStartingPrice() : price)
-                .estimatedMinutes(mins)
-                .pricingType(req.getPricingType() != null ? req.getPricingType() : PricingModel.FIXED)
+                .mrp(req.getMrp() != null ? req.getMrp().setScale(2, RoundingMode.HALF_UP) : null)
+                .estimatedMinutes(minDur)
+                .minDurationMinutes(minDur)
+                .maxDurationMinutes(maxDur)
+                .additionalIntervalMinutes(intervalMins)
+                .additionalIntervalPrice(intervalPrice)
+                .gstPercentage(req.getGstPercentage() != null ? req.getGstPercentage().setScale(2, RoundingMode.HALF_UP) : null)
+                .workerPayout(workerPayout)
+                .platformCommission(commission)
+                .pricingType(model)
+                .requireConfirmedQuote(req.getRequireConfirmedQuote() != null
+                        ? req.getRequireConfirmedQuote()
+                        : model == PricingModel.STARTING_FROM)
                 .cancellationPolicy(req.getCancellationPolicy() != null
                         ? req.getCancellationPolicy()
                         : "Free cancellation up to 2 hours before scheduled slot.")
                 .bookingTypes(bookingTypesCsv)
-                .isActive(req.getIsActive() != null ? req.getIsActive() : true)
+                .instantBookingEnabled(instantEnabled)
+                .scheduledBookingEnabled(scheduledEnabled)
+                .advanceBookingDays(req.getAdvanceBookingDays() != null ? req.getAdvanceBookingDays() : 14)
+                .minNoticeMinutes(req.getMinNoticeMinutes() != null ? req.getMinNoticeMinutes() : 30)
+                .bufferDurationMinutes(req.getBufferDurationMinutes() != null ? req.getBufferDurationMinutes() : 15)
+                .genderPreference(req.getGenderPreference() != null ? req.getGenderPreference() : GenderPreference.ANY)
+                .equipmentRequirements(req.getEquipmentRequirements())
+                .requireCompletionPhoto(req.getRequireCompletionPhoto() != null ? req.getRequireCompletionPhoto() : false)
+                .requireStartPin(req.getRequireStartPin() != null ? req.getRequireStartPin() : true)
+                .allPincodesEnabled(req.getAllPincodesEnabled() != null ? req.getAllPincodesEnabled() : true)
+                .includedTasksJson(resolutionService != null && req.getIncludedTasks() != null
+                        ? resolutionService.toStringListJson(req.getIncludedTasks()) : "[]")
+                .excludedTasksJson(resolutionService != null && req.getExcludedTasks() != null
+                        ? resolutionService.toStringListJson(req.getExcludedTasks()) : "[]")
+                .eligibleSkillsJson(resolutionService != null && req.getEligibleSkills() != null
+                        ? resolutionService.toStringListJson(req.getEligibleSkills()) : "[]")
+                .isActive(active)
+                .publishedAt(status == ServiceStatus.PUBLISHED ? Instant.now() : null)
                 .isFeatured(req.getIsFeatured() != null ? req.getIsFeatured() : false)
                 .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
                 .build();
@@ -130,7 +192,23 @@ public class AdminServiceDetailManagementService {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
 
+        boolean pricingChanged = req.getBasePrice() != null
+                || req.getStartingPrice() != null
+                || req.getMrp() != null
+                || req.getEstimatedMinutes() != null
+                || req.getMinDurationMinutes() != null
+                || req.getMaxDurationMinutes() != null
+                || req.getAdditionalIntervalMinutes() != null
+                || req.getAdditionalIntervalPrice() != null
+                || req.getGstPercentage() != null
+                || req.getWorkerPayout() != null
+                || req.getRequireConfirmedQuote() != null
+                || req.getPricingType() != null;
+
         if (req.getName() != null) service.setName(req.getName().trim());
+        if (req.getServiceCode() != null && !req.getServiceCode().isBlank()) {
+            service.setServiceCode(req.getServiceCode().trim().toUpperCase());
+        }
         if (req.getSlug() != null && !req.getSlug().isBlank() && resolutionService != null) {
             String normalizedSlug = resolutionService.normalizeSlug(req.getSlug(), service.getName());
             resolutionService.validateUniqueSlug(normalizedSlug, serviceId);
@@ -147,17 +225,49 @@ public class AdminServiceDetailManagementService {
         if (req.getRating() != null) service.setRating(req.getRating());
         if (req.getTotalReviews() != null) service.setTotalReviews(req.getTotalReviews());
         if (req.getBasePrice() != null) {
-            service.setBasePrice(req.getBasePrice());
-            service.setStartingPrice(req.getBasePrice());
+            service.setBasePrice(req.getBasePrice().setScale(2, RoundingMode.HALF_UP));
+            service.setStartingPrice(req.getBasePrice().setScale(2, RoundingMode.HALF_UP));
         } else if (req.getStartingPrice() != null) {
-            service.setStartingPrice(req.getStartingPrice());
-            service.setBasePrice(req.getStartingPrice());
+            service.setStartingPrice(req.getStartingPrice().setScale(2, RoundingMode.HALF_UP));
+            service.setBasePrice(req.getStartingPrice().setScale(2, RoundingMode.HALF_UP));
         }
-        if (req.getEstimatedMinutes() != null && req.getEstimatedMinutes() > 0) {
+        if (req.getMrp() != null) service.setMrp(req.getMrp().setScale(2, RoundingMode.HALF_UP));
+        if (req.getMinDurationMinutes() != null && req.getMinDurationMinutes() > 0) {
+            service.setMinDurationMinutes(req.getMinDurationMinutes());
+            service.setEstimatedMinutes(req.getMinDurationMinutes());
+        } else if (req.getEstimatedMinutes() != null && req.getEstimatedMinutes() > 0) {
             service.setEstimatedMinutes(req.getEstimatedMinutes());
+            service.setMinDurationMinutes(req.getEstimatedMinutes());
+        }
+        if (req.getMaxDurationMinutes() != null && req.getMaxDurationMinutes() > 0) {
+            service.setMaxDurationMinutes(req.getMaxDurationMinutes());
+        }
+        if (req.getAdditionalIntervalMinutes() != null && req.getAdditionalIntervalMinutes() > 0) {
+            service.setAdditionalIntervalMinutes(req.getAdditionalIntervalMinutes());
+        }
+        if (req.getAdditionalIntervalPrice() != null) {
+            service.setAdditionalIntervalPrice(req.getAdditionalIntervalPrice().setScale(2, RoundingMode.HALF_UP));
+        }
+        if (req.getGstPercentage() != null) {
+            service.setGstPercentage(req.getGstPercentage().setScale(2, RoundingMode.HALF_UP));
+        }
+        if (req.getWorkerPayout() != null || req.getBasePrice() != null || req.getStartingPrice() != null) {
+            BigDecimal currentBase = service.getBasePrice() != null ? service.getBasePrice() : BigDecimal.ZERO;
+            BigDecimal payout = req.getWorkerPayout() != null
+                    ? req.getWorkerPayout().min(currentBase).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP)
+                    : (service.getWorkerPayout() != null && req.getBasePrice() == null
+                        ? service.getWorkerPayout().min(currentBase).max(BigDecimal.ZERO)
+                        : currentBase.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP));
+            service.setWorkerPayout(payout);
+            service.setPlatformCommission(currentBase.subtract(payout).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
         }
         if (req.getPricingType() != null) {
             service.setPricingType(req.getPricingType());
+        }
+        if (req.getRequireConfirmedQuote() != null) {
+            service.setRequireConfirmedQuote(req.getRequireConfirmedQuote());
+        } else if (service.getPricingType() == PricingModel.STARTING_FROM) {
+            service.setRequireConfirmedQuote(true);
         }
         if (req.getCancellationPolicy() != null) service.setCancellationPolicy(req.getCancellationPolicy());
         if (req.getBookingTypesList() != null && resolutionService != null) {
@@ -166,10 +276,37 @@ public class AdminServiceDetailManagementService {
         } else if (req.getBookingTypes() != null) {
             service.setBookingTypes(req.getBookingTypes());
         }
+        if (req.getInstantBookingEnabled() != null) service.setInstantBookingEnabled(req.getInstantBookingEnabled());
+        if (req.getScheduledBookingEnabled() != null) service.setScheduledBookingEnabled(req.getScheduledBookingEnabled());
+        if (req.getAdvanceBookingDays() != null) service.setAdvanceBookingDays(req.getAdvanceBookingDays());
+        if (req.getMinNoticeMinutes() != null) service.setMinNoticeMinutes(req.getMinNoticeMinutes());
+        if (req.getBufferDurationMinutes() != null) service.setBufferDurationMinutes(req.getBufferDurationMinutes());
+        if (req.getGenderPreference() != null) service.setGenderPreference(req.getGenderPreference());
+        if (req.getEquipmentRequirements() != null) service.setEquipmentRequirements(req.getEquipmentRequirements());
+        if (req.getRequireCompletionPhoto() != null) service.setRequireCompletionPhoto(req.getRequireCompletionPhoto());
+        if (req.getRequireStartPin() != null) service.setRequireStartPin(req.getRequireStartPin());
+        if (req.getAllPincodesEnabled() != null) service.setAllPincodesEnabled(req.getAllPincodesEnabled());
+        if (resolutionService != null && req.getIncludedTasks() != null) {
+            service.setIncludedTasksJson(resolutionService.toStringListJson(req.getIncludedTasks()));
+        }
+        if (resolutionService != null && req.getExcludedTasks() != null) {
+            service.setExcludedTasksJson(resolutionService.toStringListJson(req.getExcludedTasks()));
+        }
+        if (resolutionService != null && req.getEligibleSkills() != null) {
+            service.setEligibleSkillsJson(resolutionService.toStringListJson(req.getEligibleSkills()));
+        }
+        if (req.getStatus() != null) {
+            service.setStatus(req.getStatus());
+            if (req.getStatus() == ServiceStatus.DRAFT || req.getStatus() == ServiceStatus.ARCHIVED) {
+                service.setIsActive(false);
+            } else if (req.getStatus() == ServiceStatus.PUBLISHED && req.getIsActive() == null) {
+                service.setIsActive(true);
+            }
+        }
         if (req.getIsActive() != null) service.setIsActive(req.getIsActive());
         if (req.getIsFeatured() != null) service.setIsFeatured(req.getIsFeatured());
         if (req.getDisplayOrder() != null) service.setDisplayOrder(req.getDisplayOrder());
-        if (req.getBasePrice() != null || req.getStartingPrice() != null || req.getEstimatedMinutes() != null || req.getPricingType() != null) {
+        if (pricingChanged) {
             service.setPricingVersion((service.getPricingVersion() != null ? service.getPricingVersion() : 1) + 1);
         }
 

@@ -4,6 +4,8 @@ import com.homeease.backend.dto.CartDto.*;
 import com.homeease.backend.exception.BadRequestException;
 import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.*;
+import com.homeease.backend.model.enums.PricingModel;
+import com.homeease.backend.model.enums.ServiceStatus;
 import com.homeease.backend.repository.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,7 +75,9 @@ public class BookingCartService {
         ServiceEntity service = serviceRepository.findById(req.getServiceId())
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + req.getServiceId()));
 
-        if (Boolean.FALSE.equals(service.getIsActive())) {
+        if (Boolean.FALSE.equals(service.getIsActive())
+                || service.getStatus() == ServiceStatus.DRAFT
+                || service.getStatus() == ServiceStatus.ARCHIVED) {
             throw new BadRequestException("Service is currently unavailable.");
         }
 
@@ -126,7 +130,37 @@ public class BookingCartService {
                         .findFirst()
                         .orElse(BigDecimal.ZERO);
             }
-            unitPrice = canonicalPrice;
+            if (req.getRequestedDurationMinutes() != null) {
+                int minDur = (service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0)
+                        ? service.getMinDurationMinutes()
+                        : (service.getEstimatedMinutes() != null && service.getEstimatedMinutes() > 0 ? service.getEstimatedMinutes() : 60);
+                int maxDur = (service.getMaxDurationMinutes() != null && service.getMaxDurationMinutes() >= minDur)
+                        ? service.getMaxDurationMinutes()
+                        : Math.max(minDur, 240);
+                int reqMins = req.getRequestedDurationMinutes();
+                if (reqMins < minDur || reqMins > maxDur) {
+                    throw new BadRequestException("Requested duration (" + reqMins
+                            + " mins) must be between " + minDur + " and " + maxDur + " minutes.");
+                }
+                if (reqMins > minDur) {
+                    int extraMins = reqMins - minDur;
+                    BigDecimal intervalPrice = service.getAdditionalIntervalPrice() != null
+                            ? service.getAdditionalIntervalPrice()
+                            : BigDecimal.ZERO;
+                    int intervalMins = (service.getAdditionalIntervalMinutes() != null && service.getAdditionalIntervalMinutes() > 0)
+                            ? service.getAdditionalIntervalMinutes()
+                            : 30;
+                    if (intervalPrice.compareTo(BigDecimal.ZERO) > 0) {
+                        int intervals = (extraMins + intervalMins - 1) / intervalMins;
+                        canonicalPrice = canonicalPrice.add(intervalPrice.multiply(BigDecimal.valueOf(intervals)));
+                    } else if (service.getPricingType() == PricingModel.HOURLY && minDur > 0) {
+                        canonicalPrice = canonicalPrice.add(
+                                canonicalPrice.multiply(BigDecimal.valueOf(extraMins))
+                                        .divide(BigDecimal.valueOf(minDur), 2, RoundingMode.HALF_UP));
+                    }
+                }
+            }
+            unitPrice = canonicalPrice.setScale(2, RoundingMode.HALF_UP);
         }
 
         int addQty = (req.getQuantity() != null && req.getQuantity() > 0) ? req.getQuantity() : 1;
@@ -306,10 +340,11 @@ public class BookingCartService {
             imageUrl = item.getService().getImageUrl();
         }
 
+        ServiceEntity svc = item.getService();
         return CartItemResponse.builder()
                 .cartItemId(item.getCartItemId())
-                .serviceId(item.getService() != null ? item.getService().getServiceId() : null)
-                .serviceName(item.getService() != null ? item.getService().getName() : null)
+                .serviceId(svc != null ? svc.getServiceId() : null)
+                .serviceName(svc != null ? svc.getName() : null)
                 .durationId(item.getDuration() != null ? item.getDuration().getDurationId() : null)
                 .durationLabel(item.getDuration() != null ? item.getDuration().getLabel() : null)
                 .durationMinutes(item.getDuration() != null ? item.getDuration().getMinutes() : null)
@@ -323,6 +358,12 @@ public class BookingCartService {
                 .itemTotal(itemTotal)
                 .imageUrl(imageUrl)
                 .notes(item.getNotes())
+                .pricingVersion(svc != null ? svc.getPricingVersion() : null)
+                .pricingType(svc != null && svc.getPricingType() != null ? svc.getPricingType().name() : null)
+                .requireConfirmedQuote(svc != null ? svc.getRequireConfirmedQuote() : null)
+                .gstPercentage(svc != null ? svc.getGstPercentage() : null)
+                .workerPayout(svc != null ? svc.getWorkerPayout() : null)
+                .minDurationMinutes(svc != null ? svc.getMinDurationMinutes() : null)
                 .build();
     }
 }

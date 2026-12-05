@@ -696,7 +696,7 @@ public class WorkerAvailabilityService {
                     }
                 }
             }
-            for (Worker w : workerRepository.findAll()) {
+            for (Worker w : workerRepository.findVerifiedActiveWorkersForService(effectiveServiceId, Instant.now())) {
                 if (w != null && w.getWorkerId() != null && !matched.containsKey(w.getWorkerId())
                         && Boolean.TRUE.equals(w.getIsVerified())
                         && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), effectiveServiceId)) {
@@ -704,7 +704,7 @@ public class WorkerAvailabilityService {
                 }
             }
         } else if (subServiceId == null) {
-            for (Worker w : workerRepository.findAll()) {
+            for (Worker w : workerRepository.findByIsVerifiedTrue()) {
                 if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())) {
                     matched.putIfAbsent(w.getWorkerId(), w);
                 }

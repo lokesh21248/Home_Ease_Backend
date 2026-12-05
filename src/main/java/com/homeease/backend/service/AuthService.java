@@ -351,18 +351,36 @@ public class AuthService {
 
         user = userRepository.save(user);
 
-        // If registered as WORKER, initialize base Worker profile if missing
+        // If registered as WORKER, initialize or sync base Worker profile fields
         if (user.getRole() == UserRole.WORKER) {
             final User finalUser = user;
-            workerRepository.findByUser_UserId(user.getUserId()).orElseGet(() -> {
-                Worker w = Worker.builder()
-                        .user(finalUser)
-                        .isVerified(false)
-                        .isOnline(false)
-                        .kycStatus("NOT_UPLOADED")
-                        .build();
-                return workerRepository.save(w);
-            });
+            Worker worker = workerRepository.findByUser_UserId(user.getUserId()).orElseGet(() ->
+                    Worker.builder()
+                            .user(finalUser)
+                            .isVerified(false)
+                            .isOnline(false)
+                            .kycStatus("NOT_UPLOADED")
+                            .build());
+            boolean dirty = worker.getWorkerId() == null;
+            if (request.getGender() != null && !request.getGender().isBlank()) {
+                worker.setGender(request.getGender().trim());
+                dirty = true;
+            }
+            if (request.getDob() != null) {
+                worker.setDob(request.getDob());
+                dirty = true;
+            }
+            if (request.getAddress() != null && !request.getAddress().isBlank()) {
+                worker.setAddress(request.getAddress().trim());
+                dirty = true;
+            }
+            if (request.getExperienceYears() != null) {
+                worker.setExperienceYears(request.getExperienceYears());
+                dirty = true;
+            }
+            if (dirty) {
+                workerRepository.save(worker);
+            }
         }
 
         return user;

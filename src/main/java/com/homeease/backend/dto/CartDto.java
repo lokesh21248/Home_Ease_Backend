@@ -32,6 +32,9 @@ public class CartDto {
         @Builder.Default
         private Integer quantity = 1;
 
+        @Min(value = 1, message = "Requested duration must be at least 1 minute")
+        private Integer requestedDurationMinutes;
+
         private String notes;
     }
 
@@ -69,6 +72,12 @@ public class CartDto {
         private BigDecimal itemTotal;
         private String imageUrl;
         private String notes;
+        private Integer pricingVersion;
+        private String pricingType;
+        private Boolean requireConfirmedQuote;
+        private BigDecimal gstPercentage;
+        private BigDecimal workerPayout;
+        private Integer minDurationMinutes;
     }
 
     @Getter
@@ -140,6 +149,8 @@ public class CartDto {
 
         private String idempotencyKey;
         private Integer expectedPricingVersion;
+        private Integer requestedDurationMinutes;
+        private java.util.Map<UUID, Integer> servicePricingVersions;
         private Boolean quoteConfirmed;
         private BigDecimal confirmedQuoteAmount;
     }

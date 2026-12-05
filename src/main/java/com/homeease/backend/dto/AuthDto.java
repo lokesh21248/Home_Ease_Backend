@@ -56,6 +56,10 @@ public class AuthDto {
         private String phoneNumber;
         private String email;
         private UserRole role; // CUSTOMER or WORKER
+        private String gender;
+        private java.time.LocalDate dob;
+        private String address;
+        private Integer experienceYears;
     }
 
     @Getter
