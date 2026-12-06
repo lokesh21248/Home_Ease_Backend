@@ -51,11 +51,12 @@ spring:
       # (An empty spring.data.redis.url is rejected by Spring Boot, so it is not declared here.)
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      username: ${REDIS_USERNAME:}
       password: ${REDIS_PASSWORD:}
       timeout: ${REDIS_COMMAND_TIMEOUT:2000ms}
       connect-timeout: ${REDIS_CONNECT_TIMEOUT:5000ms}
       ssl:
-        enabled: ${REDIS_SSL_ENABLED:false}
+        enabled: ${SPRING_DATA_REDIS_SSL_ENABLED:${REDIS_SSL_ENABLED:false}}
 
   servlet:
     multipart:

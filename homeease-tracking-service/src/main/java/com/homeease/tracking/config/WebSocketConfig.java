@@ -29,12 +29,14 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
+        // Pure WebSockets for Mobile Apps (React Native / Android / iOS native WebSocket)
+        registry.addEndpoint("/ws", "/ws/websocket")
+                .setAllowedOriginPatterns("*");
+
+        // SockJS fallback for Web Browsers
         registry.addEndpoint("/ws")
                 .setAllowedOriginPatterns("*")
                 .withSockJS();
-
-        registry.addEndpoint("/ws")
-                .setAllowedOriginPatterns("*");
     }
 
     @Override

@@ -154,6 +154,45 @@ class AuthServiceOtpTest {
     }
 
     @SuppressWarnings("unchecked")
+    @Test
+    void dev_profile_supports_comma_separated_allowlisted_phones_for_two_device_testing() {
+        RedisTemplate<String, String> redis = mock(RedisTemplate.class);
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+
+        WorkerRepository workerRepo = mock(WorkerRepository.class);
+        when(workerRepo.findByUser_UserId(any())).thenReturn(Optional.empty());
+        UserRepository users = mock(UserRepository.class);
+        User workerUser = User.builder()
+                .userId(UUID.randomUUID())
+                .fullName("Dev Worker")
+                .phoneNumber("+919876543210")
+                .role(UserRole.WORKER)
+                .build();
+        User customerUser = User.builder()
+                .userId(UUID.randomUUID())
+                .fullName("Dev Customer")
+                .phoneNumber("+919876543211")
+                .role(UserRole.CUSTOMER)
+                .build();
+        when(users.findByPhoneNumber("+919876543210")).thenReturn(Optional.of(workerUser));
+        when(users.findByPhoneNumber("+919876543211")).thenReturn(Optional.of(customerUser));
+
+        MockEnvironment env = new MockEnvironment();
+        env.setActiveProfiles("dev");
+        env.setProperty("homeease.auth.test-otp-phone", "9876543210, 9876543211");
+        AuthService svc = new AuthService(users, workerRepo, new JwtService(new ObjectMapper(), TEST_SECRET),
+                redis, env, mock(HttpClient.class));
+
+        assertThat(svc.sendOtp(SendOtpRequest.builder().phoneNumber("9876543210").build()).getStatus()).isEqualTo("SUCCESS");
+        assertThat(svc.sendOtp(SendOtpRequest.builder().phoneNumber("9876543211").build()).getStatus()).isEqualTo("SUCCESS");
+        assertThat(svc.verifyOtp(VerifyOtpRequest.builder().phoneNumber("9876543211").otpCode("123456").build()).getUserId())
+                .isEqualTo(customerUser.getUserId().toString());
+        assertThatThrownBy(() -> svc.verifyOtp(VerifyOtpRequest.builder().phoneNumber("9876543299").otpCode("123456").build()))
+                .isInstanceOf(AuthService.OtpApiException.class);
+    }
+
+    @SuppressWarnings("unchecked")
     private HttpClient provider(int status, String body) throws Exception {
         HttpClient http = mock(HttpClient.class);
         HttpResponse<String> response = mock(HttpResponse.class);

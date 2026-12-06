@@ -109,8 +109,17 @@ public class AuthService {
                 || !"123456".equals(code)) {
             return false;
         }
-        String configuredPhone = environment.getProperty("homeease.auth.test-otp-phone", "");
-        return !configuredPhone.isBlank() && phone.equals(normalizePhone(configuredPhone));
+        String configuredPhones = environment.getProperty("homeease.auth.test-otp-phone", "");
+        if (configuredPhones.isBlank()) {
+            return false;
+        }
+        for (String candidate : configuredPhones.split(",")) {
+            String trimmed = candidate.trim();
+            if (!trimmed.isEmpty() && phone.equals(normalizePhone(trimmed))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String otpPhone(String raw) {

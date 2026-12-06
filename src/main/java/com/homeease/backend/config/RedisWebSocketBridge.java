@@ -73,6 +73,7 @@ public class RedisWebSocketBridge {
     public RedisMessageListenerContainer redisMessageListenerContainer(RedisConnectionFactory connectionFactory) {
         RedisMessageListenerContainer container = new RedisMessageListenerContainer();
         container.setConnectionFactory(connectionFactory);
+        container.setRecoveryInterval(2000L);
 
         MessageListener listener = (Message message, byte[] pattern) ->
                 relay(new String(message.getBody(), StandardCharsets.UTF_8));

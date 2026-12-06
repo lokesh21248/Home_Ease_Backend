@@ -43,6 +43,9 @@ public class RedisConfig {
     @Value("${spring.data.redis.port:6379}")
     private int redisPort;
 
+    @Value("${spring.data.redis.username:${REDIS_USERNAME:}}")
+    private String redisUsername;
+
     @Value("${spring.data.redis.password:}")
     private String redisPassword;
 
@@ -130,7 +133,8 @@ public class RedisConfig {
             return parseUrl(redisUrl);
         }
         boolean ssl = sslEnabled || (redisHost != null && (redisHost.contains("upstash.io") || redisPort == 6380));
-        return new RedisTarget(redisHost, redisPort, null,
+        String effectiveUser = (redisUsername == null || redisUsername.isBlank()) ? null : redisUsername.trim();
+        return new RedisTarget(redisHost, redisPort, effectiveUser,
                 redisPassword == null || redisPassword.isBlank() ? null : redisPassword, 0, ssl);
     }
 
@@ -157,12 +161,24 @@ public class RedisConfig {
         poolConfig.setTestWhileIdle(true);
         poolConfig.setTimeBetweenEvictionRuns(Duration.ofSeconds(30));
 
-        // Lettuce client options: auto-reconnect + fast failure on timeout
+        // Lettuce client options: TCP keep-alive for Upstash TLS + auto-reconnect + fast failure on timeout
+        SocketOptions.KeepAliveOptions keepAlive = SocketOptions.KeepAliveOptions.builder()
+                .enable()
+                .idle(Duration.ofSeconds(30))
+                .interval(Duration.ofSeconds(10))
+                .count(3)
+                .build();
+        SocketOptions socketOptions = SocketOptions.builder()
+                .connectTimeout(connectTimeout)
+                .keepAlive(keepAlive)
+                .tcpNoDelay(true)
+                .build();
         ClientOptions clientOptions = ClientOptions.builder()
                 .autoReconnect(true)
+                .pingBeforeActivateConnection(true)
                 .disconnectedBehavior(ClientOptions.DisconnectedBehavior.REJECT_COMMANDS)
                 .timeoutOptions(TimeoutOptions.enabled(commandTimeout))
-                .socketOptions(SocketOptions.builder().connectTimeout(connectTimeout).build())
+                .socketOptions(socketOptions)
                 .build();
 
         LettucePoolingClientConfiguration.LettucePoolingClientConfigurationBuilder clientConfigBuilder =
