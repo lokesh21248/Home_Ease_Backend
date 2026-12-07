@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homeease.backend.dto.AdminServiceManagementDto.*;
 import com.homeease.backend.dto.ServiceDetailDto.*;
+import com.homeease.backend.exception.BadRequestException;
 import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.*;
 import com.homeease.backend.model.enums.GenderPreference;
@@ -19,9 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
-import java.util.Collections;
-import java.util.List;
-import java.util.UUID;
+import java.util.*;
 
 @Service
 @Transactional
@@ -338,60 +337,219 @@ public class AdminServiceDetailManagementService {
 
     // --- Durations ---
 
+    @Transactional(readOnly = true)
+    public List<DurationDto> getDurationsForAdmin(UUID serviceId) {
+        if (!serviceRepository.existsById(serviceId)) {
+            throw new ResourceNotFoundException("Service not found: " + serviceId);
+        }
+        return durationRepository.findByService_ServiceIdOrderByDisplayOrderAscMinutesAsc(serviceId)
+                .stream()
+                .map(this::toDurationDto)
+                .toList();
+    }
+
     public DurationDto addDuration(UUID serviceId, CreateDurationRequest req) {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        validateDurationOptionInputs(service, req.getMinutes(), req.getPrice(), req.getOriginalPrice(), req.getWorkerPayout(), null);
 
+        boolean makeDefault = Boolean.TRUE.equals(req.getIsDefault());
+        List<ServiceDuration> existing = durationRepository.findByService_ServiceIdOrderByDisplayOrderAscMinutesAsc(serviceId);
+        if (makeDefault) {
+            for (ServiceDuration item : existing) {
+                if (Boolean.TRUE.equals(item.getIsDefault())) {
+                    item.setIsDefault(false);
+                    durationRepository.save(item);
+                }
+            }
+        } else if (existing.isEmpty() && (req.getIsActive() == null || Boolean.TRUE.equals(req.getIsActive()))) {
+            makeDefault = true;
+        }
+
+        BigDecimal payout = resolveOptionPayout(service, req.getPrice(), req.getWorkerPayout());
         ServiceDuration d = ServiceDuration.builder()
                 .service(service)
                 .minutes(req.getMinutes())
-                .label(req.getLabel() != null ? req.getLabel() : (req.getMinutes() + " Mins"))
-                .price(req.getPrice())
-                .originalPrice(req.getOriginalPrice())
-                .isPopular(req.getIsPopular() != null ? req.getIsPopular() : false)
+                .label(req.getLabel() != null && !req.getLabel().isBlank()
+                        ? req.getLabel().trim()
+                        : ServiceDefaultResolutionService.formatReadableDurationLabel(req.getMinutes()))
+                .price(req.getPrice().setScale(2, RoundingMode.HALF_UP))
+                .originalPrice(req.getOriginalPrice() != null ? req.getOriginalPrice().setScale(2, RoundingMode.HALF_UP) : null)
+                .workerPayout(payout)
+                .isDefault(makeDefault)
+                .pricingMode(req.getPricingMode() != null && !req.getPricingMode().isBlank() ? req.getPricingMode().trim().toUpperCase() : "MANUAL")
+                .isPopular(req.getIsPopular() != null ? req.getIsPopular() : makeDefault)
                 .isActive(req.getIsActive() != null ? req.getIsActive() : true)
-                .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : 0)
+                .displayOrder(req.getDisplayOrder() != null ? req.getDisplayOrder() : existing.size())
                 .build();
         d = durationRepository.save(d);
+        if (makeDefault) {
+            service.setDefaultDurationMinutes(d.getMinutes());
+        }
         bumpPricingAndSync(service, "SERVICE_PRICING_UPDATED");
 
-        return DurationDto.builder()
-                .durationId(d.getDurationId())
-                .minutes(d.getMinutes())
-                .label(d.getLabel())
-                .price(d.getPrice())
-                .originalPrice(d.getOriginalPrice())
-                .isPopular(d.getIsPopular())
-                .active(d.getIsActive())
-                .displayOrder(d.getDisplayOrder())
-                .build();
+        return toDurationDto(d);
     }
 
     public DurationDto updateDuration(UUID durationId, CreateDurationRequest req) {
         ServiceDuration d = durationRepository.findById(durationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Duration not found: " + durationId));
+        ServiceEntity service = d.getService();
+
+        Integer nextMinutes = req.getMinutes() != null ? req.getMinutes() : d.getMinutes();
+        BigDecimal nextPrice = req.getPrice() != null ? req.getPrice() : d.getPrice();
+        BigDecimal nextOriginal = req.getOriginalPrice() != null ? req.getOriginalPrice() : d.getOriginalPrice();
+        BigDecimal nextPayout = req.getWorkerPayout() != null ? req.getWorkerPayout() : d.getWorkerPayout();
+        validateDurationOptionInputs(service, nextMinutes, nextPrice, nextOriginal, nextPayout, durationId);
 
         if (req.getMinutes() != null) d.setMinutes(req.getMinutes());
-        if (req.getLabel() != null) d.setLabel(req.getLabel());
-        if (req.getPrice() != null) d.setPrice(req.getPrice());
-        if (req.getOriginalPrice() != null) d.setOriginalPrice(req.getOriginalPrice());
+        if (req.getLabel() != null && !req.getLabel().isBlank()) {
+            d.setLabel(req.getLabel().trim());
+        } else if (req.getMinutes() != null) {
+            d.setLabel(ServiceDefaultResolutionService.formatReadableDurationLabel(req.getMinutes()));
+        }
+        if (req.getPrice() != null) d.setPrice(req.getPrice().setScale(2, RoundingMode.HALF_UP));
+        if (req.getOriginalPrice() != null) d.setOriginalPrice(req.getOriginalPrice().setScale(2, RoundingMode.HALF_UP));
+        if (req.getWorkerPayout() != null) d.setWorkerPayout(resolveOptionPayout(service, nextPrice, req.getWorkerPayout()));
+        if (req.getPricingMode() != null && !req.getPricingMode().isBlank()) d.setPricingMode(req.getPricingMode().trim().toUpperCase());
         if (req.getIsPopular() != null) d.setIsPopular(req.getIsPopular());
         if (req.getIsActive() != null) d.setIsActive(req.getIsActive());
         if (req.getDisplayOrder() != null) d.setDisplayOrder(req.getDisplayOrder());
 
-        d = durationRepository.save(d);
-        bumpPricingAndSync(d.getService(), "SERVICE_PRICING_UPDATED");
+        if (Boolean.TRUE.equals(req.getIsDefault())) {
+            if (Boolean.FALSE.equals(d.getIsActive())) {
+                throw new BadRequestException("Default duration option must be active.");
+            }
+            for (ServiceDuration other : durationRepository.findByService_ServiceIdOrderByDisplayOrderAscMinutesAsc(service.getServiceId())) {
+                if (!other.getDurationId().equals(durationId) && Boolean.TRUE.equals(other.getIsDefault())) {
+                    other.setIsDefault(false);
+                    durationRepository.save(other);
+                }
+            }
+            d.setIsDefault(true);
+            service.setDefaultDurationMinutes(d.getMinutes());
+        } else if (Boolean.FALSE.equals(req.getIsDefault())) {
+            d.setIsDefault(false);
+        }
 
-        return DurationDto.builder()
-                .durationId(d.getDurationId())
-                .minutes(d.getMinutes())
-                .label(d.getLabel())
-                .price(d.getPrice())
-                .originalPrice(d.getOriginalPrice())
-                .isPopular(d.getIsPopular())
-                .active(d.getIsActive())
-                .displayOrder(d.getDisplayOrder())
-                .build();
+        d = durationRepository.save(d);
+        ensureSingleActiveDefault(service);
+        bumpPricingAndSync(service, "SERVICE_PRICING_UPDATED");
+
+        return toDurationDto(d);
+    }
+
+    public List<DurationDto> saveDurationsBulk(UUID serviceId, BulkDurationOptionsRequest req) {
+        ServiceEntity service = serviceRepository.findById(serviceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+
+        if (req.getPricingType() != null) {
+            service.setPricingType(req.getPricingType());
+        }
+        if (req.getDurationUnit() != null && !req.getDurationUnit().isBlank()) {
+            String unit = req.getDurationUnit().trim().toUpperCase();
+            if (!"MINUTES".equals(unit) && !"HOURS".equals(unit)) {
+                throw new BadRequestException("durationUnit must be MINUTES or HOURS.");
+            }
+            service.setDurationUnit(unit);
+        }
+        if (req.getMinDurationMinutes() != null) {
+            if (req.getMinDurationMinutes() < 1) {
+                throw new BadRequestException("minDurationMinutes must be positive.");
+            }
+            service.setMinDurationMinutes(req.getMinDurationMinutes());
+        }
+        if (req.getMaxDurationMinutes() != null) {
+            int effectiveMin = service.getMinDurationMinutes() != null ? service.getMinDurationMinutes() : 15;
+            if (req.getMaxDurationMinutes() < effectiveMin) {
+                throw new BadRequestException("maxDurationMinutes cannot be less than minDurationMinutes.");
+            }
+            service.setMaxDurationMinutes(req.getMaxDurationMinutes());
+        }
+        if (req.getDurationIntervalMinutes() != null) {
+            if (req.getDurationIntervalMinutes() < 5) {
+                throw new BadRequestException("durationIntervalMinutes must be at least 5 minutes.");
+            }
+            service.setDurationIntervalMinutes(req.getDurationIntervalMinutes());
+        }
+        if (req.getDefaultDurationMinutes() != null && req.getDefaultDurationMinutes() > 0) {
+            service.setDefaultDurationMinutes(req.getDefaultDurationMinutes());
+        }
+        if (req.getBasePrice() != null) {
+            service.setBasePrice(req.getBasePrice().setScale(2, RoundingMode.HALF_UP));
+        }
+        if (req.getHourlyPrice() != null) {
+            service.setHourlyPrice(req.getHourlyPrice().setScale(2, RoundingMode.HALF_UP));
+        }
+        if (req.getAdditionalIntervalMinutes() != null && req.getAdditionalIntervalMinutes() > 0) {
+            service.setAdditionalIntervalMinutes(req.getAdditionalIntervalMinutes());
+        }
+        if (req.getAdditionalIntervalPrice() != null) {
+            service.setAdditionalIntervalPrice(req.getAdditionalIntervalPrice().setScale(2, RoundingMode.HALF_UP));
+        }
+        if (req.getWorkerPayout() != null) {
+            service.setWorkerPayout(req.getWorkerPayout().setScale(2, RoundingMode.HALF_UP));
+        }
+        if (req.getAllowAdditionalTime() != null) {
+            service.setAllowAdditionalTime(req.getAllowAdditionalTime());
+        }
+        if (req.getMaxExtensionMinutes() != null) {
+            if (req.getMaxExtensionMinutes() < 0) {
+                throw new BadRequestException("maxExtensionMinutes cannot be negative.");
+            }
+            service.setMaxExtensionMinutes(req.getMaxExtensionMinutes());
+        }
+        if (req.getWorkerBufferMinutes() != null) {
+            if (req.getWorkerBufferMinutes() < 0) {
+                throw new BadRequestException("workerBufferMinutes cannot be negative.");
+            }
+            service.setBufferDurationMinutes(req.getWorkerBufferMinutes());
+        }
+        service = serviceRepository.save(service);
+
+        List<DurationOptionPayload> payloads = Boolean.TRUE.equals(req.getAutoGenerate())
+                ? generateAutoDurationPayloads(
+                        service,
+                        req.getMinDurationMinutes(),
+                        req.getMaxDurationMinutes(),
+                        req.getDurationIntervalMinutes(),
+                        req.getDefaultDurationMinutes())
+                : (req.getOptions() != null ? req.getOptions() : Collections.emptyList());
+
+        List<DurationDto> saved = replaceServiceDurationsInternal(service, payloads);
+        bumpPricingAndSync(service, "SERVICE_PRICING_UPDATED");
+        return saved;
+    }
+
+    public List<DurationDto> reorderDurations(UUID serviceId, ReorderDurationsRequest req) {
+        ServiceEntity service = serviceRepository.findById(serviceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
+        List<ServiceDuration> existing = durationRepository.findByService_ServiceIdOrderByDisplayOrderAscMinutesAsc(serviceId);
+        Map<UUID, ServiceDuration> byId = new LinkedHashMap<>();
+        for (ServiceDuration d : existing) {
+            byId.put(d.getDurationId(), d);
+        }
+        int order = 0;
+        Set<UUID> seen = new HashSet<>();
+        if (req.getDurationIds() != null) {
+            for (UUID id : req.getDurationIds()) {
+                ServiceDuration d = byId.get(id);
+                if (d == null) {
+                    throw new BadRequestException("Duration " + id + " does not belong to service " + serviceId);
+                }
+                d.setDisplayOrder(order++);
+                seen.add(id);
+                durationRepository.save(d);
+            }
+        }
+        for (ServiceDuration d : existing) {
+            if (!seen.contains(d.getDurationId())) {
+                d.setDisplayOrder(order++);
+                durationRepository.save(d);
+            }
+        }
+        bumpPricingAndSync(service, "SERVICE_PRICING_UPDATED");
+        return getDurationsForAdmin(serviceId);
     }
 
     public void deleteDuration(UUID durationId) {
@@ -399,7 +557,223 @@ public class AdminServiceDetailManagementService {
                 .orElseThrow(() -> new ResourceNotFoundException("Duration not found: " + durationId));
         ServiceEntity svc = d.getService();
         durationRepository.deleteById(durationId);
+        durationRepository.flush();
+        ensureSingleActiveDefault(svc);
         bumpPricingAndSync(svc, "SERVICE_PRICING_UPDATED");
+    }
+
+    public List<DurationDto> replaceServiceDurationsInternal(ServiceEntity service, List<DurationOptionPayload> payloads) {
+        UUID serviceId = service.getServiceId();
+        if (payloads == null || payloads.isEmpty()) {
+            durationRepository.deleteByService_ServiceId(serviceId);
+            durationRepository.flush();
+            return Collections.emptyList();
+        }
+
+        Set<Integer> seenMinutes = new HashSet<>();
+        int defaultCount = 0;
+        int minBound = (service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0)
+                ? service.getMinDurationMinutes() : 15;
+        int maxBound = (service.getMaxDurationMinutes() != null && service.getMaxDurationMinutes() >= minBound)
+                ? service.getMaxDurationMinutes() : Math.max(minBound, 240);
+
+        for (DurationOptionPayload p : payloads) {
+            if (p.getMinutes() == null || p.getMinutes() < 1) {
+                throw new BadRequestException("Duration minutes must be a positive integer.");
+            }
+            if (!seenMinutes.add(p.getMinutes())) {
+                throw new BadRequestException("Duplicate duration option detected: " + p.getMinutes() + " minutes.");
+            }
+            if (p.getMinutes() < minBound || p.getMinutes() > maxBound) {
+                throw new BadRequestException("Duration option " + p.getMinutes()
+                        + " minutes must be within service min (" + minBound + ") and max (" + maxBound + ") minutes.");
+            }
+            if (p.getPrice() == null || p.getPrice().compareTo(BigDecimal.ZERO) <= 0) {
+                throw new BadRequestException("Price for " + p.getMinutes() + " minutes must be strictly positive.");
+            }
+            if (p.getOriginalPrice() != null && p.getOriginalPrice().compareTo(p.getPrice()) < 0) {
+                throw new BadRequestException("MRP/originalPrice for " + p.getMinutes() + " minutes cannot be below selling price.");
+            }
+            if (p.getWorkerPayout() != null && p.getWorkerPayout().compareTo(p.getPrice()) > 0) {
+                throw new BadRequestException("Worker payout for " + p.getMinutes() + " minutes cannot exceed option price.");
+            }
+            boolean isActive = p.getActive() != null ? p.getActive() : (p.getIsActive() == null || p.getIsActive());
+            if (Boolean.TRUE.equals(p.getIsDefault())) {
+                if (!isActive) {
+                    throw new BadRequestException("Default duration option (" + p.getMinutes() + " mins) cannot be disabled.");
+                }
+                defaultCount++;
+            }
+        }
+        if (defaultCount > 1) {
+            throw new BadRequestException("Only one duration option can be marked as default.");
+        }
+
+        // Preserve durationIds for matched minutes when existing bookings/cart items reference them
+        List<ServiceDuration> existing = durationRepository.findByService_ServiceIdOrderByDisplayOrderAscMinutesAsc(serviceId);
+        Map<Integer, ServiceDuration> byMinutes = new LinkedHashMap<>();
+        for (ServiceDuration ex : existing) {
+            byMinutes.put(ex.getMinutes(), ex);
+        }
+        Set<Integer> keepMinutes = seenMinutes;
+        for (ServiceDuration ex : existing) {
+            if (!keepMinutes.contains(ex.getMinutes())) {
+                durationRepository.delete(ex);
+            }
+        }
+        durationRepository.flush();
+
+        boolean autoAssignDefault = defaultCount == 0;
+        List<ServiceDuration> savedList = new ArrayList<>();
+        int idx = 0;
+        for (DurationOptionPayload p : payloads) {
+            boolean isActive = p.getActive() != null ? p.getActive() : (p.getIsActive() == null || p.getIsActive());
+            boolean isDef = Boolean.TRUE.equals(p.getIsDefault()) || (autoAssignDefault && isActive && savedList.stream().noneMatch(s -> Boolean.TRUE.equals(s.getIsDefault())));
+            if (autoAssignDefault && isActive && service.getDefaultDurationMinutes() != null && p.getMinutes().equals(service.getDefaultDurationMinutes())) {
+                // Prefer matching service.defaultDurationMinutes
+                for (ServiceDuration prev : savedList) prev.setIsDefault(false);
+                isDef = true;
+            }
+            ServiceDuration entity = byMinutes.getOrDefault(p.getMinutes(), ServiceDuration.builder().service(service).build());
+            entity.setService(service);
+            entity.setMinutes(p.getMinutes());
+            entity.setLabel(p.getLabel() != null && !p.getLabel().isBlank()
+                    ? p.getLabel().trim()
+                    : ServiceDefaultResolutionService.formatReadableDurationLabel(p.getMinutes()));
+            entity.setPrice(p.getPrice().setScale(2, RoundingMode.HALF_UP));
+            entity.setOriginalPrice(p.getOriginalPrice() != null ? p.getOriginalPrice().setScale(2, RoundingMode.HALF_UP) : null);
+            entity.setWorkerPayout(resolveOptionPayout(service, p.getPrice(), p.getWorkerPayout()));
+            entity.setIsDefault(isDef);
+            entity.setIsPopular(Boolean.TRUE.equals(p.getIsPopular()));
+            entity.setIsActive(isActive);
+            entity.setDisplayOrder(p.getDisplayOrder() != null ? p.getDisplayOrder() : idx);
+            entity.setPricingMode(p.getPricingMode() != null && !p.getPricingMode().isBlank() ? p.getPricingMode().trim().toUpperCase() : "MANUAL");
+            savedList.add(durationRepository.save(entity));
+            idx++;
+        }
+
+        ensureSingleActiveDefault(service);
+        return getDurationsForAdmin(serviceId);
+    }
+
+    public List<DurationOptionPayload> generateAutoDurationPayloads(
+            ServiceEntity service,
+            Integer minOverride,
+            Integer maxOverride,
+            Integer intervalOverride,
+            Integer defaultOverride) {
+        int minDur = (minOverride != null && minOverride > 0) ? minOverride : (service.getMinDurationMinutes() != null ? service.getMinDurationMinutes() : 60);
+        int maxDur = (maxOverride != null && maxOverride >= minDur) ? maxOverride : Math.max(minDur, service.getMaxDurationMinutes() != null ? service.getMaxDurationMinutes() : minDur);
+        int step = (intervalOverride != null && intervalOverride >= 5) ? intervalOverride : (service.getDurationIntervalMinutes() != null && service.getDurationIntervalMinutes() >= 5 ? service.getDurationIntervalMinutes() : 30);
+        int defDur = (defaultOverride != null && defaultOverride > 0) ? defaultOverride : (service.getDefaultDurationMinutes() != null ? service.getDefaultDurationMinutes() : minDur);
+
+        List<DurationOptionPayload> generated = new ArrayList<>();
+        int order = 0;
+        for (int m = minDur; m <= maxDur && generated.size() < 24; m += step) {
+            BigDecimal calcPrice = resolutionService != null
+                    ? resolutionService.calculatePriceForMinutes(service, m)
+                    : (service.getBasePrice() != null ? service.getBasePrice() : BigDecimal.ZERO);
+            BigDecimal calcPayout = resolveOptionPayout(service, calcPrice, null);
+            generated.add(DurationOptionPayload.builder()
+                    .minutes(m)
+                    .label(ServiceDefaultResolutionService.formatReadableDurationLabel(m))
+                    .price(calcPrice)
+                    .workerPayout(calcPayout)
+                    .isDefault(m == defDur)
+                    .isPopular(m == defDur)
+                    .active(true)
+                    .displayOrder(order++)
+                    .pricingMode("AUTO")
+                    .build());
+        }
+        if (generated.stream().noneMatch(o -> Boolean.TRUE.equals(o.getIsDefault())) && !generated.isEmpty()) {
+            generated.get(0).setIsDefault(true);
+            generated.get(0).setIsPopular(true);
+        }
+        return generated;
+    }
+
+    private void validateDurationOptionInputs(
+            ServiceEntity service,
+            Integer minutes,
+            BigDecimal price,
+            BigDecimal originalPrice,
+            BigDecimal workerPayout,
+            UUID excludeDurationId) {
+        if (minutes == null || minutes < 1) {
+            throw new BadRequestException("Duration minutes must be a positive integer.");
+        }
+        int minBound = service.getMinDurationMinutes() != null ? service.getMinDurationMinutes() : 15;
+        int maxBound = service.getMaxDurationMinutes() != null ? Math.max(minBound, service.getMaxDurationMinutes()) : Math.max(minBound, 240);
+        if (minutes < minBound || minutes > maxBound) {
+            throw new BadRequestException("Duration (" + minutes + " mins) must be within [" + minBound + ", " + maxBound + "] minutes.");
+        }
+        if (price == null || price.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new BadRequestException("Duration price must be greater than zero.");
+        }
+        if (originalPrice != null && originalPrice.compareTo(price) < 0) {
+            throw new BadRequestException("Original price/MRP cannot be less than option price.");
+        }
+        if (workerPayout != null && workerPayout.compareTo(price) > 0) {
+            throw new BadRequestException("Worker payout cannot exceed duration option price.");
+        }
+        durationRepository.findByService_ServiceIdAndMinutes(service.getServiceId(), minutes)
+                .ifPresent(dup -> {
+                    if (excludeDurationId == null || !dup.getDurationId().equals(excludeDurationId)) {
+                        throw new BadRequestException("Duplicate duration option: " + minutes + " minutes already exists.");
+                    }
+                });
+    }
+
+    private BigDecimal resolveOptionPayout(ServiceEntity service, BigDecimal optionPrice, BigDecimal explicitPayout) {
+        BigDecimal safePrice = optionPrice != null ? optionPrice.setScale(2, RoundingMode.HALF_UP) : BigDecimal.ZERO;
+        if (explicitPayout != null && explicitPayout.compareTo(BigDecimal.ZERO) >= 0) {
+            return explicitPayout.min(safePrice).setScale(2, RoundingMode.HALF_UP);
+        }
+        BigDecimal svcBase = service.getBasePrice() != null ? service.getBasePrice() : BigDecimal.ZERO;
+        BigDecimal svcPayout = service.getWorkerPayout();
+        if (svcBase.compareTo(BigDecimal.ZERO) > 0 && svcPayout != null && svcPayout.compareTo(BigDecimal.ZERO) >= 0) {
+            return safePrice.multiply(svcPayout).divide(svcBase, 2, RoundingMode.HALF_UP).min(safePrice);
+        }
+        return safePrice.multiply(new BigDecimal("0.80")).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private void ensureSingleActiveDefault(ServiceEntity service) {
+        if (service == null || service.getServiceId() == null) return;
+        List<ServiceDuration> active = durationRepository.findByService_ServiceIdAndIsActiveTrueOrderByDisplayOrderAscMinutesAsc(service.getServiceId());
+        if (active.isEmpty()) return;
+        List<ServiceDuration> defaults = active.stream().filter(d -> Boolean.TRUE.equals(d.getIsDefault())).toList();
+        if (defaults.isEmpty()) {
+            ServiceDuration chosen = active.get(0);
+            chosen.setIsDefault(true);
+            durationRepository.save(chosen);
+            service.setDefaultDurationMinutes(chosen.getMinutes());
+        } else if (defaults.size() > 1) {
+            for (int i = 1; i < defaults.size(); i++) {
+                defaults.get(i).setIsDefault(false);
+                durationRepository.save(defaults.get(i));
+            }
+            service.setDefaultDurationMinutes(defaults.get(0).getMinutes());
+        } else {
+            service.setDefaultDurationMinutes(defaults.get(0).getMinutes());
+        }
+    }
+
+    private DurationDto toDurationDto(ServiceDuration d) {
+        return DurationDto.builder()
+                .durationId(d.getDurationId())
+                .minutes(d.getMinutes())
+                .label(d.getLabel() != null ? d.getLabel()
+                        : ServiceDefaultResolutionService.formatReadableDurationLabel(d.getMinutes()))
+                .price(d.getPrice())
+                .originalPrice(d.getOriginalPrice())
+                .workerPayout(d.getWorkerPayout())
+                .isDefault(Boolean.TRUE.equals(d.getIsDefault()))
+                .pricingMode(d.getPricingMode() != null ? d.getPricingMode() : "AUTO")
+                .isPopular(Boolean.TRUE.equals(d.getIsPopular()))
+                .active(Boolean.TRUE.equals(d.getIsActive()))
+                .displayOrder(d.getDisplayOrder() != null ? d.getDisplayOrder() : 0)
+                .build();
     }
 
     // --- Packages ---

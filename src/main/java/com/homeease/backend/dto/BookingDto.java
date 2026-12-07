@@ -251,6 +251,7 @@ public class BookingDto {
         private Boolean available;
         private String period; // "MORNING", "AFTERNOON", "EVENING"
         private Integer availableWorkersCount;
+        private Integer durationMinutes;
         private String reason; // Optional reason if unavailable
     }
 
@@ -339,6 +340,14 @@ public class BookingDto {
         private Integer pricingVersion;
         private String pricingType;
         private Integer durationMinutes;
+        private Integer confirmedDurationMinutes;
+        private Integer extendedDurationMinutes;
+        private Integer workerBufferMinutes;
+        private Instant expectedCompletionAt;
+        private Boolean allowAdditionalTime;
+        private Integer maxExtensionMinutes;
+        private BookingExtensionResponse pendingExtension;
+        private List<BookingExtensionResponse> extensions;
         private BigDecimal taxAmount;
         private BigDecimal workerPayout;
         private BigDecimal platformCommission;
@@ -349,5 +358,104 @@ public class BookingDto {
         private String equipmentRequirements;
         private List<String> includedTasks;
         private List<String> excludedTasks;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class RequestExtensionRequest {
+        @NotNull(message = "Additional duration in minutes is required")
+        @jakarta.validation.constraints.Min(value = 15, message = "Minimum extension is 15 minutes")
+        private Integer additionalMinutes;
+
+        private String reason;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class RespondExtensionRequest {
+        private Boolean approve;
+        private String reason;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class BookingExtensionResponse {
+        private UUID extensionId;
+        private UUID bookingId;
+        private UUID workerId;
+        private Integer additionalMinutes;
+        private BigDecimal baseAdditionalAmount;
+        private BigDecimal taxAmount;
+        private BigDecimal totalAdditionalAmount;
+        private BigDecimal workerPayoutDelta;
+        private BigDecimal platformCommissionDelta;
+        private String status;
+        private String reason;
+        private String rejectionReason;
+        private Integer previousDurationMinutes;
+        private Integer proposedDurationMinutes;
+        private Instant previousScheduledEndAt;
+        private Instant proposedScheduledEndAt;
+        private Instant requestedAt;
+        private Instant respondedAt;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ValidateBookingRequest {
+        @NotNull(message = "Service ID is required")
+        private UUID serviceId;
+        private String bookingType;
+        private UUID durationId;
+        private Integer requestedDurationMinutes;
+        private UUID packageId;
+        private UUID subServiceId;
+        private Integer quantity;
+        private List<AddonRequestItem> addons;
+        private String couponCode;
+        private String pincode;
+        private Double userLat;
+        private Double userLng;
+        private LocalDate scheduledDate;
+        private String timeSlot;
+        private Integer expectedPricingVersion;
+        private Boolean quoteConfirmed;
+        private BigDecimal confirmedQuoteAmount;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ValidateBookingResponse {
+        private boolean valid;
+        private String message;
+        private Integer pricingVersion;
+        private boolean priceChanged;
+        private boolean serviceable;
+        private boolean workerAvailable;
+        private Integer availableWorkersCount;
+        private Boolean slotAvailable;
+        private Integer durationMinutes;
+        private Integer bufferDurationMinutes;
+        private ServiceDetailDto.ServiceQuoteResponse quote;
     }
 }

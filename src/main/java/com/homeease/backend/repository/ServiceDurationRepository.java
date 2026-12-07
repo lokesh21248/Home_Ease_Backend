@@ -13,5 +13,9 @@ public interface ServiceDurationRepository extends JpaRepository<ServiceDuration
     List<ServiceDuration> findByService_ServiceIdAndIsActiveTrueOrderByDisplayOrderAscMinutesAsc(UUID serviceId);
     List<ServiceDuration> findByService_ServiceIdOrderByDisplayOrderAscMinutesAsc(UUID serviceId);
     Optional<ServiceDuration> findByDurationIdAndService_ServiceId(UUID durationId, UUID serviceId);
+    Optional<ServiceDuration> findByService_ServiceIdAndMinutes(UUID serviceId, Integer minutes);
+    Optional<ServiceDuration> findFirstByService_ServiceIdAndMinutesAndIsActiveTrue(UUID serviceId, Integer minutes);
+    Optional<ServiceDuration> findFirstByService_ServiceIdAndIsDefaultTrueAndIsActiveTrue(UUID serviceId);
+    void deleteByService_ServiceId(UUID serviceId);
 }
 

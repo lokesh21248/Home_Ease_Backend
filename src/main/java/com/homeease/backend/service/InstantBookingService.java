@@ -306,7 +306,9 @@ public class InstantBookingService {
 
         // Instant booking schedules immediately
         Instant now = Instant.now();
-        Instant scheduledEnd = now.plus(Math.max(30, totalEstimatedMins), ChronoUnit.MINUTES);
+        int bufferMins = (service.getBufferDurationMinutes() != null && service.getBufferDurationMinutes() >= 0)
+                ? service.getBufferDurationMinutes() : 15;
+        Instant scheduledEnd = now.plus(Math.max(15, totalEstimatedMins), ChronoUnit.MINUTES);
         String pinCode = String.format("%04d", new SecureRandom().nextInt(10000));
 
         Booking booking = Booking.builder()
@@ -318,6 +320,7 @@ public class InstantBookingService {
                 .pinCode(pinCode)
                 .scheduledAt(now)
                 .scheduledEndAt(scheduledEnd)
+                .expectedCompletionAt(scheduledEnd)
                 .userLat(resolvedLat)
                 .userLng(resolvedLng)
                 .userLocation(userLocation)
@@ -337,6 +340,9 @@ public class InstantBookingService {
                 .pricingVersion(pricing.pricingVersion())
                 .pricingTypeSnapshot(service.getPricingType() != null ? service.getPricingType().name() : "FIXED")
                 .durationMinutes(totalEstimatedMins)
+                .confirmedDurationMinutes(totalEstimatedMins)
+                .extendedDurationMinutes(0)
+                .workerBufferMinutesSnapshot(bufferMins)
                 .taxAmount(taxAmount)
                 .workerPayoutSnapshot(pricing.workerPayout())
                 .platformCommissionSnapshot(pricing.platformCommission())
@@ -452,6 +458,12 @@ public class InstantBookingService {
                 .pricingVersion(b.getPricingVersion())
                 .pricingType(b.getPricingTypeSnapshot())
                 .durationMinutes(b.getDurationMinutes())
+                .confirmedDurationMinutes(b.getConfirmedDurationMinutes() != null ? b.getConfirmedDurationMinutes() : b.getDurationMinutes())
+                .extendedDurationMinutes(b.getExtendedDurationMinutes() != null ? b.getExtendedDurationMinutes() : 0)
+                .workerBufferMinutes(b.getWorkerBufferMinutesSnapshot() != null ? b.getWorkerBufferMinutesSnapshot() : 15)
+                .expectedCompletionAt(b.getExpectedCompletionAt() != null ? b.getExpectedCompletionAt() : b.getScheduledEndAt())
+                .allowAdditionalTime(svc == null || svc.getAllowAdditionalTime() == null || Boolean.TRUE.equals(svc.getAllowAdditionalTime()))
+                .maxExtensionMinutes(svc != null && svc.getMaxExtensionMinutes() != null ? svc.getMaxExtensionMinutes() : 120)
                 .workerPayout(b.getWorkerPayoutSnapshot())
                 .platformCommission(b.getPlatformCommissionSnapshot())
                 .confirmedQuoteAmount(b.getConfirmedQuoteAmount())

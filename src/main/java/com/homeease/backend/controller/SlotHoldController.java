@@ -45,9 +45,10 @@ public class SlotHoldController {
             @RequestParam("serviceId") UUID serviceId,
             @RequestParam(value = "pincode", required = false) String pincode,
             @RequestParam(value = "date", required = false)
-            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
+            @RequestParam(value = "durationMinutes", required = false) Integer durationMinutes) {
         LocalDate queryDate = (date != null) ? date : LocalDate.now();
-        List<SlotWindow> slots = slotHoldService.getSlots(serviceId, pincode, queryDate);
+        List<SlotWindow> slots = slotHoldService.getSlots(serviceId, pincode, queryDate, durationMinutes);
         return ResponseEntity.ok(slots);
     }
 

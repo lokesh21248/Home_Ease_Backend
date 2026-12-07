@@ -98,6 +98,29 @@ public class ServiceEntity {
     @Builder.Default
     private BigDecimal additionalIntervalPrice = BigDecimal.ZERO;
 
+    @Column(name = "duration_unit", nullable = false, length = 16)
+    @Builder.Default
+    private String durationUnit = "MINUTES";
+
+    @Column(name = "duration_interval_minutes", nullable = false)
+    @Builder.Default
+    private Integer durationIntervalMinutes = 30;
+
+    @Column(name = "default_duration_minutes", nullable = false)
+    @Builder.Default
+    private Integer defaultDurationMinutes = 60;
+
+    @Column(name = "hourly_price", precision = 10, scale = 2)
+    private BigDecimal hourlyPrice;
+
+    @Column(name = "allow_additional_time", nullable = false)
+    @Builder.Default
+    private Boolean allowAdditionalTime = true;
+
+    @Column(name = "max_extension_minutes", nullable = false)
+    @Builder.Default
+    private Integer maxExtensionMinutes = 120;
+
     @Column(name = "gst_percentage", precision = 5, scale = 2)
     private BigDecimal gstPercentage;
 
@@ -252,6 +275,21 @@ public class ServiceEntity {
         }
         if (this.additionalIntervalPrice == null) {
             this.additionalIntervalPrice = BigDecimal.ZERO;
+        }
+        if (this.durationUnit == null || this.durationUnit.isBlank()) {
+            this.durationUnit = "MINUTES";
+        }
+        if (this.durationIntervalMinutes == null || this.durationIntervalMinutes < 5) {
+            this.durationIntervalMinutes = Math.max(5, this.additionalIntervalMinutes);
+        }
+        if (this.defaultDurationMinutes == null || this.defaultDurationMinutes <= 0) {
+            this.defaultDurationMinutes = this.minDurationMinutes;
+        }
+        if (this.allowAdditionalTime == null) {
+            this.allowAdditionalTime = true;
+        }
+        if (this.maxExtensionMinutes == null || this.maxExtensionMinutes < 0) {
+            this.maxExtensionMinutes = 120;
         }
         if (this.pricingType == null) {
             this.pricingType = PricingModel.FIXED;

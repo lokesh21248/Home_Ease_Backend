@@ -50,6 +50,18 @@ public class BookingController {
     private com.homeease.backend.tracking.ArrivalProximityGuard arrivalProximityGuard;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BookingExtensionService extensionService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceDetailService serviceDetailService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.homeease.backend.repository.ServiceRepository serviceRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceAreaService serviceAreaService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setArrivalProximityGuard(com.homeease.backend.tracking.ArrivalProximityGuard guard) {
         this.arrivalProximityGuard = guard;
     }
@@ -197,11 +209,128 @@ public class BookingController {
             @RequestParam(value = "date", required = false) String dateStr,
             @RequestParam(value = "serviceId", required = false) UUID serviceId,
             @RequestParam(value = "subServiceId", required = false) UUID subServiceId,
-            @RequestParam(value = "pincode", required = false) String pincode) {
+            @RequestParam(value = "pincode", required = false) String pincode,
+            @RequestParam(value = "durationMinutes", required = false) Integer durationMinutes,
+            @RequestParam(value = "requestedDurationMinutes", required = false) Integer requestedDurationMinutes) {
         LocalDate date = (dateStr != null && !dateStr.isBlank())
                 ? LocalDate.parse(dateStr.trim())
                 : LocalDate.now(WorkerAvailabilityService.IST_ZONE);
-        return ResponseEntity.ok(availabilityService.getAvailableTimeSlots(date, serviceId, subServiceId, pincode));
+        Integer effectiveDuration = requestedDurationMinutes != null ? requestedDurationMinutes : durationMinutes;
+        return ResponseEntity.ok(availabilityService.getAvailableTimeSlots(date, serviceId, subServiceId, pincode, effectiveDuration));
+    }
+
+    @PostMapping("/bookings/validate")
+    public ResponseEntity<ValidateBookingResponse> validateBeforeBooking(
+            @Valid @RequestBody ValidateBookingRequest request) {
+        if (serviceRepository == null || serviceDetailService == null) {
+            throw new IllegalStateException("Service validation components unavailable.");
+        }
+        com.homeease.backend.model.entity.ServiceEntity svc = serviceRepository.findById(request.getServiceId())
+                .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + request.getServiceId()));
+
+        boolean serviceable = true;
+        String failureMsg = null;
+        String cleanPin = request.getPincode() != null ? request.getPincode().replaceAll("\\D", "") : "";
+        if (serviceAreaService != null && cleanPin.length() == 6) {
+            try {
+                serviceAreaService.assertServiceable(cleanPin);
+            } catch (Exception ex) {
+                serviceable = false;
+                failureMsg = ex.getMessage();
+            }
+        }
+
+        com.homeease.backend.dto.ServiceDetailDto.ServiceQuoteResponse quote = null;
+        boolean priceChanged = false;
+        if (serviceable) {
+            try {
+                quote = serviceDetailService.calculateQuote(
+                        request.getServiceId(),
+                        com.homeease.backend.dto.ServiceDetailDto.ServiceQuoteRequest.builder()
+                                .quantity(request.getQuantity())
+                                .durationId(request.getDurationId())
+                                .requestedDurationMinutes(request.getRequestedDurationMinutes())
+                                .packageId(request.getPackageId())
+                                .subServiceId(request.getSubServiceId())
+                                .addons(request.getAddons())
+                                .couponCode(request.getCouponCode())
+                                .pincode(cleanPin.length() == 6 ? cleanPin : null)
+                                .expectedPricingVersion(request.getExpectedPricingVersion())
+                                .quoteConfirmed(request.getQuoteConfirmed())
+                                .confirmedQuoteAmount(request.getConfirmedQuoteAmount())
+                                .build());
+                priceChanged = Boolean.TRUE.equals(quote.getPriceChanged());
+            } catch (Exception ex) {
+                serviceable = false;
+                failureMsg = ex.getMessage();
+            }
+        }
+
+        int resolvedDur = quote != null && quote.getEstimatedMinutes() != null
+                ? quote.getEstimatedMinutes()
+                : (request.getRequestedDurationMinutes() != null ? request.getRequestedDurationMinutes()
+                        : (svc.getDefaultDurationMinutes() != null ? svc.getDefaultDurationMinutes() : 60));
+        int bufferMins = svc.getBufferDurationMinutes() != null ? svc.getBufferDurationMinutes() : 15;
+
+        boolean isScheduled = "SCHEDULED".equalsIgnoreCase(request.getBookingType());
+        Boolean slotAvailable = null;
+        int availableWorkersCount = 0;
+        boolean workerAvailable = true;
+
+        if (serviceable && isScheduled && request.getScheduledDate() != null) {
+            List<AvailableSlotDto> slots = availabilityService.getAvailableTimeSlots(
+                    request.getScheduledDate(), request.getServiceId(), request.getSubServiceId(),
+                    cleanPin.length() == 6 ? cleanPin : null, resolvedDur);
+            if (request.getTimeSlot() != null && !request.getTimeSlot().isBlank()) {
+                String wantedStart = request.getTimeSlot().split("-")[0].trim();
+                AvailableSlotDto matched = slots.stream()
+                        .filter(s -> request.getTimeSlot().equalsIgnoreCase(s.getTime())
+                                || wantedStart.equalsIgnoreCase(s.getStartTime())
+                                || (s.getTime() != null && s.getTime().toLowerCase().startsWith(wantedStart.toLowerCase())))
+                        .findFirst()
+                        .orElse(null);
+                slotAvailable = matched != null && Boolean.TRUE.equals(matched.getAvailable());
+                availableWorkersCount = matched != null && matched.getAvailableWorkersCount() != null
+                        ? matched.getAvailableWorkersCount() : 0;
+                workerAvailable = availableWorkersCount > 0;
+                if (!Boolean.TRUE.equals(slotAvailable) && failureMsg == null) {
+                    failureMsg = matched != null && matched.getReason() != null
+                            ? matched.getReason()
+                            : "Selected time slot is no longer available for " + resolvedDur + " minutes.";
+                }
+            } else {
+                availableWorkersCount = slots.stream()
+                        .filter(s -> Boolean.TRUE.equals(s.getAvailable()))
+                        .mapToInt(s -> s.getAvailableWorkersCount() != null ? s.getAvailableWorkersCount() : 1)
+                        .max()
+                        .orElse(0);
+                slotAvailable = availableWorkersCount > 0;
+                workerAvailable = availableWorkersCount > 0;
+            }
+        } else if (serviceable && !isScheduled && request.getUserLat() != null && request.getUserLng() != null) {
+            List<NearbyWorkerDto> nearby = assignmentService.findNearbyAvailableWorkers(
+                    request.getServiceId(), request.getSubServiceId(), request.getUserLat(), request.getUserLng(), null);
+            availableWorkersCount = nearby != null ? nearby.size() : 0;
+            workerAvailable = availableWorkersCount > 0;
+            if (!workerAvailable && failureMsg == null) {
+                failureMsg = "No verified partners are currently free for " + resolvedDur + " minutes nearby.";
+            }
+        }
+
+        boolean valid = serviceable && !priceChanged && workerAvailable && (!isScheduled || Boolean.TRUE.equals(slotAvailable));
+        return ResponseEntity.ok(ValidateBookingResponse.builder()
+                .valid(valid)
+                .message(failureMsg != null ? failureMsg : (priceChanged ? "Service pricing was updated. Review updated price." : "OK"))
+                .pricingVersion(svc.getPricingVersion() != null ? svc.getPricingVersion() : 1)
+                .priceChanged(priceChanged)
+                .serviceable(serviceable)
+                .workerAvailable(workerAvailable)
+                .availableWorkersCount(availableWorkersCount)
+                .slotAvailable(slotAvailable)
+                .durationMinutes(resolvedDur)
+                .bufferDurationMinutes(bufferMins)
+                .quote(quote)
+                .build());
     }
 
     @GetMapping("/bookings/nearby-workers")
@@ -803,6 +932,55 @@ public class BookingController {
             @Valid @RequestBody AddExtraSubServiceRequest request) {
         UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
         return ResponseEntity.ok(bookingStateMachine.addExtraSubService(bookingId, userId, request));
+    }
+
+    @GetMapping({"/bookings/{id}/extensions", "/workers/bookings/{id}/extensions"})
+    public ResponseEntity<List<BookingExtensionResponse>> getBookingExtensions(@PathVariable("id") UUID bookingId) {
+        requireBookingAccess(bookingId, false);
+        if (extensionService == null) {
+            return ResponseEntity.ok(Collections.emptyList());
+        }
+        return ResponseEntity.ok(extensionService.getExtensionsForBooking(bookingId));
+    }
+
+    @PostMapping({"/bookings/{id}/extensions", "/workers/bookings/{id}/extensions"})
+    public ResponseEntity<BookingExtensionResponse> requestBookingExtension(
+            @PathVariable("id") UUID bookingId,
+            @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @Valid @RequestBody RequestExtensionRequest request) {
+        if (extensionService == null) {
+            throw new IllegalStateException("Extension service unavailable.");
+        }
+        UUID userId = resolveUserId(authHeader, headerUserId, queryUserId);
+        return ResponseEntity.ok(extensionService.requestExtension(bookingId, userId, request));
+    }
+
+    @PostMapping("/bookings/{id}/extensions/{extensionId}/approve")
+    public ResponseEntity<BookingExtensionResponse> approveBookingExtension(
+            @PathVariable("id") UUID bookingId,
+            @PathVariable("extensionId") UUID extensionId) {
+        if (extensionService == null) {
+            throw new IllegalStateException("Extension service unavailable.");
+        }
+        VerifiedCaller caller = VerifiedCaller.current();
+        return ResponseEntity.ok(extensionService.respondToExtension(
+                bookingId, extensionId, caller.userId(), caller.isAdmin(), true, null));
+    }
+
+    @PostMapping("/bookings/{id}/extensions/{extensionId}/reject")
+    public ResponseEntity<BookingExtensionResponse> rejectBookingExtension(
+            @PathVariable("id") UUID bookingId,
+            @PathVariable("extensionId") UUID extensionId,
+            @RequestBody(required = false) RespondExtensionRequest request) {
+        if (extensionService == null) {
+            throw new IllegalStateException("Extension service unavailable.");
+        }
+        VerifiedCaller caller = VerifiedCaller.current();
+        return ResponseEntity.ok(extensionService.respondToExtension(
+                bookingId, extensionId, caller.userId(), caller.isAdmin(), false,
+                request != null ? request.getReason() : null));
     }
 
     @PostMapping("/bookings/{id}/rating")

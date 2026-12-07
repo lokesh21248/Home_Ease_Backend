@@ -34,6 +34,9 @@ public class SlotHoldService {
     private final RedisTemplate<String, String> redisTemplate;
     private final ObjectMapper objectMapper;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerAvailabilityService workerAvailabilityService;
+
     @PersistenceContext
     private EntityManager entityManager;
 
@@ -54,7 +57,10 @@ public class SlotHoldService {
     @Transactional
     public HoldResponse holdSlot(HoldRequest request) {
         LocalTime startTime = parseStartTime(request.getSlotTime());
-        LocalTime endTime = startTime.plusHours(1);
+        int durMins = (request.getDurationMinutes() != null && request.getDurationMinutes() >= 15)
+                ? request.getDurationMinutes()
+                : 60;
+        LocalTime endTime = startTime.plusMinutes(durMins);
         int dayOfWeek = request.getDate().getDayOfWeek().getValue();
         String pincode = (request.getPincode() != null && !request.getPincode().isBlank())
                 ? request.getPincode().trim().replaceAll("\\D", "")
@@ -149,6 +155,7 @@ public class SlotHoldService {
                 .endTime(endTime.toString())
                 .expiresAt(lockedUntil)
                 .remainingCapacity(remaining)
+                .durationMinutes(durMins)
                 .message("Slot hold confirmed for 10 minutes.")
                 .build();
     }
@@ -172,12 +179,17 @@ public class SlotHoldService {
         }
     }
 
-    /**
-     * Get available slots for date with 30-60s Redis caching.
-     */
     public List<SlotWindow> getSlots(UUID serviceId, String pincode, LocalDate date) {
+        return getSlots(serviceId, pincode, date, null);
+    }
+
+    /**
+     * Get available slots for date with 30-60s Redis caching, factoring in duration + worker buffer when provided.
+     */
+    public List<SlotWindow> getSlots(UUID serviceId, String pincode, LocalDate date, Integer durationMinutes) {
         String cleanPincode = (pincode != null && !pincode.isBlank()) ? pincode.trim().replaceAll("\\D", "") : "GLOBAL";
-        String cacheKey = String.format("cache:slots:%s:%s:%s", serviceId, cleanPincode, date);
+        int durKey = (durationMinutes != null && durationMinutes >= 15) ? durationMinutes : 0;
+        String cacheKey = String.format("cache:slots:%s:%s:%s:%d", serviceId, cleanPincode, date, durKey);
 
         // Check Redis cache first
         try {
@@ -190,7 +202,7 @@ public class SlotHoldService {
         }
 
         // Compute from DB
-        List<SlotWindow> windows = computeAvailableWindows(serviceId, cleanPincode, date);
+        List<SlotWindow> windows = computeAvailableWindows(serviceId, cleanPincode, date, durationMinutes);
 
         // Store in Redis with 45-second TTL
         try {
@@ -203,13 +215,28 @@ public class SlotHoldService {
         return windows;
     }
 
-    private List<SlotWindow> computeAvailableWindows(UUID serviceId, String pincode, LocalDate date) {
+    private List<SlotWindow> computeAvailableWindows(UUID serviceId, String pincode, LocalDate date, Integer durationMinutes) {
         int dayOfWeek = date.getDayOfWeek().getValue();
         List<SlotWindowCapacity> configs = capacityRepository.findActiveWindows(serviceId, pincode, dayOfWeek);
 
         if (configs.isEmpty()) {
-            // Standard fallback windows (09:00 to 19:00) with capacity 3
+            // Standard fallback windows (09:00 to 19:00) with capacity 10
             configs = generateDefaultConfigs(serviceId, pincode, dayOfWeek);
+        }
+
+        Map<String, Integer> workerSlotCapacity = Collections.emptyMap();
+        if (durationMinutes != null && durationMinutes >= 15 && workerAvailabilityService != null) {
+            try {
+                List<com.homeease.backend.dto.BookingDto.AvailableSlotDto> dynamic = workerAvailabilityService
+                        .getAvailableTimeSlots(date, serviceId, null, "GLOBAL".equals(pincode) ? null : pincode, durationMinutes);
+                if (!dynamic.isEmpty()) {
+                    workerSlotCapacity = new HashMap<>();
+                    for (var s : dynamic) {
+                        workerSlotCapacity.put(s.getStartTime(), Boolean.TRUE.equals(s.getAvailable()) && s.getAvailableWorkersCount() != null
+                                ? s.getAvailableWorkersCount() : 0);
+                    }
+                }
+            } catch (Exception ignored) {}
         }
 
         Instant now = Instant.now();
@@ -219,12 +246,19 @@ public class SlotHoldService {
             String windowKey = String.format("%s:%s:%s:%s", serviceId, pincode, date, cfg.getStartTime());
             long active = slotRepository.countActiveHoldsInWindow(windowKey, now);
             int remaining = Math.max(0, cfg.getMaxCapacity() - (int) active);
+            String startKey = cfg.getStartTime().toString();
+            if (!workerSlotCapacity.isEmpty() && workerSlotCapacity.containsKey(startKey)) {
+                remaining = Math.min(remaining, workerSlotCapacity.get(startKey));
+            }
+            LocalTime displayEnd = (durationMinutes != null && durationMinutes >= 15)
+                    ? cfg.getStartTime().plusMinutes(durationMinutes)
+                    : cfg.getEndTime();
 
             result.add(SlotWindow.builder()
                     .windowKey(windowKey)
-                    .timeSlot(String.format("%s - %s", cfg.getStartTime(), cfg.getEndTime()))
-                    .startTime(cfg.getStartTime().toString())
-                    .endTime(cfg.getEndTime().toString())
+                    .timeSlot(String.format("%s - %s", cfg.getStartTime(), displayEnd))
+                    .startTime(startKey)
+                    .endTime(displayEnd.toString())
                     .maxCapacity(cfg.getMaxCapacity())
                     .availableCapacity(remaining)
                     .available(remaining > 0)
@@ -281,20 +315,34 @@ public class SlotHoldService {
     }
 
     private void invalidateRedisSlotCache(UUID serviceId, String pincode, LocalDate date) {
-        try {
-            String cacheKey = String.format("cache:slots:%s:%s:%s", serviceId, pincode, date);
-            redisTemplate.delete(cacheKey);
-        } catch (Exception ignored) {
-        }
+        invalidateSlotCachePrefix(String.format("cache:slots:%s:%s:%s*", serviceId, pincode, date));
     }
 
     private void invalidateRedisSlotCacheByWindowKey(String windowKey) {
         try {
-            // windowKey is {serviceId}:{pincode}:{date}:{startTime}
             String[] parts = windowKey.split(":");
             if (parts.length >= 3) {
-                String cacheKey = String.format("cache:slots:%s:%s:%s", parts[0], parts[1], parts[2]);
-                redisTemplate.delete(cacheKey);
+                invalidateSlotCachePrefix(String.format("cache:slots:%s:%s:%s*", parts[0], parts[1], parts[2]));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void invalidateSlotCachePrefix(String pattern) {
+        if (redisTemplate == null) return;
+        try {
+            org.springframework.data.redis.core.ScanOptions opts =
+                    org.springframework.data.redis.core.ScanOptions.scanOptions().match(pattern).count(100).build();
+            Set<String> keys = new LinkedHashSet<>();
+            try (org.springframework.data.redis.core.Cursor<String> cursor = redisTemplate.scan(opts)) {
+                if (cursor != null) {
+                    while (cursor.hasNext()) {
+                        keys.add(cursor.next());
+                    }
+                }
+            }
+            if (!keys.isEmpty()) {
+                redisTemplate.delete(keys);
             }
         } catch (Exception ignored) {
         }

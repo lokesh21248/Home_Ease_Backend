@@ -21,6 +21,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -102,6 +103,9 @@ public class BookingStateMachine {
 
     @Autowired(required = false)
     private ServiceDefaultResolutionService resolutionService;
+
+    @Autowired(required = false)
+    private BookingDurationExtensionRepository extensionRepository;
 
     private ServiceDefaultResolutionService resolution() {
         if (resolutionService == null) {
@@ -649,6 +653,17 @@ public class BookingStateMachine {
             }
         } catch (Exception ignored) {}
 
+        List<BookingExtensionResponse> extensionList = Collections.emptyList();
+        BookingExtensionResponse pendingExt = null;
+        if (extensionRepository != null && booking.getBookingId() != null) {
+            extensionList = extensionRepository.findByBooking_BookingIdOrderByRequestedAtDesc(booking.getBookingId())
+                    .stream().map(BookingExtensionService::toResponse).toList();
+            pendingExt = extensionList.stream()
+                    .filter(e -> "PENDING".equals(e.getStatus()))
+                    .findFirst()
+                    .orElse(null);
+        }
+
         return BookingResponse.builder()
                 .bookingId(booking.getBookingId())
                 .userId(booking.getUser().getUserId())
@@ -682,6 +697,14 @@ public class BookingStateMachine {
                 .pricingVersion(booking.getPricingVersion())
                 .pricingType(booking.getPricingTypeSnapshot())
                 .durationMinutes(booking.getDurationMinutes())
+                .confirmedDurationMinutes(booking.getConfirmedDurationMinutes() != null ? booking.getConfirmedDurationMinutes() : booking.getDurationMinutes())
+                .extendedDurationMinutes(booking.getExtendedDurationMinutes() != null ? booking.getExtendedDurationMinutes() : 0)
+                .workerBufferMinutes(booking.getWorkerBufferMinutesSnapshot() != null ? booking.getWorkerBufferMinutesSnapshot() : 15)
+                .expectedCompletionAt(booking.getExpectedCompletionAt() != null ? booking.getExpectedCompletionAt() : booking.getScheduledEndAt())
+                .allowAdditionalTime(booking.getService() == null || booking.getService().getAllowAdditionalTime() == null || Boolean.TRUE.equals(booking.getService().getAllowAdditionalTime()))
+                .maxExtensionMinutes(booking.getService() != null && booking.getService().getMaxExtensionMinutes() != null ? booking.getService().getMaxExtensionMinutes() : 120)
+                .pendingExtension(pendingExt)
+                .extensions(extensionList)
                 .workerPayout(booking.getWorkerPayoutSnapshot())
                 .platformCommission(booking.getPlatformCommissionSnapshot())
                 .confirmedQuoteAmount(booking.getConfirmedQuoteAmount())

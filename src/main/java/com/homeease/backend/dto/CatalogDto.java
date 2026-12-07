@@ -40,6 +40,13 @@ public class CatalogDto {
         private Integer maxDurationMinutes;
         private Integer additionalIntervalMinutes;
         private BigDecimal additionalIntervalPrice;
+        private String durationUnit;
+        private Integer durationIntervalMinutes;
+        private Integer defaultDurationMinutes;
+        private BigDecimal hourlyPrice;
+        private Boolean allowAdditionalTime;
+        private Integer maxExtensionMinutes;
+        private Integer workerBufferMinutes;
         private BigDecimal gstPercentage;
         private BigDecimal workerPayout;
         private BigDecimal platformCommission;
@@ -71,6 +78,8 @@ public class CatalogDto {
         private UUID defaultSubServiceId;
         private Instant createdAt;
         private Instant updatedAt;
+        private List<ServiceDetailDto.DurationDto> durations;
+        private List<ServiceDetailDto.DurationDto> durationOptions;
         private List<SubServiceResponse> subServices;
     }
 

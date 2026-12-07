@@ -184,6 +184,7 @@ public class InstantAcceptService {
         // after the booking lock so the lock order is always booking -> worker
         if (acceptanceGuard != null) {
             acceptanceGuard.ensureWorkerFree(worker.getWorkerId(), booking);
+            acceptanceGuard.ensureNoScheduleConflict(worker.getWorkerId(), booking);
         }
 
         // 4. Generate 4-digit verification PIN
