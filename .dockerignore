@@ -1,0 +1,54 @@
+# Git & CI metadata
+.git
+.gitignore
+.github
+
+# Local build outputs & caches (must always be built cleanly inside Docker)
+target
+*/target
+.mvn/wrapper/maven-wrapper.jar
+
+# Secrets, local env files, keys & service credentials (NEVER include in image)
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*service-account*.json
+credentials*.json
+src/main/resources/firebase-service-account.json
+src/main/resources/application-local.*
+application-local.*
+application-prod.local.*
+
+# Logs, reports, IDE & OS artifacts
+*.log
+logs
+reports
+.idea
+*.iml
+.vscode
+.DS_Store
+Thumbs.db
+
+# Documentation, ops scripts, infra & sibling microservice directories
+*.md
+*.js
+*.html
+*Postman*.json
+*postman*.json
+docs
+deploy
+infra
+nginx
+scripts
+tests
+load-test
+docker-compose.yml
+homeease-dispatch-service
+homeease-notification-service
+homeease-tracking-service
