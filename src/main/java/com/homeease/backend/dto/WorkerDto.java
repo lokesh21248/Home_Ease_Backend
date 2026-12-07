@@ -278,6 +278,9 @@ public class WorkerDto {
         private String status;
         private Instant scheduledAt;
         private Instant scheduledEndAt;
+        private Integer durationMinutes;
+        private Integer workerBufferMinutes;
+        private BigDecimal workerPayout;
         private String bookingType;
     }
 

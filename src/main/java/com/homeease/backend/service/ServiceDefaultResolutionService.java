@@ -547,22 +547,29 @@ public class ServiceDefaultResolutionService {
                             + " mins) must be between " + minDuration + " and " + maxDuration + " minutes.");
                 }
                 mins = requestedDurationMinutes;
-                if (mins > minDuration) {
+                Optional<ServiceDuration> matchingOption = durationRepository != null
+                        ? durationRepository.findFirstByService_ServiceIdAndMinutesAndIsActiveTrue(service.getServiceId(), mins)
+                        : Optional.empty();
+                if (matchingOption.isPresent()) {
+                    unitPrice = matchingOption.get().getPrice();
+                } else if (mins > minDuration) {
                     additionalDurationMinutes = mins - minDuration;
-                    BigDecimal intervalPrice = service.getAdditionalIntervalPrice() != null
-                            ? service.getAdditionalIntervalPrice()
-                            : BigDecimal.ZERO;
-                    int intervalMins = (service.getAdditionalIntervalMinutes() != null && service.getAdditionalIntervalMinutes() > 0)
-                            ? service.getAdditionalIntervalMinutes()
-                            : 30;
-                    if (intervalPrice.compareTo(BigDecimal.ZERO) > 0) {
-                        int intervals = (additionalDurationMinutes + intervalMins - 1) / intervalMins;
-                        additionalDurationCharge = intervalPrice.multiply(BigDecimal.valueOf(intervals))
-                                .setScale(2, RoundingMode.HALF_UP);
-                    } else if (pricingModel == PricingModel.HOURLY && minDuration > 0) {
-                        additionalDurationCharge = unitPrice
-                                .multiply(BigDecimal.valueOf(additionalDurationMinutes))
-                                .divide(BigDecimal.valueOf(minDuration), 2, RoundingMode.HALF_UP);
+                    additionalDurationCharge = calculateExtraDurationCharge(service, effectiveBase, minDuration, additionalDurationMinutes);
+                } else if (pricingModel == PricingModel.HOURLY
+                        && service.getHourlyPrice() != null
+                        && service.getHourlyPrice().compareTo(BigDecimal.ZERO) > 0
+                        && mins != 60) {
+                    unitPrice = service.getHourlyPrice()
+                            .multiply(BigDecimal.valueOf(mins))
+                            .divide(BigDecimal.valueOf(60), 2, RoundingMode.HALF_UP);
+                }
+            } else if (durationRepository != null) {
+                Optional<ServiceDuration> defaultOpt = durationRepository
+                        .findFirstByService_ServiceIdAndIsDefaultTrueAndIsActiveTrue(service.getServiceId());
+                if (defaultOpt.isPresent()) {
+                    unitPrice = defaultOpt.get().getPrice();
+                    if (defaultOpt.get().getMinutes() != null && defaultOpt.get().getMinutes() > 0) {
+                        mins = defaultOpt.get().getMinutes();
                     }
                 }
             }
@@ -690,8 +697,24 @@ public class ServiceDefaultResolutionService {
         }
 
         // Compute authoritative worker payout & platform commission snapshot
+        BigDecimal explicitOptionPayout = null;
+        if (requestedSubServices == null || requestedSubServices.isEmpty()) {
+            if (durationId != null && durationRepository != null) {
+                explicitOptionPayout = durationRepository.findByDurationIdAndService_ServiceId(durationId, service.getServiceId())
+                        .map(ServiceDuration::getWorkerPayout)
+                        .orElse(null);
+            } else if (requestedDurationMinutes != null && durationRepository != null) {
+                explicitOptionPayout = durationRepository.findFirstByService_ServiceIdAndMinutesAndIsActiveTrue(service.getServiceId(), requestedDurationMinutes)
+                        .map(ServiceDuration::getWorkerPayout)
+                        .orElse(null);
+            }
+        }
+
         BigDecimal workerPayout;
-        if (service.getWorkerPayout() != null && service.getWorkerPayout().compareTo(BigDecimal.ZERO) >= 0) {
+        if (explicitOptionPayout != null && explicitOptionPayout.compareTo(BigDecimal.ZERO) >= 0) {
+            int qty = (requestedQuantity != null && requestedQuantity > 0) ? requestedQuantity : 1;
+            workerPayout = explicitOptionPayout.multiply(BigDecimal.valueOf(qty)).setScale(2, RoundingMode.HALF_UP);
+        } else if (service.getWorkerPayout() != null && service.getWorkerPayout().compareTo(BigDecimal.ZERO) >= 0) {
             if (effectiveBase.compareTo(BigDecimal.ZERO) > 0 && baseAmount.compareTo(effectiveBase) != 0) {
                 workerPayout = service.getWorkerPayout()
                         .multiply(baseAmount)
@@ -748,6 +771,9 @@ public class ServiceDefaultResolutionService {
     }
 
     public int resolveEffectiveMinutes(ServiceEntity service) {
+        if (service.getDefaultDurationMinutes() != null && service.getDefaultDurationMinutes() > 0) {
+            return service.getDefaultDurationMinutes();
+        }
         if (service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0) {
             return service.getMinDurationMinutes();
         }
@@ -762,5 +788,74 @@ public class ServiceDefaultResolutionService {
         } catch (Exception ignored) {
         }
         return 60;
+    }
+
+    public static String formatReadableDurationLabel(int totalMinutes) {
+        int safe = Math.max(1, totalMinutes);
+        int hours = safe / 60;
+        int mins = safe % 60;
+        if (hours == 0) {
+            return mins + (mins == 1 ? " minute" : " minutes");
+        }
+        String hourPart = hours + (hours == 1 ? " hour" : " hours");
+        if (mins == 0) {
+            return hourPart;
+        }
+        return hourPart + " " + mins + (mins == 1 ? " minute" : " minutes");
+    }
+
+    public BigDecimal calculateExtraDurationCharge(ServiceEntity service, BigDecimal effectiveBase, int minDuration, int extraMinutes) {
+        if (extraMinutes <= 0) {
+            return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
+        PricingModel model = service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED;
+        BigDecimal intervalPrice = service.getAdditionalIntervalPrice() != null
+                ? service.getAdditionalIntervalPrice()
+                : BigDecimal.ZERO;
+        int intervalMins = (service.getAdditionalIntervalMinutes() != null && service.getAdditionalIntervalMinutes() > 0)
+                ? service.getAdditionalIntervalMinutes()
+                : ((service.getDurationIntervalMinutes() != null && service.getDurationIntervalMinutes() > 0)
+                        ? service.getDurationIntervalMinutes()
+                        : 30);
+
+        if (intervalPrice.compareTo(BigDecimal.ZERO) > 0
+                && (model == PricingModel.BASE_PLUS_ADDITIONAL || model == PricingModel.HOURLY)) {
+            int intervals = (extraMinutes + intervalMins - 1) / intervalMins;
+            return intervalPrice.multiply(BigDecimal.valueOf(intervals)).setScale(2, RoundingMode.HALF_UP);
+        }
+        if (model == PricingModel.HOURLY) {
+            BigDecimal hourlyRate = (service.getHourlyPrice() != null && service.getHourlyPrice().compareTo(BigDecimal.ZERO) > 0)
+                    ? service.getHourlyPrice()
+                    : (minDuration > 0
+                            ? effectiveBase.multiply(BigDecimal.valueOf(60)).divide(BigDecimal.valueOf(minDuration), 4, RoundingMode.HALF_UP)
+                            : effectiveBase);
+            return hourlyRate.multiply(BigDecimal.valueOf(extraMinutes))
+                    .divide(BigDecimal.valueOf(60), 2, RoundingMode.HALF_UP);
+        }
+        if (intervalPrice.compareTo(BigDecimal.ZERO) > 0) {
+            int intervals = (extraMinutes + intervalMins - 1) / intervalMins;
+            return intervalPrice.multiply(BigDecimal.valueOf(intervals)).setScale(2, RoundingMode.HALF_UP);
+        }
+        return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+    }
+
+    public BigDecimal calculatePriceForMinutes(ServiceEntity service, int minutes) {
+        BigDecimal base = resolveEffectiveBasePrice(service);
+        int minDur = (service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0)
+                ? service.getMinDurationMinutes()
+                : resolveEffectiveMinutes(service);
+        PricingModel model = service.getPricingType() != null ? service.getPricingType() : PricingModel.FIXED;
+        if (model == PricingModel.FIXED || minutes <= minDur) {
+            if (model == PricingModel.HOURLY
+                    && service.getHourlyPrice() != null
+                    && service.getHourlyPrice().compareTo(BigDecimal.ZERO) > 0) {
+                return service.getHourlyPrice()
+                        .multiply(BigDecimal.valueOf(minutes))
+                        .divide(BigDecimal.valueOf(60), 2, RoundingMode.HALF_UP);
+            }
+            return base.setScale(2, RoundingMode.HALF_UP);
+        }
+        BigDecimal extra = calculateExtraDurationCharge(service, base, minDur, minutes - minDur);
+        return base.add(extra).setScale(2, RoundingMode.HALF_UP);
     }
 }

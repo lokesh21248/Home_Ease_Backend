@@ -14,7 +14,6 @@ import com.homeease.backend.dto.ExploreServiceDto.ExploreServiceRequest;
 import com.homeease.backend.dto.ExploreServiceDto.ExploreServiceResponse;
 import com.homeease.backend.exception.BadRequestException;
 import com.homeease.backend.model.entity.Booking;
-import com.homeease.backend.model.entity.BookingCart;
 import com.homeease.backend.model.entity.BookingCartItem;
 import com.homeease.backend.model.entity.ExploreService;
 import com.homeease.backend.model.entity.Payment;
@@ -42,7 +41,6 @@ import com.homeease.backend.repository.WorkerRepository;
 import com.homeease.backend.repository.WorkerServiceEligibilityRepository;
 import com.homeease.backend.repository.WorkerServiceLinkRepository;
 import com.homeease.backend.security.UserPrincipal;
-import org.springframework.data.redis.core.RedisTemplate;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -53,7 +51,9 @@ import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.core.env.StandardEnvironment;
+import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockMultipartFile;
@@ -121,10 +121,9 @@ class AuditRemediationBackendTest {
                 .gstPercentage(new BigDecimal("5.00"))
                 .build();
 
-        BookingCart cart = BookingCart.builder().build();
         List<BookingCartItem> items = List.of(
-                BookingCartItem.builder().cart(cart).service(svcA).quantity(1).unitPrice(new BigDecimal("500.00")).build(),
-                BookingCartItem.builder().cart(cart).service(svcB).quantity(1).unitPrice(new BigDecimal("1000.00")).build()
+                BookingCartItem.builder().service(svcA).quantity(1).unitPrice(new BigDecimal("500.00")).build(),
+                BookingCartItem.builder().service(svcB).quantity(1).unitPrice(new BigDecimal("1000.00")).build()
         );
 
         var breakdown = pricingEngine.calculateCartPricing(items, null);
@@ -154,23 +153,19 @@ class AuditRemediationBackendTest {
                 .requireCompletionPhoto(false)
                 .build();
         assertThat(ServiceQualificationPolicy.requiresExplicitApproval(restrictedByGender, false)).isTrue();
-        assertThat(ServiceQualificationPolicy.matchesGenderPreference(
-                Worker.builder().gender("FEMALE").build(), restrictedByGender)).isTrue();
-        assertThat(ServiceQualificationPolicy.matchesGenderPreference(
-                Worker.builder().gender("MALE").build(), restrictedByGender)).isFalse();
+        Worker femaleWorker = Worker.builder().gender("FEMALE").build();
+        Worker maleWorker = Worker.builder().gender("MALE").build();
+        assertThat(ServiceQualificationPolicy.matchesGenderPreference(femaleWorker, restrictedByGender)).isTrue();
+        assertThat(ServiceQualificationPolicy.matchesGenderPreference(maleWorker, restrictedByGender)).isFalse();
     }
 
-    @SuppressWarnings("unchecked")
     @Test
+    @SuppressWarnings("unchecked")
     void workerService_missingEligibilityOnRestrictedService_createsPending_andPreservesApprovedSkills() {
         WorkerRepository workerRepo = mock(WorkerRepository.class);
         UserRepository userRepo = mock(UserRepository.class);
         SubServiceRepository subRepo = mock(SubServiceRepository.class);
         WorkerServiceLinkRepository linkRepo = mock(WorkerServiceLinkRepository.class);
-        PaymentRepository paymentRepo = mock(PaymentRepository.class);
-        ReviewRepository reviewRepo = mock(ReviewRepository.class);
-        RedisTemplate<String, String> redis = mock(RedisTemplate.class);
-        WorkerPresenceService presence = mock(WorkerPresenceService.class);
         ServiceRepository svcRepo = mock(ServiceRepository.class);
         ServiceDefaultResolutionService resSvc = mock(ServiceDefaultResolutionService.class);
         WorkerServiceEligibilityRepository eligRepo = mock(WorkerServiceEligibilityRepository.class);
@@ -212,8 +207,7 @@ class AuditRemediationBackendTest {
 
         when(workerRepo.findByUser_UserId(userId)).thenReturn(Optional.of(worker));
         when(svcRepo.findById(restrictedSvcId)).thenReturn(Optional.of(restrictedSvc));
-        when(resSvc.resolveDefaultSubService(approvedSvc)).thenReturn(approvedSub);
-        when(resSvc.resolveDefaultSubService(restrictedSvc)).thenReturn(restrictedSub);
+        when(resSvc.ensureAndSyncDefaultSubService(restrictedSvc)).thenReturn(restrictedSub);
         when(eligRepo.findByWorker_WorkerIdAndService_ServiceId(workerId, restrictedSvcId)).thenReturn(Optional.empty());
         when(eligRepo.findByWorker_WorkerIdOrderByUpdatedAtDesc(workerId)).thenReturn(List.of(
                 WorkerServiceEligibility.builder()
@@ -223,30 +217,41 @@ class AuditRemediationBackendTest {
                         .build()
         ));
         when(linkRepo.findById_WorkerId(workerId)).thenReturn(List.of(existingApprovedLink));
-        when(reviewRepo.findByWorker_WorkerId(workerId)).thenReturn(List.of());
-        when(paymentRepo.countByBooking_Worker_WorkerIdAndStatus(workerId, TransactionState.SUCCESS)).thenReturn(0L);
 
         WorkerService workerService = new WorkerService(
-                workerRepo, userRepo, subRepo, linkRepo, paymentRepo, reviewRepo, redis, presence);
+                workerRepo,
+                userRepo,
+                subRepo,
+                linkRepo,
+                mock(PaymentRepository.class),
+                mock(ReviewRepository.class),
+                mock(RedisTemplate.class),
+                mock(WorkerPresenceService.class));
         ReflectionTestUtils.setField(workerService, "serviceRepository", svcRepo);
         ReflectionTestUtils.setField(workerService, "resolutionService", resSvc);
         ReflectionTestUtils.setField(workerService, "eligibilityRepository", eligRepo);
         ReflectionTestUtils.setField(workerService, "requireServiceApproval", false);
 
-        // Worker requests ONLY the new restricted service while already holding an APPROVED skill:
-        // must create PENDING eligibility for restrictedSvc, NEVER wipe approvedSub, and never link restrictedSub!
-        var res = workerService.updateWorkerServices(userId, List.of(restrictedSvcId.toString()));
+        var profileResponse = workerService.updateWorkerServices(userId, List.of(restrictedSvcId.toString()));
 
-        verify(eligRepo).save(org.mockito.ArgumentMatchers.argThat(wse ->
-                wse.getService() != null
-                        && restrictedSvcId.equals(wse.getService().getServiceId())
-                        && wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.PENDING));
-        verify(linkRepo, never()).save(org.mockito.ArgumentMatchers.argThat(link ->
-                link.getId() != null && restrictedSubId.equals(link.getId().getSubServiceId())));
-        assertThat(res.getServiceIds()).containsExactly(approvedSvcId.toString());
+        ArgumentCaptor<WorkerServiceEligibility> eligCaptor = ArgumentCaptor.forClass(WorkerServiceEligibility.class);
+        verify(eligRepo).save(eligCaptor.capture());
+        assertThat(eligCaptor.getValue().getApprovalStatus()).isEqualTo(WorkerEligibilityApprovalStatus.PENDING);
+        assertThat(eligCaptor.getValue().getService().getServiceId()).isEqualTo(restrictedSvcId);
+
+        assertThat(profileResponse.getServiceIds())
+                .contains(approvedSvcId.toString())
+                .doesNotContain(restrictedSvcId.toString());
+
+        ArgumentCaptor<WorkerServiceLink> savedLinks = ArgumentCaptor.forClass(WorkerServiceLink.class);
+        verify(linkRepo).save(savedLinks.capture());
+        assertThat(savedLinks.getAllValues())
+                .extracting(l -> l.getId().getSubServiceId())
+                .containsExactly(approvedSubId);
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void storageServiceAndUploadController_storePrivateKycDocs_enforceOwnerOrAdminAuth_andRefuseFakeUrlsInProd() throws Exception {
         S3Client s3 = mock(S3Client.class);
         Path tempVault = Files.createTempDirectory("kyc-vault-test");
@@ -263,9 +268,14 @@ class AuditRemediationBackendTest {
         UUID adminUserId = UUID.randomUUID();
         UUID workerId = UUID.randomUUID();
 
+        User ownerUser = User.builder().userId(ownerUserId).phoneNumber("+919000000001").role(UserRole.WORKER).build();
+        User otherWorkerUser = User.builder().userId(otherUserId).phoneNumber("+919000000002").role(UserRole.WORKER).build();
+        User customerUser = User.builder().userId(otherUserId).phoneNumber("+919000000003").role(UserRole.CUSTOMER).build();
+        User adminUser = User.builder().userId(adminUserId).phoneNumber("+919000000004").role(UserRole.ADMIN).build();
+
         Worker ownerWorker = Worker.builder()
                 .workerId(workerId)
-                .user(User.builder().userId(ownerUserId).role(UserRole.WORKER).build())
+                .user(ownerUser)
                 .build();
         WorkerRepository workerRepo = mock(WorkerRepository.class);
         when(workerRepo.findById(workerId)).thenReturn(Optional.of(ownerWorker));
@@ -274,71 +284,34 @@ class AuditRemediationBackendTest {
         MockMultipartFile panFile = new MockMultipartFile(
                 "file", "pan-card.jpg", "image/jpeg", "PRIVATE-PAN-BYTES".getBytes(StandardCharsets.UTF_8));
 
-        try {
-            // 1. Other worker / customer cannot upload or download ownerWorker's KYC document
-            SecurityContextHolder.getContext().setAuthentication(
-                    new UsernamePasswordAuthenticationToken(
-                            UserPrincipal.builder()
-                                    .userId(otherUserId)
-                                    .role(UserRole.WORKER)
-                                    .authorities(List.of(new SimpleGrantedAuthority("ROLE_WORKER")))
-                                    .jwtVerified(true)
-                                    .build(),
-                            null,
-                            List.of(new SimpleGrantedAuthority("ROLE_WORKER"))));
-            assertThatThrownBy(() -> controller.uploadWorkerPan(workerId, panFile))
-                    .isInstanceOf(AccessDeniedException.class);
+        UserPrincipal otherPrincipal = UserPrincipal.create(otherWorkerUser);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(otherPrincipal, null, otherPrincipal.getAuthorities()));
+        assertThatThrownBy(() -> controller.uploadWorkerPan(workerId, panFile))
+                .isInstanceOf(AccessDeniedException.class);
 
-            // 2. Owning worker uploads successfully -> gets private endpoint URL (never public S3 URL)
-            SecurityContextHolder.getContext().setAuthentication(
-                    new UsernamePasswordAuthenticationToken(
-                            UserPrincipal.builder()
-                                    .userId(ownerUserId)
-                                    .role(UserRole.WORKER)
-                                    .authorities(List.of(new SimpleGrantedAuthority("ROLE_WORKER")))
-                                    .jwtVerified(true)
-                                    .build(),
-                            null,
-                            List.of(new SimpleGrantedAuthority("ROLE_WORKER"))));
-            var uploadRes = controller.uploadWorkerPan(workerId, panFile);
-            String url = String.valueOf(uploadRes.getBody().get("url"));
-            assertThat(url).startsWith("/api/v1/upload/worker-kyc/files/" + workerId + "/pan/");
-            String storedFileName = url.substring(url.lastIndexOf('/') + 1);
+        UserPrincipal ownerPrincipal = UserPrincipal.create(ownerUser);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(ownerPrincipal, null, ownerPrincipal.getAuthorities()));
+        var uploadRes = controller.uploadWorkerPan(workerId, panFile);
+        String url = String.valueOf(uploadRes.getBody().get("url"));
+        assertThat(url).startsWith("/api/v1/upload/worker-kyc/files/" + workerId + "/pan/");
+        String storedFileName = url.substring(url.lastIndexOf('/') + 1);
 
-            // 3. Unauthorized user gets 403 trying to read the uploaded file
-            SecurityContextHolder.getContext().setAuthentication(
-                    new UsernamePasswordAuthenticationToken(
-                            UserPrincipal.builder()
-                                    .userId(otherUserId)
-                                    .role(UserRole.CUSTOMER)
-                                    .authorities(List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER")))
-                                    .jwtVerified(true)
-                                    .build(),
-                            null,
-                            List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
-            assertThatThrownBy(() -> controller.getPrivateWorkerKycDocument(workerId, "pan", storedFileName))
-                    .isInstanceOf(AccessDeniedException.class);
+        UserPrincipal customerPrincipal = UserPrincipal.create(customerUser);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(customerPrincipal, null, customerPrincipal.getAuthorities()));
+        assertThatThrownBy(() -> controller.getPrivateWorkerKycDocument(workerId, "pan", storedFileName))
+                .isInstanceOf(AccessDeniedException.class);
 
-            // 4. Admin can read the private KYC file with no-store headers
-            SecurityContextHolder.getContext().setAuthentication(
-                    new UsernamePasswordAuthenticationToken(
-                            UserPrincipal.builder()
-                                    .userId(adminUserId)
-                                    .role(UserRole.ADMIN)
-                                    .authorities(List.of(new SimpleGrantedAuthority("ROLE_ADMIN")))
-                                    .jwtVerified(true)
-                                    .build(),
-                            null,
-                            List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))));
-            ResponseEntity<byte[]> adminRead = controller.getPrivateWorkerKycDocument(workerId, "pan", storedFileName);
-            assertThat(adminRead.getStatusCode().value()).isEqualTo(200);
-            assertThat(new String(adminRead.getBody(), StandardCharsets.UTF_8)).isEqualTo("PRIVATE-PAN-BYTES");
-            assertThat(adminRead.getHeaders().getCacheControl()).contains("no-store");
-        } finally {
-            SecurityContextHolder.clearContext();
-        }
+        UserPrincipal adminPrincipal = UserPrincipal.create(adminUser);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(adminPrincipal, null, adminPrincipal.getAuthorities()));
+        ResponseEntity<byte[]> adminRead = controller.getPrivateWorkerKycDocument(workerId, "pan", storedFileName);
+        assertThat(adminRead.getStatusCode().value()).isEqualTo(200);
+        assertThat(new String(adminRead.getBody(), StandardCharsets.UTF_8)).isEqualTo("PRIVATE-PAN-BYTES");
+        assertThat(adminRead.getHeaders().getCacheControl()).contains("no-store");
 
-        // 5. In prod profile without real S3 credentials, StorageService fails closed instead of returning fake URLs
         StorageService prodStorage = new StorageService(s3);
         StandardEnvironment prodEnv = new StandardEnvironment();
         prodEnv.setActiveProfiles("prod");
@@ -346,7 +319,7 @@ class AuditRemediationBackendTest {
         ReflectionTestUtils.setField(prodStorage, "accessKey", "your-access-key");
         assertThatThrownBy(() -> prodStorage.uploadWorkerPanDoc(workerId, panFile))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("Private KYC object storage is not configured");
+                .hasMessageContaining("Private KYC object storage is not configured in production");
     }
 
     @Test

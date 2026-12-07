@@ -737,6 +737,7 @@ public class BookingAssignmentService {
         // checked after the booking lock
         if (acceptanceGuard != null) {
             acceptanceGuard.ensureWorkerFree(worker.getWorkerId(), booking);
+            acceptanceGuard.ensureNoScheduleConflict(worker.getWorkerId(), booking);
         }
 
         // Generate preliminary 4-digit PIN

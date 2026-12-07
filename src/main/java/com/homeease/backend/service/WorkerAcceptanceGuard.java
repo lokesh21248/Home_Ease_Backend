@@ -1,5 +1,6 @@
 package com.homeease.backend.service;
 
+import com.homeease.backend.exception.ScheduleConflictException;
 import com.homeease.backend.exception.WorkerBusyException;
 import com.homeease.backend.model.entity.Booking;
 import com.homeease.backend.model.enums.BookingStage;
@@ -7,6 +8,8 @@ import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.repository.BookingRepository;
 import com.homeease.backend.repository.WorkerRepository;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -48,6 +51,11 @@ public class WorkerAcceptanceGuard {
     static final List<BookingStage> IN_FLIGHT_STAGES = List.of(
             BookingStage.ACCEPTED, BookingStage.ON_THE_WAY, BookingStage.ARRIVED, BookingStage.IN_PROGRESS);
 
+    static final List<BookingStage> CONFLICT_STAGES = List.of(
+            BookingStage.CONFIRMED, BookingStage.ACCEPTED, BookingStage.ON_THE_WAY, BookingStage.ARRIVED, BookingStage.IN_PROGRESS);
+
+    private static final DateTimeFormatter IST_TIME = DateTimeFormatter.ofPattern("hh:mm a").withZone(ZoneId.of("Asia/Kolkata"));
+
     private final WorkerRepository workerRepository;
     private final BookingRepository bookingRepository;
     private final boolean enabled;
@@ -81,6 +89,42 @@ public class WorkerAcceptanceGuard {
                     workerId, booking.getBookingId(), inFlight.size());
             throw new WorkerBusyException(
                     "You already have an active job. Finish it before accepting another one.");
+        }
+    }
+
+    /**
+     * Prevents accepting a booking whose [start, expectedEnd + workerBuffer] intersects any existing
+     * CONFIRMED / ACCEPTED / ON_THE_WAY / ARRIVED / IN_PROGRESS booking for this worker.
+     */
+    public void ensureNoScheduleConflict(UUID workerId, Booking booking) {
+        if (workerId == null || booking == null || booking.getScheduledAt() == null) {
+            return;
+        }
+        workerRepository.lockWorkerAcceptance("worker_accept:" + workerId);
+        List<Booking> existing = bookingRepository.findActiveBookingsForWorkerConflictCheck(workerId, CONFLICT_STAGES);
+        if (existing == null || existing.isEmpty()) {
+            return;
+        }
+        for (Booking held : existing) {
+            if (held == null || held.getBookingId() == null || held.getBookingId().equals(booking.getBookingId())) {
+                continue;
+            }
+            if (WorkerBusyRules.isAbandoned(held, Instant.now())) {
+                continue;
+            }
+            if (WorkerBusyRules.slotsOverlapWithBuffer(held, booking)) {
+                Instant conflictEnd = WorkerBusyRules.endWithBufferOf(held);
+                String svcName = held.getServiceNameSnapshot() != null
+                        ? held.getServiceNameSnapshot()
+                        : (held.getService() != null ? held.getService().getName() : "another job");
+                throw new ScheduleConflictException(
+                        "Schedule conflict with " + svcName + " ("
+                                + IST_TIME.format(held.getScheduledAt()) + " - " + IST_TIME.format(conflictEnd)
+                                + " incl. buffer).",
+                        held.getBookingId(),
+                        held.getScheduledAt(),
+                        conflictEnd);
+            }
         }
     }
 }

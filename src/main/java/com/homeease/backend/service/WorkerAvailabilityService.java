@@ -56,6 +56,9 @@ public class WorkerAvailabilityService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private WorkerServiceEligibilityRepository eligibilityRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceDurationRepository serviceDurationRepository;
+
     @org.springframework.beans.factory.annotation.Autowired
     public WorkerAvailabilityService(WorkerAvailabilityRepository availabilityRepository,
                                      WorkerTimeOffRepository timeOffRepository,
@@ -408,6 +411,11 @@ public class WorkerAvailabilityService {
 
     @Transactional(readOnly = true)
     public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId, String pincode) {
+        return getAvailableTimeSlots(date, serviceId, subServiceId, pincode, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId, String pincode, Integer requestedDurationMinutes) {
         int dayOfWeek = date.getDayOfWeek().getValue();
 
         // 1. Check Date Override (completely closed)
@@ -428,14 +436,28 @@ public class WorkerAvailabilityService {
             return Collections.emptyList();
         }
 
-        // 4. Booking Settings (merged with V29 ServiceEntity overrides)
+        // 4. Booking Settings (merged with V29/V30 ServiceEntity duration + buffer overrides)
         BookingSettings settings = getEffectiveSettings(serviceId);
         ServiceEntity targetService = (serviceId != null && serviceRepository != null)
                 ? serviceRepository.findById(serviceId).orElse(null) : null;
-        int slotDurationMins = settings.getSlotDurationMins() != null ? settings.getSlotDurationMins() : 60;
-        if (targetService != null && targetService.getMinDurationMinutes() != null && targetService.getMinDurationMinutes() >= 15) {
-            slotDurationMins = targetService.getMinDurationMinutes();
+        int defaultServiceDurationMins = settings.getSlotDurationMins() != null ? settings.getSlotDurationMins() : 60;
+        if (targetService != null) {
+            if (targetService.getDefaultDurationMinutes() != null && targetService.getDefaultDurationMinutes() >= 15) {
+                defaultServiceDurationMins = targetService.getDefaultDurationMinutes();
+            } else if (targetService.getMinDurationMinutes() != null && targetService.getMinDurationMinutes() >= 15) {
+                defaultServiceDurationMins = targetService.getMinDurationMinutes();
+            }
         }
+        int effectiveServiceDurationMins = (requestedDurationMinutes != null && requestedDurationMinutes >= 15)
+                ? requestedDurationMinutes
+                : defaultServiceDurationMins;
+        int stepMinutes = (targetService != null && targetService.getDurationIntervalMinutes() != null
+                && targetService.getDurationIntervalMinutes() >= 15)
+                ? Math.min(60, targetService.getDurationIntervalMinutes())
+                : Math.min(60, defaultServiceDurationMins);
+        int bufferDurationMins = (targetService != null && targetService.getBufferDurationMinutes() != null)
+                ? Math.max(0, targetService.getBufferDurationMinutes())
+                : (settings.getBufferDurationMins() != null ? Math.max(0, settings.getBufferDurationMins()) : 15);
         int maxCapacity = settings.getMaxBookingCapacityPerSlot() != null ? settings.getMaxBookingCapacityPerSlot() : 10;
         int minNoticeMins = (targetService != null && targetService.getMinNoticeMinutes() != null)
                 ? targetService.getMinNoticeMinutes()
@@ -491,13 +513,24 @@ public class WorkerAvailabilityService {
         boolean isToday = date.equals(nowIst.toLocalDate());
         LocalTime minimumBookingTime = nowIst.toLocalTime().plusMinutes(minNoticeMins);
 
+        // Preload active bookings for eligible workers in one pass for accurate buffered overlap detection
+        Map<UUID, List<Booking>> workerBookingsMap = new HashMap<>();
+        for (UUID wId : activeWorkerIds) {
+            List<Booking> list = bookingRepository.findActiveBookingsForWorkerConflictCheck(wId, ACTIVE_STAGES);
+            workerBookingsMap.put(wId, list != null ? list : Collections.emptyList());
+        }
+
         List<AvailableSlotDto> slots = new ArrayList<>();
         LocalTime current = minStart;
 
-        while (current.plusMinutes(slotDurationMins).isBefore(maxEnd) || current.plusMinutes(slotDurationMins).equals(maxEnd)) {
+        while (!current.plusMinutes(effectiveServiceDurationMins).isAfter(maxEnd)) {
             LocalTime slotStart = current;
-            LocalTime slotEnd = current.plusMinutes(slotDurationMins);
-            current = slotEnd;
+            LocalTime slotEnd = current.plusMinutes(effectiveServiceDurationMins);
+            LocalTime nextStep = current.plusMinutes(stepMinutes);
+            if (!nextStep.isAfter(current)) {
+                break;
+            }
+            current = nextStep;
 
             boolean isBusinessBreak = false;
             if (businessHours != null && businessHours.getBreakStartTime() != null && businessHours.getBreakEndTime() != null) {
@@ -513,9 +546,10 @@ public class WorkerAvailabilityService {
                 }
             }
 
-            // Compute Instant window for this slot in IST
+            // Compute Instant window for this slot in IST including worker buffer
             Instant startInstant = date.atTime(slotStart).atZone(IST_ZONE).toInstant();
             Instant endInstant = date.atTime(slotEnd).atZone(IST_ZONE).toInstant();
+            Instant bufferedEndInstant = endInstant.plus(Duration.ofMinutes(bufferDurationMins));
 
             // Count eligible available workers for this specific slot
             int availableCount = 0;
@@ -532,9 +566,21 @@ public class WorkerAvailabilityService {
                             continue;
                         }
                     }
-                    // Check if worker has an active overlapping booking in this slot
-                    long overlaps = bookingRepository.countOverlappingBookings(workerId, startInstant, endInstant, ACTIVE_STAGES);
-                    if (overlaps == 0) {
+                    // Buffer-aware check against worker's active bookings
+                    List<Booking> workerBookings = workerBookingsMap.getOrDefault(workerId, Collections.emptyList());
+                    boolean conflict;
+                    if (!workerBookings.isEmpty()) {
+                        conflict = workerBookings.stream().anyMatch(held ->
+                                !WorkerBusyRules.isAbandoned(held, nowIst.toInstant())
+                                        && WorkerBusyRules.windowsOverlap(
+                                                held.getScheduledAt(),
+                                                WorkerBusyRules.endWithBufferOf(held),
+                                                startInstant,
+                                                bufferedEndInstant));
+                    } else {
+                        conflict = bookingRepository.countOverlappingBookings(workerId, startInstant, bufferedEndInstant, ACTIVE_STAGES) > 0;
+                    }
+                    if (!conflict) {
                         availableCount++;
                     }
                 }
@@ -564,7 +610,8 @@ public class WorkerAvailabilityService {
                     .endTime(slotEnd.format(TIME_24_FORMATTER))
                     .available(isSlotAvailable)
                     .period(period)
-                    .availableWorkersCount(availableCount)
+                    .availableWorkersCount(Math.min(availableCount, maxCapacity))
+                    .durationMinutes(effectiveServiceDurationMins)
                     .reason(reason)
                     .build());
         }
@@ -577,13 +624,20 @@ public class WorkerAvailabilityService {
      */
     @Transactional(readOnly = true)
     public boolean isWorkerAvailableForWindow(UUID workerId, Instant start, Instant end) {
+        return explainWorkerConflict(workerId, start, end, 0, null).isEmpty();
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<com.homeease.backend.exception.ScheduleConflictException> explainWorkerConflict(
+            UUID workerId, Instant start, Instant end, int candidateBufferMins, UUID excludeBookingId) {
         LocalDate date = start.atZone(IST_ZONE).toLocalDate();
         LocalTime startTime = start.atZone(IST_ZONE).toLocalTime();
         LocalTime endTime = end.atZone(IST_ZONE).toLocalTime();
 
         // 1. Time off
         if (!timeOffRepository.findByWorkerAndDate(workerId, date).isEmpty()) {
-            return false;
+            return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                    "Partner has blocked time off on " + date + "."));
         }
 
         // 2. Weekly schedule
@@ -591,18 +645,56 @@ public class WorkerAvailabilityService {
         Optional<WorkerAvailability> waOpt = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(workerId, dayOfWeek);
         if (waOpt.isPresent()) {
             WorkerAvailability wa = waOpt.get();
-            if (!Boolean.TRUE.equals(wa.getIsAvailable())) return false;
-            if (startTime.isBefore(wa.getStartTime()) || endTime.isAfter(wa.getEndTime())) return false;
+            if (!Boolean.TRUE.equals(wa.getIsAvailable())) {
+                return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                        "Partner is not marked available on " + DAY_NAMES[dayOfWeek] + "."));
+            }
+            if (startTime.isBefore(wa.getStartTime()) || endTime.isAfter(wa.getEndTime())) {
+                return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                        "Requested time exceeds partner's working hours (" + wa.getStartTime() + " - " + wa.getEndTime() + ")."));
+            }
             if (wa.getBreakStartTime() != null && wa.getBreakEndTime() != null) {
                 if (startTime.isBefore(wa.getBreakEndTime()) && endTime.isAfter(wa.getBreakStartTime())) {
-                    return false;
+                    return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                            "Requested time overlaps partner's scheduled break (" + wa.getBreakStartTime() + " - " + wa.getBreakEndTime() + ")."));
                 }
             }
         }
 
-        // 3. Existing overlapping bookings in DB
-        long overlaps = bookingRepository.countOverlappingBookings(workerId, start, end, ACTIVE_STAGES);
-        return overlaps == 0;
+        // 3. Buffer-aware overlap check against existing active bookings
+        Instant candidateBufferedEnd = end.plus(Duration.ofMinutes(Math.max(0, candidateBufferMins)));
+        List<Booking> active = bookingRepository.findActiveBookingsForWorkerConflictCheck(workerId, ACTIVE_STAGES);
+        if (active != null && !active.isEmpty()) {
+            Instant now = Instant.now();
+            for (Booking held : active) {
+                if (held == null || (excludeBookingId != null && excludeBookingId.equals(held.getBookingId()))) {
+                    continue;
+                }
+                if (WorkerBusyRules.isAbandoned(held, now)) {
+                    continue;
+                }
+                Instant heldEndWithBuffer = WorkerBusyRules.endWithBufferOf(held);
+                if (WorkerBusyRules.windowsOverlap(held.getScheduledAt(), heldEndWithBuffer, start, candidateBufferedEnd)) {
+                    String svcName = held.getServiceNameSnapshot() != null
+                            ? held.getServiceNameSnapshot()
+                            : (held.getService() != null ? held.getService().getName() : "scheduled job");
+                    String startStr = held.getScheduledAt().atZone(IST_ZONE).toLocalTime().format(TIME_FORMATTER);
+                    String endStr = heldEndWithBuffer.atZone(IST_ZONE).toLocalTime().format(TIME_FORMATTER);
+                    return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                            "Conflicts with partner's " + svcName + " (" + startStr + " - " + endStr + " incl. buffer).",
+                            held.getBookingId(),
+                            held.getScheduledAt(),
+                            heldEndWithBuffer));
+                }
+            }
+        } else {
+            long overlaps = bookingRepository.countOverlappingBookings(workerId, start, candidateBufferedEnd, ACTIVE_STAGES);
+            if (overlaps > 0) {
+                return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                        "Partner already has an overlapping booking during this time window."));
+            }
+        }
+        return Optional.empty();
     }
 
     /**
@@ -633,14 +725,17 @@ public class WorkerAvailabilityService {
 
             slots.add(WorkerScheduleSlotDto.builder()
                     .bookingId(b.getBookingId())
-                    .serviceName(b.getService() != null ? b.getService().getName() : "Service")
+                    .serviceName(b.getServiceNameSnapshot() != null ? b.getServiceNameSnapshot() : (b.getService() != null ? b.getService().getName() : "Service"))
                     .customerName(b.contactName() != null ? b.contactName() : "Customer")
                     .customerPhone(b.contactPhone() != null ? b.contactPhone() : "")
                     .address(b.getRecipientAddress() != null ? b.getRecipientAddress() : "Customer Doorstep")
                     .timeWindow(timeWindow)
                     .status(b.getStatus().name())
                     .scheduledAt(b.getScheduledAt())
-                    .scheduledEndAt(b.getScheduledEndAt())
+                    .scheduledEndAt(b.getExpectedCompletionAt() != null ? b.getExpectedCompletionAt() : b.getScheduledEndAt())
+                    .durationMinutes(b.getDurationMinutes())
+                    .workerBufferMinutes(b.getWorkerBufferMinutesSnapshot())
+                    .workerPayout(b.getWorkerPayoutSnapshot())
                     .bookingType(b.getBookingType() != null ? b.getBookingType().name() : "SCHEDULED")
                     .build());
         }
@@ -675,14 +770,17 @@ public class WorkerAvailabilityService {
 
             return WorkerScheduleSlotDto.builder()
                     .bookingId(b.getBookingId())
-                    .serviceName(b.getService() != null ? b.getService().getName() : "Service")
+                    .serviceName(b.getServiceNameSnapshot() != null ? b.getServiceNameSnapshot() : (b.getService() != null ? b.getService().getName() : "Service"))
                     .customerName(b.contactName() != null ? b.contactName() : "Customer")
                     .customerPhone(b.contactPhone() != null ? b.contactPhone() : "")
                     .address(b.getRecipientAddress() != null ? b.getRecipientAddress() : "Customer Doorstep")
                     .timeWindow(timeWindow)
                     .status(b.getStatus().name())
                     .scheduledAt(b.getScheduledAt())
-                    .scheduledEndAt(b.getScheduledEndAt())
+                    .scheduledEndAt(b.getExpectedCompletionAt() != null ? b.getExpectedCompletionAt() : b.getScheduledEndAt())
+                    .durationMinutes(b.getDurationMinutes())
+                    .workerBufferMinutes(b.getWorkerBufferMinutesSnapshot())
+                    .workerPayout(b.getWorkerPayoutSnapshot())
                     .bookingType(b.getBookingType() != null ? b.getBookingType().name() : "SCHEDULED")
                     .build();
         }).toList();

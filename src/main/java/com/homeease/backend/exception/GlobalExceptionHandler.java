@@ -112,8 +112,30 @@ public class GlobalExceptionHandler {
         body.put("timestamp", Instant.now().toString());
         body.put("status", HttpStatus.CONFLICT.value());
         body.put("error", "WORKER_BUSY");
+        body.put("code", "WORKER_BUSY");
         body.put("message", ex.getMessage());
 
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
+    @ExceptionHandler(ScheduleConflictException.class)
+    public ResponseEntity<Map<String, Object>> handleScheduleConflict(ScheduleConflictException ex) {
+        log.warn("Schedule/buffer conflict rejected: {}", ex.getMessage());
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", Instant.now().toString());
+        body.put("status", HttpStatus.CONFLICT.value());
+        body.put("error", "SCHEDULE_CONFLICT");
+        body.put("code", "SCHEDULE_CONFLICT");
+        body.put("message", ex.getMessage());
+        if (ex.getConflictingBookingId() != null) {
+            body.put("conflictingBookingId", ex.getConflictingBookingId().toString());
+        }
+        if (ex.getConflictStart() != null) {
+            body.put("conflictStart", ex.getConflictStart().toString());
+        }
+        if (ex.getConflictEnd() != null) {
+            body.put("conflictEnd", ex.getConflictEnd().toString());
+        }
         return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 

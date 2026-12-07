@@ -30,6 +30,8 @@ public class SlotHoldDto {
 
         private UUID userId;
 
+        private Integer durationMinutes;
+
         private String idempotencyKey;
     }
 
@@ -48,6 +50,7 @@ public class SlotHoldDto {
         private String endTime;
         private Instant expiresAt;
         private int remainingCapacity;
+        private Integer durationMinutes;
         private String message;
     }
 

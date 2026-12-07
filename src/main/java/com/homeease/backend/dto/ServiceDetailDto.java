@@ -39,6 +39,13 @@ public class ServiceDetailDto {
         private Integer maxDurationMinutes;
         private Integer additionalIntervalMinutes;
         private BigDecimal additionalIntervalPrice;
+        private String durationUnit;
+        private Integer durationIntervalMinutes;
+        private Integer defaultDurationMinutes;
+        private BigDecimal hourlyPrice;
+        private Boolean allowAdditionalTime;
+        private Integer maxExtensionMinutes;
+        private Integer workerBufferMinutes;
         private BigDecimal gstPercentage;
         private BigDecimal workerPayout;
         private BigDecimal platformCommission;
@@ -67,6 +74,7 @@ public class ServiceDetailDto {
         private Integer pricingVersion;
         private ServiceAvailabilityDto serviceAvailability;
         private List<DurationDto> durations;
+        private List<DurationDto> durationOptions;
         private List<PackageDto> packages;
         private List<FeatureDto> features;
         private List<HowItWorksDto> howItWorks;
@@ -177,6 +185,9 @@ public class ServiceDetailDto {
         private String label;
         private BigDecimal price;
         private BigDecimal originalPrice;
+        private BigDecimal workerPayout;
+        private Boolean isDefault;
+        private String pricingMode;
         private Boolean isPopular;
         private Boolean active;
         private Integer displayOrder;

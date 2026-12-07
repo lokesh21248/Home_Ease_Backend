@@ -174,6 +174,20 @@ public class Booking {
     @Column(name = "duration_minutes")
     private Integer durationMinutes;
 
+    @Column(name = "confirmed_duration_minutes")
+    private Integer confirmedDurationMinutes;
+
+    @Column(name = "extended_duration_minutes", nullable = false)
+    @Builder.Default
+    private Integer extendedDurationMinutes = 0;
+
+    @Column(name = "worker_buffer_minutes_snapshot", nullable = false)
+    @Builder.Default
+    private Integer workerBufferMinutesSnapshot = 15;
+
+    @Column(name = "expected_completion_at")
+    private Instant expectedCompletionAt;
+
     @Column(name = "tax_amount", nullable = false, precision = 10, scale = 2)
     @Builder.Default
     private BigDecimal taxAmount = BigDecimal.ZERO;

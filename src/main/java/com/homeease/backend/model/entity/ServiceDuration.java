@@ -44,6 +44,17 @@ public class ServiceDuration {
     @Column(name = "original_price", precision = 10, scale = 2)
     private BigDecimal originalPrice;
 
+    @Column(name = "worker_payout", precision = 10, scale = 2)
+    private BigDecimal workerPayout;
+
+    @Column(name = "is_default", nullable = false)
+    @Builder.Default
+    private Boolean isDefault = false;
+
+    @Column(name = "pricing_mode", nullable = false, length = 30)
+    @Builder.Default
+    private String pricingMode = "AUTO";
+
     @Column(name = "is_popular", nullable = false)
     @Builder.Default
     private Boolean isPopular = false;

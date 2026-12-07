@@ -9,6 +9,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -46,6 +47,25 @@ public class AdminServiceDetailController {
     }
 
     // --- Durations ---
+
+    @GetMapping("/services/{serviceId}/durations")
+    public ResponseEntity<List<DurationDto>> getServiceDurations(@PathVariable UUID serviceId) {
+        return ResponseEntity.ok(adminService.getDurationsForAdmin(serviceId));
+    }
+
+    @PutMapping("/services/{serviceId}/durations/bulk")
+    public ResponseEntity<List<DurationDto>> saveServiceDurationsBulk(
+            @PathVariable UUID serviceId,
+            @Valid @RequestBody BulkDurationOptionsRequest req) {
+        return ResponseEntity.ok(adminService.saveDurationsBulk(serviceId, req));
+    }
+
+    @PatchMapping("/services/{serviceId}/durations/reorder")
+    public ResponseEntity<List<DurationDto>> reorderServiceDurations(
+            @PathVariable UUID serviceId,
+            @Valid @RequestBody ReorderDurationsRequest req) {
+        return ResponseEntity.ok(adminService.reorderDurations(serviceId, req));
+    }
 
     @PostMapping("/services/{serviceId}/durations")
     public ResponseEntity<DurationDto> addDuration(
