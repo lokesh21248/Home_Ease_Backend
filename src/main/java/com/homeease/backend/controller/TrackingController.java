@@ -8,6 +8,7 @@ import com.homeease.backend.routing.BookingRouteService;
 import com.homeease.backend.routing.RouteRefreshReason;
 import com.homeease.backend.security.JwtService;
 import com.homeease.backend.security.VerifiedCaller;
+import com.homeease.backend.service.GeoService;
 import com.homeease.backend.service.TrackingService;
 import com.homeease.backend.tracking.DeviceStatusStore;
 import com.homeease.backend.tracking.TrackingPhaseResolver.DeviceGpsState;
@@ -36,6 +37,9 @@ public class TrackingController {
     private final BookingRouteService bookingRouteService;
     private final TrackingSnapshotService snapshotService;
     private final DeviceStatusStore deviceStatusStore;
+
+    @Autowired(required = false)
+    private GeoService geoService;
 
     /** Standalone test wiring overload (route/basic controller tests). */
     public TrackingController(TrackingService trackingService, JwtService jwtService,
@@ -213,6 +217,31 @@ public class TrackingController {
             @RequestParam("customerLng") double customerLng) {
         requireParticipant(bookingId);
         return ResponseEntity.ok(trackingService.getDistanceAndEta(bookingId, customerLat, customerLng));
+    }
+
+    /**
+     * Coordinate-based road routing for single-container deployments without Nginx gateway splitting
+     * /api/v1/tracking/route to the tracking microservice. Protected by /api/v1/tracking/** auth.
+     */
+    @GetMapping({ "/route", "/directions" })
+    public ResponseEntity<Map<String, Object>> getCoordinateRoute(
+            @RequestParam("startLat") double startLat,
+            @RequestParam("startLng") double startLng,
+            @RequestParam("destLat") double destLat,
+            @RequestParam("destLng") double destLng) {
+        if (geoService == null) {
+            return ResponseEntity.notFound().build();
+        }
+        return GeoController.resolveDirectionsResponse(geoService, startLat, startLng, destLat, destLng);
+    }
+
+    /** POST variant of coordinate-based road routing for single-container deployments. */
+    @PostMapping({ "/route", "/directions" })
+    public ResponseEntity<Map<String, Object>> getCoordinateRoutePost(@RequestBody Map<String, Object> body) {
+        if (geoService == null) {
+            return ResponseEntity.notFound().build();
+        }
+        return GeoController.resolveDirectionsPostResponse(geoService, body);
     }
 
     /**

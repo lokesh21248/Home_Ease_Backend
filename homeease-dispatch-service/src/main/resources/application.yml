@@ -1,9 +1,13 @@
 server:
-  port: 8081
+  port: ${PORT:${SERVER_PORT:8081}}
+  shutdown: graceful
 
 spring:
   application:
     name: homeease-dispatch-service
+
+  lifecycle:
+    timeout-per-shutdown-phase: ${GRACEFUL_SHUTDOWN_TIMEOUT:20s}
 
   data:
     redis:
