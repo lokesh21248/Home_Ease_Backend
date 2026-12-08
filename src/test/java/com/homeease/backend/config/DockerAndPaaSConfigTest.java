@@ -164,4 +164,16 @@ class DockerAndPaaSConfigTest {
 
         verify(geoService, org.mockito.Mockito.times(2)).getDirections(17.4485, 78.3748, 17.4585, 78.3848);
     }
+
+    @Test
+    void deploy_workflow_supports_docker_compose_preflight_and_health_checks() throws IOException {
+        String deployYml = Files.readString(Path.of(".github/workflows/deploy.yml"));
+        assertThat(deployYml)
+                .contains("compose build backend")
+                .contains("compose build tracking-service")
+                .contains("compose up -d --remove-orphans redis backend tracking-service")
+                .contains("http://127.0.0.1:8080/api/v1/health")
+                .contains("http://127.0.0.1:8082/api/v1/health")
+                .contains("JWT_SECRET");
+    }
 }

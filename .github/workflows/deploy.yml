@@ -26,6 +26,8 @@ jobs:
           username: ${{ secrets.SSH_USERNAME || secrets.EC2_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY || secrets.EC2_SSH_KEY }}
           port: ${{ secrets.SSH_PORT || 22 }}
+          command_timeout: 15m
+          script_stop: true
           script: |
             set -e
             echo "📥 Navigating to project directory..."
@@ -44,23 +46,91 @@ jobs:
             git reset --hard origin/main
             git clean -fd
 
-            echo "🔎 Pre-flight: the new build REQUIRES DB_USER/DB_PASS (or SPRING_DATASOURCE_*) and JWT_SECRET..."
-            echo "   If a variable is missing this step fails BEFORE anything is built, copied or restarted,"
-            echo "   so the running services stay up. Set the variables in the services' EnvironmentFile and redeploy."
-            bash deploy/preflight-env.sh homeease-core:core homeease-tracking:tracking
+            if [ -f docker-compose.yml ] && ! systemctl cat homeease-core >/dev/null 2>&1; then
+              echo "🐳 Docker Compose EC2 deployment detected."
+              if docker ps >/dev/null 2>&1; then
+                DOCKER="docker"
+              else
+                DOCKER="sudo docker"
+              fi
 
-            echo "📦 Building Core Backend JAR..."
-            mvn clean package -DskipTests
+              if [ ! -f .env ]; then
+                echo "❌ Missing .env file in $(pwd). Cannot start Docker services."
+                exit 1
+              fi
+              env_val() {
+                (grep -E "^$1=" .env || true) | tail -n 1 | cut -d= -f2- | tr -d '\r'
+              }
+              db_u="$(env_val DB_USER)"; [ -z "$db_u" ] && db_u="$(env_val SPRING_DATASOURCE_USERNAME)"
+              db_p="$(env_val DB_PASS)"; [ -z "$db_p" ] && db_p="$(env_val SPRING_DATASOURCE_PASSWORD)"
+              jwt_s="$(env_val JWT_SECRET)"
+              if [ -z "$db_u" ] || [ -z "$db_p" ] || [ -z "$jwt_s" ]; then
+                echo "❌ Missing required secret in .env (DB_USER, DB_PASS, and JWT_SECRET are required)."
+                exit 1
+              fi
+              if [ "${#jwt_s}" -lt 32 ]; then
+                echo "❌ JWT_SECRET in .env must be at least 32 characters."
+                exit 1
+              fi
 
-            echo "📦 Building Tracking Microservice JAR..."
-            cd homeease-tracking-service && mvn clean package -DskipTests && cd ..
+              echo "🧹 Cleaning dangling images and stopping app containers before sequential build..."
+              $DOCKER image prune -f >/dev/null 2>&1 || true
+              $DOCKER compose stop backend tracking-service dispatch-service notification-service || true
+              $DOCKER compose rm -sf dispatch-service notification-service >/dev/null 2>&1 || true
 
-            echo "🚀 Installing JARs to /opt/homeease..."
-            sudo cp target/homeease-backend-1.0.0-SNAPSHOT.jar /opt/homeease/core/homeease-backend.jar
-            sudo cp homeease-tracking-service/target/homeease-tracking-service-1.0.0-SNAPSHOT.jar /opt/homeease/tracking/homeease-tracking-service.jar
-            sudo chown -R homeease:homeease /opt/homeease
+              echo "📦 Building Core Backend & Tracking Service containers..."
+              $DOCKER compose build backend
+              $DOCKER compose build tracking-service
 
-            echo "🔄 Restarting Systemd Services..."
-            sudo systemctl restart homeease-core homeease-tracking
-            sudo systemctl is-active homeease-core homeease-tracking
-            echo "✅ Deployment successful! All services running."
+              echo "🚀 Starting Core, Tracking, and Redis containers..."
+              $DOCKER compose up -d --remove-orphans redis backend tracking-service
+
+              echo "🩺 Waiting for Core (:8080) and Tracking (:8082) health endpoints..."
+              http_ok() {
+                if command -v curl >/dev/null 2>&1; then
+                  curl -sf "$1" >/dev/null 2>&1
+                else
+                  wget -q --spider "$1" >/dev/null 2>&1
+                fi
+              }
+              core_ok=false
+              track_ok=false
+              for i in $(seq 1 24); do
+                http_ok http://127.0.0.1:8080/api/v1/health && core_ok=true || true
+                http_ok http://127.0.0.1:8082/api/v1/health && track_ok=true || true
+                if [ "$core_ok" = true ] && [ "$track_ok" = true ]; then
+                  break
+                fi
+                sleep 5
+              done
+              if [ "$core_ok" != true ] || [ "$track_ok" != true ]; then
+                echo "❌ Health check failed (core=$core_ok tracking=$track_ok). Recent logs:"
+                $DOCKER ps -a
+                $DOCKER compose logs --tail=60 backend tracking-service
+                exit 1
+              fi
+              $DOCKER builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
+              $DOCKER ps
+              echo "✅ Docker Compose deployment successful! Core (:8080) and Tracking (:8082) are UP."
+            else
+              echo "🔎 Pre-flight: the new build REQUIRES DB_USER/DB_PASS (or SPRING_DATASOURCE_*) and JWT_SECRET..."
+              echo "   If a variable is missing this step fails BEFORE anything is built, copied or restarted,"
+              echo "   so the running services stay up. Set the variables in the services' EnvironmentFile and redeploy."
+              bash deploy/preflight-env.sh homeease-core:core homeease-tracking:tracking
+
+              echo "📦 Building Core Backend JAR..."
+              mvn clean package -DskipTests
+
+              echo "📦 Building Tracking Microservice JAR..."
+              cd homeease-tracking-service && mvn clean package -DskipTests && cd ..
+
+              echo "🚀 Installing JARs to /opt/homeease..."
+              sudo cp target/homeease-backend-1.0.0-SNAPSHOT.jar /opt/homeease/core/homeease-backend.jar
+              sudo cp homeease-tracking-service/target/homeease-tracking-service-1.0.0-SNAPSHOT.jar /opt/homeease/tracking/homeease-tracking-service.jar
+              sudo chown -R homeease:homeease /opt/homeease
+
+              echo "🔄 Restarting Systemd Services..."
+              sudo systemctl restart homeease-core homeease-tracking
+              sudo systemctl is-active homeease-core homeease-tracking
+              echo "✅ Deployment successful! All services running."
+            fi
