@@ -98,6 +98,22 @@ public class Worker {
     @Column(name = "working_pincodes", columnDefinition = "TEXT")
     private String workingPincodes;
 
+    @Column(name = "preferred_language", nullable = false, length = 10)
+    @Builder.Default
+    private String preferredLanguage = "en";
+
+    @Column(name = "push_notifications_enabled", nullable = false)
+    @Builder.Default
+    private Boolean pushNotificationsEnabled = true;
+
+    @Column(name = "sound_alerts_enabled", nullable = false)
+    @Builder.Default
+    private Boolean soundAlertsEnabled = true;
+
+    @Column(name = "sms_updates_enabled", nullable = false)
+    @Builder.Default
+    private Boolean smsUpdatesEnabled = true;
+
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;

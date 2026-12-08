@@ -391,6 +391,45 @@ class FullApplicationBookingFlowPostgresTest {
         // the domain events of the whole journey are in the outbox (relay stays off until a broker exists)
         assertThat(count("SELECT count(*) FROM booking_event_outbox WHERE aggregate_id = ?", bookingId)).isGreaterThanOrEqualTo(4);
         assertThat(count("SELECT count(*) FROM booking_event_outbox WHERE aggregate_id = ? AND status <> 'PENDING'", bookingId)).isZero();
+
+        // 8. worker earnings, wallet, withdrawal, preferences & support ticket over real HTTP on PostgreSQL
+        JsonNode earnings = json(mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/earnings"))).andExpect(status().isOk())).path("data");
+        assertThat(earnings.get("completedBookingsCount").asInt()).isEqualTo(1);
+        assertThat(earnings.get("netPayout").asDouble()).isGreaterThan(0.0);
+        assertThat(earnings.get("todayNetPayout").asDouble()).isGreaterThan(0.0);
+        assertThat(earnings.get("dailyBreakdown").size()).isEqualTo(7);
+
+        JsonNode walletBefore = json(mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/wallet"))).andExpect(status().isOk())).path("data");
+        double avail = walletBefore.get("availableBalance").asDouble();
+        assertThat(avail).isGreaterThan(0.0);
+
+        mockMvc.perform(as(f.workerUser(), org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/v1/workers/bank-details"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"bankAccountNo\":\"998877665544\",\"bankIfsc\":\"HDFC0001234\"}"))
+                .andExpect(status().isOk());
+
+        double withdrawAmt = Math.min(100.0, avail);
+        JsonNode withdrawn = json(mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/wallet/withdraw"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"amount\":" + withdrawAmt + ",\"idempotencyKey\":\"e2e-withdraw-" + bookingId + "\"}"))
+                .andExpect(status().isOk())).path("data");
+        assertThat(withdrawn.get("status").asText()).isEqualTo("INITIATED");
+        assertThat(withdrawn.get("availableBalanceAfter").asDouble()).isLessThan(avail);
+
+        JsonNode txs = json(mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/wallet/transactions"))).andExpect(status().isOk())).path("data");
+        assertThat(txs.size()).isGreaterThanOrEqualTo(2);
+
+        mockMvc.perform(as(f.workerUser(), org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/v1/workers/preferences"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"preferredLanguage\":\"te\",\"soundAlertsEnabled\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.preferredLanguage").value("te"));
+
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/support/tickets"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"category\":\"PAYOUT\",\"subject\":\"Payout query\",\"message\":\"Checking E2E batch\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("OPEN"));
     }
 
 

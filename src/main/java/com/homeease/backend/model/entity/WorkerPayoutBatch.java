@@ -50,6 +50,19 @@ public class WorkerPayoutBatch {
     @Column(name = "compensating_entry_id")
     private UUID compensatingEntryId;
 
+    @Column(name = "bank_account_no", length = 30)
+    private String bankAccountNo;
+
+    @Column(name = "bank_ifsc", length = 20)
+    private String bankIfsc;
+
+    @Column(name = "payout_method", length = 30)
+    @Builder.Default
+    private String payoutMethod = "IMPS";
+
+    @Column(name = "requested_by_user_id")
+    private UUID requestedByUserId;
+
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;

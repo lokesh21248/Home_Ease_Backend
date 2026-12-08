@@ -43,6 +43,15 @@ public class WorkerService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private WorkerServiceEligibilityRepository eligibilityRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BookingRepository bookingRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private LedgerAccountRepository ledgerAccountRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerPayoutBatchRepository payoutBatchRepository;
+
     @Value("${homeease.worker.auto-verify:false}")
     private boolean autoVerifyWorker;
 
@@ -868,14 +877,121 @@ public class WorkerService {
         List<Payment> payments = paymentRepository
                 .findByBooking_Worker_WorkerIdAndStatus(worker.getWorkerId(), TransactionState.SUCCESS);
 
+        java.time.ZoneId ist = java.time.ZoneId.of("Asia/Kolkata");
+        java.time.LocalDate todayIst = java.time.LocalDate.now(ist);
+        java.time.LocalDate weekStartIst = todayIst.minusDays(6);
+        java.time.LocalDate monthStartIst = todayIst.withDayOfMonth(1);
+
         BigDecimal gross = BigDecimal.ZERO;
         BigDecimal commission = BigDecimal.ZERO;
         BigDecimal netPayout = BigDecimal.ZERO;
+        BigDecimal todayGross = BigDecimal.ZERO;
+        BigDecimal todayNet = BigDecimal.ZERO;
+        int todayJobs = 0;
+        BigDecimal weeklyGross = BigDecimal.ZERO;
+        BigDecimal weeklyNet = BigDecimal.ZERO;
+        int weeklyJobs = 0;
+        BigDecimal monthlyGross = BigDecimal.ZERO;
+        BigDecimal monthlyNet = BigDecimal.ZERO;
+        int monthlyJobs = 0;
+
+        Map<java.time.LocalDate, BigDecimal> dayGrossMap = new LinkedHashMap<>();
+        Map<java.time.LocalDate, BigDecimal> dayNetMap = new LinkedHashMap<>();
+        Map<java.time.LocalDate, Integer> dayJobsMap = new LinkedHashMap<>();
+        for (int i = 6; i >= 0; i--) {
+            java.time.LocalDate d = todayIst.minusDays(i);
+            dayGrossMap.put(d, BigDecimal.ZERO);
+            dayNetMap.put(d, BigDecimal.ZERO);
+            dayJobsMap.put(d, 0);
+        }
 
         for (Payment p : payments) {
-            gross = gross.add(p.getGrossAmount());
-            commission = commission.add(p.getPlatformCommissionAmount());
-            netPayout = netPayout.add(p.getWorkerPayoutAmount());
+            BigDecimal g = p.getGrossAmount() != null ? p.getGrossAmount() : BigDecimal.ZERO;
+            BigDecimal c = p.getPlatformCommissionAmount() != null ? p.getPlatformCommissionAmount() : BigDecimal.ZERO;
+            BigDecimal n = p.getWorkerPayoutAmount() != null ? p.getWorkerPayoutAmount() : BigDecimal.ZERO;
+            gross = gross.add(g);
+            commission = commission.add(c);
+            netPayout = netPayout.add(n);
+
+            Instant ts = p.getCreatedAt();
+            if (ts != null) {
+                java.time.LocalDate pDate = ts.atZone(ist).toLocalDate();
+                if (pDate.equals(todayIst)) {
+                    todayGross = todayGross.add(g);
+                    todayNet = todayNet.add(n);
+                    todayJobs++;
+                }
+                if (!pDate.isBefore(weekStartIst) && !pDate.isAfter(todayIst)) {
+                    weeklyGross = weeklyGross.add(g);
+                    weeklyNet = weeklyNet.add(n);
+                    weeklyJobs++;
+                }
+                if (!pDate.isBefore(monthStartIst) && !pDate.isAfter(todayIst)) {
+                    monthlyGross = monthlyGross.add(g);
+                    monthlyNet = monthlyNet.add(n);
+                    monthlyJobs++;
+                }
+                if (dayGrossMap.containsKey(pDate)) {
+                    dayGrossMap.put(pDate, dayGrossMap.get(pDate).add(g));
+                    dayNetMap.put(pDate, dayNetMap.get(pDate).add(n));
+                    dayJobsMap.put(pDate, dayJobsMap.get(pDate) + 1);
+                }
+            }
+        }
+
+        BigDecimal pendingEarnings = BigDecimal.ZERO;
+        if (bookingRepository != null) {
+            List<com.homeease.backend.model.entity.Booking> activeBookings = bookingRepository
+                    .findByWorker_WorkerIdAndStatusInOrderByScheduledAtAsc(
+                            worker.getWorkerId(),
+                            java.util.List.of(
+                                    com.homeease.backend.model.enums.BookingStage.ACCEPTED,
+                                    com.homeease.backend.model.enums.BookingStage.ON_THE_WAY,
+                                    com.homeease.backend.model.enums.BookingStage.ARRIVED,
+                                    com.homeease.backend.model.enums.BookingStage.IN_PROGRESS
+                            ));
+            for (com.homeease.backend.model.entity.Booking b : activeBookings) {
+                if (b.getWorkerPayoutSnapshot() != null) {
+                    pendingEarnings = pendingEarnings.add(b.getWorkerPayoutSnapshot());
+                } else if (b.getTotalAmount() != null) {
+                    pendingEarnings = pendingEarnings.add(b.getTotalAmount().multiply(new BigDecimal("0.80")));
+                }
+            }
+        }
+
+        BigDecimal withdrawnAmount = BigDecimal.ZERO;
+        if (payoutBatchRepository != null) {
+            for (WorkerPayoutBatch batch : payoutBatchRepository.findByWorker_WorkerIdOrderByCreatedAtDesc(worker.getWorkerId())) {
+                if (batch.getStatus() != com.homeease.backend.model.enums.PayoutStatus.FAILED
+                        && batch.getStatus() != com.homeease.backend.model.enums.PayoutStatus.REVERSED
+                        && batch.getAmount() != null) {
+                    withdrawnAmount = withdrawnAmount.add(batch.getAmount());
+                }
+            }
+        }
+
+        BigDecimal availableBalance = null;
+        if (ledgerAccountRepository != null) {
+            availableBalance = ledgerAccountRepository
+                    .findByAccountTypeAndEntityId(com.homeease.backend.model.enums.LedgerAccountType.LIABILITY_WORKER_PAYABLE, worker.getWorkerId())
+                    .map(LedgerAccount::getBalance)
+                    .orElse(null);
+        }
+        if (availableBalance == null) {
+            availableBalance = netPayout.subtract(withdrawnAmount).max(BigDecimal.ZERO);
+        }
+
+        java.time.format.DateTimeFormatter labelFmt = java.time.format.DateTimeFormatter.ofPattern("EEE", Locale.ENGLISH);
+        List<DailyEarningPoint> breakdown = new ArrayList<>();
+        for (Map.Entry<java.time.LocalDate, BigDecimal> entry : dayNetMap.entrySet()) {
+            java.time.LocalDate d = entry.getKey();
+            breakdown.add(DailyEarningPoint.builder()
+                    .date(d.toString())
+                    .label(d.format(labelFmt))
+                    .gross(dayGrossMap.getOrDefault(d, BigDecimal.ZERO))
+                    .netPayout(entry.getValue())
+                    .jobs(dayJobsMap.getOrDefault(d, 0))
+                    .build());
         }
 
         return EarningsResponse.builder()
@@ -883,6 +999,19 @@ public class WorkerService {
                 .totalCommissionPaid(commission)
                 .netPayout(netPayout)
                 .completedBookingsCount(payments.size())
+                .todayGross(todayGross)
+                .todayNetPayout(todayNet)
+                .todayJobsCount(todayJobs)
+                .weeklyGross(weeklyGross)
+                .weeklyNetPayout(weeklyNet)
+                .weeklyJobsCount(weeklyJobs)
+                .monthlyGross(monthlyGross)
+                .monthlyNetPayout(monthlyNet)
+                .monthlyJobsCount(monthlyJobs)
+                .availableBalance(availableBalance.setScale(2, java.math.RoundingMode.HALF_UP))
+                .pendingEarnings(pendingEarnings.setScale(2, java.math.RoundingMode.HALF_UP))
+                .withdrawnAmount(withdrawnAmount.setScale(2, java.math.RoundingMode.HALF_UP))
+                .dailyBreakdown(breakdown)
                 .build();
     }
 
