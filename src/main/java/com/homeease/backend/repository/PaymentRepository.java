@@ -17,6 +17,9 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
     Optional<Payment> findByBooking_BookingId(UUID bookingId);
     Optional<Payment> findByTransactionRef(String transactionRef);
     List<Payment> findByBooking_Worker_WorkerIdAndStatus(UUID workerId, TransactionState status);
+    @Query("SELECT p FROM Payment p JOIN FETCH p.booking b LEFT JOIN FETCH b.service " +
+           "WHERE b.worker.workerId = :workerId AND p.status = :status ORDER BY p.createdAt DESC")
+    List<Payment> findByWorkerAndStatusWithDetails(@Param("workerId") UUID workerId, @Param("status") TransactionState status);
     long countByBooking_Worker_WorkerIdAndStatus(UUID workerId, TransactionState status);
     long countByStatus(TransactionState status);
     List<Payment> findAllByOrderByCreatedAtDesc();

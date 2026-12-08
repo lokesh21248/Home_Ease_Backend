@@ -14,4 +14,5 @@ public interface NotificationRepository extends JpaRepository<Notification, UUID
     List<Notification> findByStatusAndScheduledAtLessThanEqual(NotifyStatus status, Instant scheduledAt);
     List<Notification> findByUser_UserIdOrderByCreatedAtDesc(UUID userId);
     List<Notification> findByWorker_WorkerIdOrderByCreatedAtDesc(UUID workerId);
+    List<Notification> findByWorker_WorkerIdOrUser_UserIdOrderByCreatedAtDesc(UUID workerId, UUID userId);
 }

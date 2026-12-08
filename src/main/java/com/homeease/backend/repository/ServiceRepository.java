@@ -5,6 +5,7 @@ import com.homeease.backend.model.enums.ServiceStatus;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -14,7 +15,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 @Repository
-public interface ServiceRepository extends JpaRepository<ServiceEntity, UUID> {
+public interface ServiceRepository extends JpaRepository<ServiceEntity, UUID>, JpaSpecificationExecutor<ServiceEntity> {
     List<ServiceEntity> findByIsActiveTrue();
     List<ServiceEntity> findByIsActiveTrueOrderByDisplayOrderAscNameAsc();
     List<ServiceEntity> findByIsActiveTrueAndIsFeaturedTrueOrderByDisplayOrderAscNameAsc();
@@ -41,10 +42,14 @@ public interface ServiceRepository extends JpaRepository<ServiceEntity, UUID> {
         SELECT s FROM ServiceEntity s
         WHERE (:active IS NULL OR s.isActive = :active)
           AND (:featured IS NULL OR s.isFeatured = :featured)
-          AND (:search IS NULL OR LOWER(s.name) LIKE LOWER(CONCAT('%', :search, '%'))
-               OR LOWER(COALESCE(s.slug, '')) LIKE LOWER(CONCAT('%', :search, '%'))
-               OR LOWER(COALESCE(s.serviceCode, '')) LIKE LOWER(CONCAT('%', :search, '%'))
-               OR LOWER(COALESCE(s.description, '')) LIKE LOWER(CONCAT('%', :search, '%')))
+          AND (
+               CAST(:search AS string) IS NULL
+               OR CAST(:search AS string) = ''
+               OR LOWER(s.name) LIKE LOWER(CONCAT('%', CAST(:search AS string), '%'))
+               OR LOWER(COALESCE(s.slug, '')) LIKE LOWER(CONCAT('%', CAST(:search AS string), '%'))
+               OR LOWER(COALESCE(s.serviceCode, '')) LIKE LOWER(CONCAT('%', CAST(:search AS string), '%'))
+               OR LOWER(COALESCE(s.description, '')) LIKE LOWER(CONCAT('%', CAST(:search AS string), '%'))
+          )
         ORDER BY s.displayOrder ASC, s.createdAt DESC
         """)
     Page<ServiceEntity> searchAdminServices(
@@ -58,10 +63,14 @@ public interface ServiceRepository extends JpaRepository<ServiceEntity, UUID> {
         WHERE (:active IS NULL OR s.isActive = :active)
           AND (:featured IS NULL OR s.isFeatured = :featured)
           AND (:status IS NULL OR s.status = :status)
-          AND (:search IS NULL OR LOWER(s.name) LIKE LOWER(CONCAT('%', :search, '%'))
-               OR LOWER(COALESCE(s.slug, '')) LIKE LOWER(CONCAT('%', :search, '%'))
-               OR LOWER(COALESCE(s.serviceCode, '')) LIKE LOWER(CONCAT('%', :search, '%'))
-               OR LOWER(COALESCE(s.description, '')) LIKE LOWER(CONCAT('%', :search, '%')))
+          AND (
+               CAST(:search AS string) IS NULL
+               OR CAST(:search AS string) = ''
+               OR LOWER(s.name) LIKE LOWER(CONCAT('%', CAST(:search AS string), '%'))
+               OR LOWER(COALESCE(s.slug, '')) LIKE LOWER(CONCAT('%', CAST(:search AS string), '%'))
+               OR LOWER(COALESCE(s.serviceCode, '')) LIKE LOWER(CONCAT('%', CAST(:search AS string), '%'))
+               OR LOWER(COALESCE(s.description, '')) LIKE LOWER(CONCAT('%', CAST(:search AS string), '%'))
+          )
         ORDER BY s.displayOrder ASC, s.createdAt DESC
         """)
     Page<ServiceEntity> searchAdminServicesWithStatus(

@@ -126,11 +126,212 @@ public class WorkerDto {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
+    public static class DailyEarningPoint {
+        private String date;
+        private String label;
+        private BigDecimal gross;
+        private BigDecimal netPayout;
+        private Integer jobs;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class EarningsResponse {
         private BigDecimal totalEarnings;
         private BigDecimal totalCommissionPaid;
         private BigDecimal netPayout;
         private Integer completedBookingsCount;
+        private BigDecimal todayGross;
+        private BigDecimal todayNetPayout;
+        private Integer todayJobsCount;
+        private BigDecimal weeklyGross;
+        private BigDecimal weeklyNetPayout;
+        private Integer weeklyJobsCount;
+        private BigDecimal monthlyGross;
+        private BigDecimal monthlyNetPayout;
+        private Integer monthlyJobsCount;
+        private BigDecimal availableBalance;
+        private BigDecimal pendingEarnings;
+        private BigDecimal withdrawnAmount;
+        private List<DailyEarningPoint> dailyBreakdown;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WalletSummaryResponse {
+        private UUID workerId;
+        private BigDecimal availableBalance;
+        private BigDecimal pendingEarnings;
+        private BigDecimal withdrawnAmount;
+        private BigDecimal totalEarnings;
+        private BigDecimal totalCommissionPaid;
+        private Integer completedBookingsCount;
+        private String currency;
+        private String bankAccountNo;
+        private String bankIfsc;
+        private Boolean payoutsEnabled;
+        private BigDecimal minWithdrawalAmount;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WalletTransactionItem {
+        private String id;
+        private String title;
+        private String description;
+        private BigDecimal amount;
+        private BigDecimal grossAmount;
+        private BigDecimal commissionAmount;
+        private String type; // credit, payout
+        private String status; // COMPLETED, INITIATED, PROCESSING, SUCCESS, FAILED
+        private String referenceId;
+        private UUID bookingId;
+        private UUID batchId;
+        private String paymentMethod;
+        private String failureReason;
+        private Instant timestamp;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class WalletWithdrawRequest {
+        private UUID userId;
+        @NotNull(message = "Withdrawal amount is required")
+        private BigDecimal amount;
+        private String idempotencyKey;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WalletWithdrawResponse {
+        private UUID batchId;
+        private BigDecimal amount;
+        private BigDecimal availableBalanceAfter;
+        private String status;
+        private String idempotencyKey;
+        private String bankAccountNo;
+        private String bankIfsc;
+        private String payoutMethod;
+        private String referenceId;
+        private String message;
+        private Instant createdAt;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WorkerPreferencesDto {
+        private String preferredLanguage;
+        private Boolean pushNotificationsEnabled;
+        private Boolean soundAlertsEnabled;
+        private Boolean smsUpdatesEnabled;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WorkerNotificationDto {
+        private UUID id;
+        private String title;
+        private String body;
+        private String type;
+        private Boolean isRead;
+        private Instant timestamp;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WorkerReviewItemDto {
+        private UUID id;
+        private UUID bookingId;
+        private String customerName;
+        private Integer rating;
+        private String comment;
+        private String serviceName;
+        private Instant createdAt;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class RatingDistributionItem {
+        private Integer stars;
+        private Integer count;
+        private Integer percentage;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WorkerReviewsResponse {
+        private Double overallRating;
+        private Integer totalReviews;
+        private List<RatingDistributionItem> starDistribution;
+        private List<WorkerReviewItemDto> reviews;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class CreateSupportTicketRequest {
+        private UUID bookingId;
+        private String category;
+        @NotBlank(message = "Subject is required")
+        private String subject;
+        @NotBlank(message = "Message is required")
+        private String message;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class SupportTicketResponse {
+        private UUID ticketId;
+        private UUID bookingId;
+        private String category;
+        private String subject;
+        private String message;
+        private String status;
+        private Instant createdAt;
     }
 
     @Getter
