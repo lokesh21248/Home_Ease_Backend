@@ -264,6 +264,14 @@ class ServiceManagementRedesignIntegrationTest {
                 .andExpect(jsonPath("$.status").value("PUBLISHED"))
                 .andExpect(jsonPath("$.isActive").value(true));
 
+        // Paged admin filter queries must succeed cleanly on PostgreSQL with and without search parameter
+        mockMvc.perform(as(admin, get("/api/v1/admin/services?status=PUBLISHED")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items").isArray());
+        mockMvc.perform(as(admin, get("/api/v1/admin/services?status=PUBLISHED&search=kitchen")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].serviceId").value(serviceId.toString()));
+
         // 3. Hourly Quote test: 120 mins = 60 min base (600) + 2 x 30m intervals (400) = 1000 + 18% GST (180) = 1180
         mockMvc.perform(post("/api/v1/services/" + serviceId + "/quote")
                         .contentType(MediaType.APPLICATION_JSON)

@@ -18,6 +18,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -437,12 +439,39 @@ public class CatalogService {
 
     @Transactional(readOnly = true)
     public PagedServicesResponse getAdminServicesPaged(String search, Boolean isActive, Boolean isFeatured, ServiceStatus status, int page, int size) {
-        String cleanSearch = (search != null && !search.isBlank()) ? search.trim() : null;
+        String cleanSearch = (search != null && !search.isBlank()) ? search.trim().toLowerCase(Locale.ROOT) : null;
         int safePage = Math.max(0, page);
         int safeSize = Math.min(Math.max(1, size), 100);
-        Page<ServiceEntity> resultPage = (status != null)
-                ? serviceRepository.searchAdminServicesWithStatus(cleanSearch, isActive, isFeatured, status, PageRequest.of(safePage, safeSize))
-                : serviceRepository.searchAdminServices(cleanSearch, isActive, isFeatured, PageRequest.of(safePage, safeSize));
+        Specification<ServiceEntity> spec = (root, query, cb) -> {
+            List<jakarta.persistence.criteria.Predicate> predicates = new ArrayList<>();
+            if (isActive != null) {
+                predicates.add(cb.equal(root.get("isActive"), isActive));
+            }
+            if (isFeatured != null) {
+                predicates.add(cb.equal(root.get("isFeatured"), isFeatured));
+            }
+            if (status != null) {
+                predicates.add(cb.equal(root.get("status"), status));
+            }
+            if (cleanSearch != null) {
+                String pattern = "%" + cleanSearch + "%";
+                predicates.add(cb.or(
+                        cb.like(cb.lower(root.get("name")), pattern),
+                        cb.like(cb.lower(cb.coalesce(root.get("slug"), "")), pattern),
+                        cb.like(cb.lower(cb.coalesce(root.get("serviceCode"), "")), pattern),
+                        cb.like(cb.lower(cb.coalesce(root.get("description"), "")), pattern)
+                ));
+            }
+            return predicates.isEmpty()
+                    ? cb.conjunction()
+                    : cb.and(predicates.toArray(new jakarta.persistence.criteria.Predicate[0]));
+        };
+        PageRequest pageable = PageRequest.of(
+                safePage,
+                safeSize,
+                Sort.by(Sort.Order.asc("displayOrder"), Sort.Order.desc("createdAt"))
+        );
+        Page<ServiceEntity> resultPage = serviceRepository.findAll(spec, pageable);
         List<BookableServiceAdminResponse> items = resultPage.getContent().stream()
                 .map(this::mapServiceToAdminResponse)
                 .collect(Collectors.toList());
