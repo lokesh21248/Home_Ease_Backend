@@ -3,6 +3,7 @@ name: Deploy HomeEase to AWS EC2
 on:
   push:
     branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   # Tests must pass before anything is deployed (previously every push to main deployed with -DskipTests).
@@ -26,8 +27,7 @@ jobs:
           username: ${{ secrets.SSH_USERNAME || secrets.EC2_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY || secrets.EC2_SSH_KEY }}
           port: ${{ secrets.SSH_PORT || 22 }}
-          command_timeout: 15m
-          script_stop: true
+          command_timeout: 20m
           script: |
             set -e
             echo "📥 Navigating to project directory..."
@@ -61,8 +61,10 @@ jobs:
               env_val() {
                 (grep -E "^$1=" .env || true) | tail -n 1 | cut -d= -f2- | tr -d '\r'
               }
-              db_u="$(env_val DB_USER)"; [ -z "$db_u" ] && db_u="$(env_val SPRING_DATASOURCE_USERNAME)"
-              db_p="$(env_val DB_PASS)"; [ -z "$db_p" ] && db_p="$(env_val SPRING_DATASOURCE_PASSWORD)"
+              db_u="$(env_val DB_USER)"
+              if [ -z "$db_u" ]; then db_u="$(env_val SPRING_DATASOURCE_USERNAME)"; fi
+              db_p="$(env_val DB_PASS)"
+              if [ -z "$db_p" ]; then db_p="$(env_val SPRING_DATASOURCE_PASSWORD)"; fi
               jwt_s="$(env_val JWT_SECRET)"
               if [ -z "$db_u" ] || [ -z "$db_p" ] || [ -z "$jwt_s" ]; then
                 echo "❌ Missing required secret in .env (DB_USER, DB_PASS, and JWT_SECRET are required)."
@@ -95,9 +97,9 @@ jobs:
               }
               core_ok=false
               track_ok=false
-              for i in $(seq 1 24); do
-                http_ok http://127.0.0.1:8080/api/v1/health && core_ok=true || true
-                http_ok http://127.0.0.1:8082/api/v1/health && track_ok=true || true
+              for i in $(seq 1 36); do
+                if http_ok http://127.0.0.1:8080/api/v1/health; then core_ok=true; fi
+                if http_ok http://127.0.0.1:8082/api/v1/health; then track_ok=true; fi
                 if [ "$core_ok" = true ] && [ "$track_ok" = true ]; then
                   break
                 fi
