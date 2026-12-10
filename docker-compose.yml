@@ -30,6 +30,8 @@ services:
       # Optional managed Redis (e.g. Upstash): rediss://default:<password>@host:6379. When set it
       # overrides REDIS_HOST/PORT/PASSWORD above. Leave unset to use the local redis container.
       - REDIS_URL=${REDIS_URL:-}
+      - JVM_MAX_RAM_PERCENTAGE=${BACKEND_JVM_MAX_RAM_PERCENTAGE:-38.0}
+      - JVM_MAX_METASPACE=${BACKEND_JVM_MAX_METASPACE:-192m}
     depends_on:
       redis:
         condition: service_healthy
@@ -38,7 +40,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 30s
+      start_period: 60s
 
   # Microservice 1: Spatial Dispatch & Worker Matching
   dispatch-service:
@@ -82,6 +84,8 @@ services:
       # Optional managed Redis (e.g. Upstash): rediss://default:<password>@host:6379. When set it
       # overrides REDIS_HOST/PORT/PASSWORD above. Leave unset to use the local redis container.
       - REDIS_URL=${REDIS_URL:-}
+      - JVM_MAX_RAM_PERCENTAGE=${TRACKING_JVM_MAX_RAM_PERCENTAGE:-20.0}
+      - JVM_MAX_METASPACE=${TRACKING_JVM_MAX_METASPACE:-112m}
     depends_on:
       redis:
         condition: service_healthy

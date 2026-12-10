@@ -59,6 +59,8 @@ class DockerAndPaaSConfigTest {
                     .contains("-Xss256k")
                     .contains("-XX:+ExitOnOutOfMemoryError");
         }
+        assertThat(Files.readString(Path.of("Dockerfile")))
+                .contains("-XX:MaxMetaspaceSize=${JVM_MAX_METASPACE:-192m}");
     }
 
     @Test

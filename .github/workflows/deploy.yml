@@ -97,11 +97,16 @@ jobs:
               }
               core_ok=false
               track_ok=false
-              for i in $(seq 1 36); do
+              for i in $(seq 1 48); do
                 if http_ok http://127.0.0.1:8080/api/v1/health; then core_ok=true; fi
                 if http_ok http://127.0.0.1:8082/api/v1/health; then track_ok=true; fi
                 if [ "$core_ok" = true ] && [ "$track_ok" = true ]; then
-                  break
+                  sleep 5
+                  if http_ok http://127.0.0.1:8080/api/v1/health && http_ok http://127.0.0.1:8082/api/v1/health; then
+                    break
+                  fi
+                  core_ok=false
+                  track_ok=false
                 fi
                 sleep 5
               done
