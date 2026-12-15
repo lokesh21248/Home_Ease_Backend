@@ -39,6 +39,12 @@ nginx   soft    nofile   65536
 nginx   hard    nofile   65536
 EOF
 
+if [ -d /etc/letsencrypt/live ] && [ -f /etc/nginx/conf.d/homeease.conf ] && [ "${OVERWRITE_NGINX:-false}" != "true" ]; then
+    echo "🔒 Existing Let's Encrypt TLS & /etc/nginx/conf.d/homeease.conf detected. Preserving host Nginx & SSL (set OVERWRITE_NGINX=true to force)."
+    nginx -t
+    exit 0
+fi
+
 # ── 3. Write main nginx.conf ─────────────────────────────────────────────────
 cat > /etc/nginx/nginx.conf <<'NGINX_MAIN'
 user nginx;

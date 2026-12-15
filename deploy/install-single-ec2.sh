@@ -241,22 +241,28 @@ fi
 # ══════════════════════════════════════════════════════════════════════════════
 echo ""
 echo "── Installing Nginx configuration ────────────────────"
-mkdir -p /var/www/certbot
+if [ -d /etc/letsencrypt/live ] && [ -f /etc/nginx/conf.d/homeease.conf ] && [ "${OVERWRITE_NGINX:-false}" != "true" ]; then
+    echo "  🔒 Existing Let's Encrypt TLS & host Nginx config detected (/etc/nginx/conf.d/homeease.conf). Skipping overwrite (set OVERWRITE_NGINX=true to force)."
+    nginx -t
+    systemctl reload nginx || systemctl start nginx
+else
+    mkdir -p /var/www/certbot
 
-# Remove any existing default site that conflicts
-rm -f /etc/nginx/sites-enabled/default
-rm -f /etc/nginx/conf.d/default.conf
+    # Remove any existing default site that conflicts
+    rm -f /etc/nginx/sites-enabled/default
+    rm -f /etc/nginx/conf.d/default.conf
 
-# Install our configurations (from repository)
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-cp "${REPO_DIR}/nginx/nginx.conf"                        /etc/nginx/nginx.conf
-cp "${REPO_DIR}/nginx/conf.d/homeease_tracking.conf"    /etc/nginx/conf.d/homeease.conf
+    # Install our configurations (from repository)
+    REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+    cp "${REPO_DIR}/nginx/nginx.conf"                        /etc/nginx/nginx.conf
+    cp "${REPO_DIR}/nginx/conf.d/homeease_tracking.conf"    /etc/nginx/conf.d/homeease.conf
 
-nginx -t
-echo "  ✅ Nginx configuration is valid."
-systemctl enable nginx
-systemctl reload nginx || systemctl start nginx
-echo "  ✅ Nginx started."
+    nginx -t
+    echo "  ✅ Nginx configuration is valid."
+    systemctl enable nginx
+    systemctl reload nginx || systemctl start nginx
+    echo "  ✅ Nginx started."
+fi
 
 # ══════════════════════════════════════════════════════════════════════════════
 # STEP 5 – Obtain Let's Encrypt TLS certificate (optional)

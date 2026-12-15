@@ -4,9 +4,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
 
@@ -17,12 +20,17 @@ import java.util.*;
 public class GeoService {
 
     private static final Logger logger = LoggerFactory.getLogger(GeoService.class);
+    private static final int DEFAULT_CONNECT_TIMEOUT_MS = 2000;
+    private static final int DEFAULT_READ_TIMEOUT_MS = 5000;
 
     private final RestTemplate restTemplate;
     private final ObjectMapper objectMapper;
 
     @Value("${homeease.google.maps.api-key:}")
     private String googleMapsApiKey;
+
+    @Value("${homeease.routes.google.api-key:}")
+    private String googleRoutesApiKey;
 
     private static class RouteCacheEntry {
         final Map<String, Object> data;
@@ -125,15 +133,40 @@ public class GeoService {
                     }
                 }
             }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Pincode geocode lookup HTTP {} for {}", e.getStatusCode().value(), cleanPin);
         } catch (Exception e) {
-            logger.debug("Pincode geocode lookup failed for {}: {}", cleanPin, e.getMessage());
+            logger.debug("Pincode geocode lookup failed for {}: {}", cleanPin, sanitizeError(e));
         }
         return null;
     }
 
+    @Autowired
     public GeoService(ObjectMapper objectMapper) {
-        this.restTemplate = new RestTemplate();
+        this(objectMapper, createBoundedRestTemplate(DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS));
+    }
+
+    GeoService(ObjectMapper objectMapper, RestTemplate restTemplate) {
+        this.restTemplate = restTemplate;
         this.objectMapper = objectMapper;
+    }
+
+    private static RestTemplate createBoundedRestTemplate(int connectTimeoutMs, int readTimeoutMs) {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(connectTimeoutMs);
+        factory.setReadTimeout(readTimeoutMs);
+        return new RestTemplate(factory);
+    }
+
+    static String sanitizeError(Throwable e) {
+        if (e == null) {
+            return "unknown";
+        }
+        String msg = e.getMessage();
+        if (msg == null || msg.isBlank()) {
+            return e.getClass().getSimpleName();
+        }
+        return msg.replaceAll("(?i)([?&]key=)[^&\\s\"']+", "$1<redacted>");
     }
 
     private String getEffectiveGoogleMapsKey() {
@@ -142,6 +175,17 @@ public class GeoService {
         }
         String env = System.getenv("GOOGLE_MAPS_API_KEY");
         return env != null ? env.trim() : "";
+    }
+
+    private String getEffectiveRoutesKey() {
+        if (googleRoutesApiKey != null && !googleRoutesApiKey.isBlank()) {
+            return googleRoutesApiKey.trim();
+        }
+        String env = System.getenv("GOOGLE_ROUTES_API_KEY");
+        if (env != null && !env.isBlank()) {
+            return env.trim();
+        }
+        return getEffectiveGoogleMapsKey();
     }
 
     /**
@@ -223,8 +267,10 @@ public class GeoService {
                     }
                 }
             }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Google Places (New) autocomplete HTTP {}: {}", e.getStatusCode().value(), extractGoogleErrorStatus(e.getResponseBodyAsString()));
         } catch (Exception e) {
-            logger.warn("Google Places (New) autocomplete request failed: {}", e.getMessage());
+            logger.warn("Google Places (New) autocomplete request failed: {}", sanitizeError(e));
         }
         return Collections.emptyList();
     }
@@ -242,6 +288,9 @@ public class GeoService {
         Map<String, Object> result = new HashMap<>();
         result.put("placeId", placeId);
         resolvePlaceCoordinates(placeId, key, result);
+        if (!result.containsKey("lat") || !result.containsKey("lon")) {
+            return Collections.emptyMap();
+        }
         return result;
     }
 
@@ -257,7 +306,7 @@ public class GeoService {
             if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
                 JsonNode node = objectMapper.readTree(response.getBody());
                 JsonNode loc = node.path("location");
-                if (!loc.isMissingNode()) {
+                if (!loc.isMissingNode() && loc.has("latitude") && loc.has("longitude")) {
                     targetMap.put("lat", loc.path("latitude").asDouble());
                     targetMap.put("lon", loc.path("longitude").asDouble());
                 }
@@ -265,7 +314,53 @@ public class GeoService {
                     targetMap.put("displayName", node.path("formattedAddress").asText());
                 }
             }
-        } catch (Exception ignored) {
+        } catch (HttpStatusCodeException e) {
+            logger.debug("Google Places (New) place detail HTTP {}: {}", e.getStatusCode().value(), extractGoogleErrorStatus(e.getResponseBodyAsString()));
+        } catch (Exception e) {
+            logger.debug("Google Places (New) place detail failed: {}", sanitizeError(e));
+        }
+
+        if (targetMap.containsKey("lat") && targetMap.containsKey("lon")) {
+            return;
+        }
+
+        // Fallback to Google Geocoding API by place_id when Places API (New) is not enabled on the server key.
+        try {
+            URI uri = UriComponentsBuilder.fromHttpUrl("https://maps.googleapis.com/maps/api/geocode/json")
+                    .queryParam("place_id", placeId)
+                    .queryParam("key", key)
+                    .build()
+                    .toUri();
+            ResponseEntity<String> response = restTemplate.getForEntity(uri, String.class);
+            if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+                JsonNode root = objectMapper.readTree(response.getBody());
+                if ("OK".equalsIgnoreCase(root.path("status").asText(""))) {
+                    JsonNode first = root.path("results").get(0);
+                    if (first != null) {
+                        JsonNode loc = first.path("geometry").path("location");
+                        if (loc.has("lat") && loc.has("lng")) {
+                            targetMap.put("lat", loc.path("lat").asDouble());
+                            targetMap.put("lon", loc.path("lng").asDouble());
+                        }
+                        if (first.hasNonNull("formatted_address")) {
+                            targetMap.put("displayName", first.path("formatted_address").asText());
+                        }
+                        Map<String, Object> addrMap = parseGoogleAddressComponents(first.path("address_components"));
+                        if (!addrMap.isEmpty()) {
+                            targetMap.put("address", addrMap);
+                            targetMap.put("pincode", addrMap.getOrDefault("pincode", addrMap.get("postcode")));
+                            targetMap.put("city", addrMap.get("city"));
+                            targetMap.put("state", addrMap.get("state"));
+                        }
+                    }
+                } else {
+                    logger.warn("Google Geocoding place_id returned status: {}", root.path("status").asText(""));
+                }
+            }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Google Geocoding place_id HTTP {}", e.getStatusCode().value());
+        } catch (Exception e) {
+            logger.warn("Google Geocoding place_id failed: {}", sanitizeError(e));
         }
     }
 
@@ -305,8 +400,10 @@ public class GeoService {
                     logger.warn("Google Geocoding search returned status: {}", status);
                 }
             }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Google Geocode search HTTP {}", e.getStatusCode().value());
         } catch (Exception e) {
-            logger.warn("Google Geocode search failed: {}", e.getMessage());
+            logger.warn("Google Geocode search failed: {}", sanitizeError(e));
         }
         return Collections.emptyList();
     }
@@ -375,8 +472,10 @@ public class GeoService {
                     logger.warn("Google Reverse Geocoding returned status: {}", status);
                 }
             }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Google Reverse Geocoding HTTP {}", e.getStatusCode().value());
         } catch (Exception e) {
-            logger.warn("Google Reverse Geocoding failed: {}", e.getMessage());
+            logger.warn("Google Reverse Geocoding failed: {}", sanitizeError(e));
         }
         return Collections.emptyMap();
     }
@@ -403,9 +502,9 @@ public class GeoService {
             return cached.data;
         }
 
-        String googleKey = getEffectiveGoogleMapsKey();
+        String googleKey = getEffectiveRoutesKey();
         if (googleKey.isBlank()) {
-            logger.warn("Google Maps API key not configured for directions routing");
+            logger.warn("Google Maps/Routes API key not configured for directions routing");
             return Collections.emptyMap();
         }
 
@@ -489,8 +588,10 @@ public class GeoService {
                     return result;
                 }
             }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Google Routes API v2 HTTP {}: {}", e.getStatusCode().value(), extractGoogleErrorStatus(e.getResponseBodyAsString()));
         } catch (Exception e) {
-            logger.warn("Google Routes API v2 compute failed: {}", e.getMessage());
+            logger.warn("Google Routes API v2 compute failed: {}", sanitizeError(e));
         }
         return Collections.emptyMap();
     }
@@ -545,10 +646,29 @@ public class GeoService {
                     logger.warn("Google Directions API returned status: {}", status);
                 }
             }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Google Directions API HTTP {}", e.getStatusCode().value());
         } catch (Exception e) {
-            logger.warn("Google Directions API failed: {}", e.getMessage());
+            logger.warn("Google Directions API failed: {}", sanitizeError(e));
         }
         return Collections.emptyMap();
+    }
+
+    private String extractGoogleErrorStatus(String body) {
+        try {
+            if (body == null || body.isBlank()) {
+                return "UNKNOWN";
+            }
+            JsonNode root = objectMapper.readTree(body);
+            String status = root.path("error").path("status").asText("");
+            if (!status.isEmpty()) {
+                return status;
+            }
+            status = root.path("status").asText("");
+            return status.isEmpty() ? "UNKNOWN" : status;
+        } catch (Exception ignored) {
+            return "UNKNOWN";
+        }
     }
 
     /**

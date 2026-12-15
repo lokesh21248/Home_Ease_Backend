@@ -14,6 +14,7 @@ SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 JOURNALCTL="${JOURNALCTL:-journalctl}"
 NGINX_LOG_DIR="${NGINX_LOG_DIR:-/var/log/nginx}"
 ROUTES_URL="${ROUTES_URL:-https://routes.googleapis.com/directions/v2:computeRoutes}"
+GEOCODE_URL="${GEOCODE_URL:-https://maps.googleapis.com/maps/api/geocode/json}"
 SINCE="${SINCE:-24 hours ago}"
 BOOKING="${1:-}"
 
@@ -35,6 +36,22 @@ for unit in "$CORE" "$TRACKING" nginx; do
 done
 [ -z "$CORE" ] && echo "core unit not found (homeease-core / homeease-backend)"
 [ -z "$TRACKING" ] && echo "tracking unit not found (homeease-tracking)"
+
+COMPOSE_ENV=""
+if [ -z "$CORE" ] && [ -z "$TRACKING" ]; then
+  for candidate in "${COMPOSE_ENV_FILE:-}" ".env" "$HOME/Home_Ease_Backend/.env"; do
+    [ -n "$candidate" ] && [ -f "$candidate" ] && { COMPOSE_ENV="$candidate"; break; }
+  done
+  if command -v docker >/dev/null 2>&1; then
+    echo "--- Docker Compose containers ---"
+    $SUDO docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null | grep -E "NAMES|homeease" || true
+  fi
+fi
+
+compose_val() {
+  [ -n "$COMPOSE_ENV" ] || return 1
+  $SUDO grep -h "^$1=" "$COMPOSE_ENV" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '\r' | sed -E "s/^[\"']//; s/[\"']$//"
+}
 
 check_url() {
   local code
@@ -82,18 +99,28 @@ if [ -n "$CORE" ] && [ -n "$TRACKING" ]; then
   if [ "$a" = "$b" ]; then echo "Redis server: same in core and tracking (${a##* })"
   else echo "Redis server: DIFFERENT -> core cannot see the worker's GPS (route answers WORKER_LOCATION_UNAVAILABLE)"; fi
   unset a b
+elif [ -n "$COMPOSE_ENV" ]; then
+  jwt_c="$(compose_val JWT_SECRET || true)"
+  echo "Docker Compose .env found ($COMPOSE_ENV); core & tracking share this env_file"
+  echo "JWT_SECRET set: $([ -n "$jwt_c" ] && echo yes || echo no)"
+  unset jwt_c
 else
   echo "skipped: units not found"
 fi
 
-echo "--- Google Routes API with the core service's key ---"
-key=""; source_name=""
+echo "--- Google Routes & Geocoding APIs with the server's key ---"
+key=""; source_name=""; geocode_key=""
 if [ -n "$CORE" ]; then
   if defined_empty "$CORE" GOOGLE_ROUTES_API_KEY; then
     echo "GOOGLE_ROUTES_API_KEY is defined but EMPTY: core then has no routing key (it does not fall back). Remove the line or set it."
   fi
   key="$(unit_value "$CORE" GOOGLE_ROUTES_API_KEY)"; source_name=GOOGLE_ROUTES_API_KEY
   if [ -z "$key" ]; then key="$(unit_value "$CORE" GOOGLE_MAPS_API_KEY)"; source_name=GOOGLE_MAPS_API_KEY; fi
+  geocode_key="$(unit_value "$CORE" GOOGLE_MAPS_API_KEY)"
+elif [ -n "$COMPOSE_ENV" ]; then
+  key="$(compose_val GOOGLE_ROUTES_API_KEY || true)"; source_name=GOOGLE_ROUTES_API_KEY
+  if [ -z "$key" ]; then key="$(compose_val GOOGLE_MAPS_API_KEY || true)"; source_name=GOOGLE_MAPS_API_KEY; fi
+  geocode_key="$(compose_val GOOGLE_MAPS_API_KEY || true)"
 fi
 if [ -z "$key" ]; then
   echo "no server routing key readable -> route answers ROUTING_NOT_CONFIGURED if it is really unset (run with sudo)"
@@ -103,9 +130,21 @@ else
     -H @"$tmp/h" -H 'Content-Type: application/json' -H 'X-Goog-FieldMask: routes.distanceMeters,routes.polyline.encodedPolyline' \
     -d '{"origin":{"location":{"latLng":{"latitude":17.3616,"longitude":78.4747}}},"destination":{"location":{"latLng":{"latitude":17.4504,"longitude":78.3810}}},"travelMode":"DRIVE"}' || true)"
   if [ "$code" = 200 ] && grep -q 'encodedPolyline' "$tmp/body"; then
-    echo "$source_name: HTTP 200, road polyline returned"
+    echo "$source_name (Routes API): HTTP 200, road polyline returned"
   else
-    echo "$source_name: HTTP ${code:-none} $(grep -oE '"(status|reason)"[[:space:]]*:[[:space:]]*"[A-Z_]+"' "$tmp/body" 2>/dev/null | sed -E 's/.*"([A-Z_]+)"$/\1/' | tr '\n' ' ')"
+    echo "$source_name (Routes API): HTTP ${code:-none} $(grep -oE '"(status|reason)"[[:space:]]*:[[:space:]]*"[A-Z_]+"' "$tmp/body" 2>/dev/null | sed -E 's/.*"([A-Z_]+)"$/\1/' | tr '\n' ' ')"
+  fi
+  if [ -n "$geocode_key" ]; then
+    ( umask 077; printf 'url = "%s?latlng=17.4485,78.3748&key=%s"\n' "$GEOCODE_URL" "$geocode_key" > "$tmp/geo.cfg" ); unset geocode_key
+    gcode="$(curl --silent --max-time 10 --output "$tmp/gbody" --write-out '%{http_code}' -K "$tmp/geo.cfg" || true)"
+    gstatus="$(grep -oE '"status"[[:space:]]*:[[:space:]]*"[A-Z_]+"' "$tmp/gbody" 2>/dev/null | head -n1 | sed -E 's/.*"([A-Z_]+)"$/\1/' || true)"
+    if [ "$gcode" = 200 ] && [ "$gstatus" = "OK" ]; then
+      echo "GOOGLE_MAPS_API_KEY (Geocoding API): HTTP 200, status OK"
+    else
+      echo "GOOGLE_MAPS_API_KEY (Geocoding API): HTTP ${gcode:-none} status=${gstatus:-unknown}"
+    fi
+  else
+    echo "GOOGLE_MAPS_API_KEY (Geocoding API): not set"
   fi
   rm -rf "$tmp"
 fi

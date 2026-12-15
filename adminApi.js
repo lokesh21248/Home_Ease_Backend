@@ -1,14 +1,14 @@
 import axios from 'axios';
 
 // ==========================================
-// Base URLs for Production AWS EC2 (3.107.161.126)
+// Base URLs for Production AWS EC2 (52.65.234.74)
 // ==========================================
-export const GATEWAY_BASE_URL = 'https://3-107-161-126.sslip.io';
+export const GATEWAY_BASE_URL = 'https://52-65-234-74.sslip.io';
 export const MONOLITH_BASE_URL = `${GATEWAY_BASE_URL}/api/v1`;
 export const DISPATCH_BASE_URL = `${GATEWAY_BASE_URL}/api/v1`;
 export const TRACKING_BASE_URL = `${GATEWAY_BASE_URL}/api/v1/tracking`;
 export const NOTIFY_BASE_URL   = `${GATEWAY_BASE_URL}/api/v1`;
-export const WS_BASE_URL       = 'wss://3-107-161-126.sslip.io/ws';
+export const WS_BASE_URL       = 'wss://52-65-234-74.sslip.io/ws';
 
 // Monolith Admin API Axios Client
 export const adminClient = axios.create({

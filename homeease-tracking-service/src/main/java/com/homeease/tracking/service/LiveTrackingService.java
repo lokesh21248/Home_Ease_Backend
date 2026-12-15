@@ -26,8 +26,10 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
 
@@ -217,7 +219,10 @@ public class LiveTrackingService {
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
         this.messagingTemplate = messagingTemplate;
-        this.restTemplate = new RestTemplate();
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(2000);
+        factory.setReadTimeout(5000);
+        this.restTemplate = new RestTemplate(factory);
     }
 
     @PostConstruct
@@ -407,7 +412,18 @@ public class LiveTrackingService {
         if (envKey != null && !envKey.isBlank()) {
             return envKey.trim();
         }
+        String routesEnvKey = System.getenv("GOOGLE_ROUTES_API_KEY");
+        if (routesEnvKey != null && !routesEnvKey.isBlank()) {
+            return routesEnvKey.trim();
+        }
         return "";
+    }
+
+    private static String sanitizeError(Throwable e) {
+        if (e == null || e.getMessage() == null || e.getMessage().isBlank()) {
+            return e == null ? "unknown" : e.getClass().getSimpleName();
+        }
+        return e.getMessage().replaceAll("(?i)([?&]key=)[^&\\s\"']+", "$1<redacted>");
     }
 
     /**
@@ -1223,8 +1239,10 @@ public class LiveTrackingService {
                     return result;
                 }
             }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Google Routes API v2 compute HTTP {} in tracking service", e.getStatusCode().value());
         } catch (Exception e) {
-            logger.warn("Google Routes API v2 compute failed in tracking service: {}", e.getMessage());
+            logger.warn("Google Routes API v2 compute failed in tracking service: {}", sanitizeError(e));
         }
         return Collections.emptyMap();
     }
@@ -1281,8 +1299,10 @@ public class LiveTrackingService {
                     }
                 }
             }
+        } catch (HttpStatusCodeException e) {
+            logger.warn("Google Directions API HTTP {} in tracking service", e.getStatusCode().value());
         } catch (Exception e) {
-            logger.warn("Google Directions API failed in tracking service: {}", e.getMessage());
+            logger.warn("Google Directions API failed in tracking service: {}", sanitizeError(e));
         }
         return Collections.emptyMap();
     }

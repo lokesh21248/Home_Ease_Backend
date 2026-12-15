@@ -85,7 +85,12 @@ jobs:
               $DOCKER compose build tracking-service
 
               echo "🚀 Starting Core, Tracking, and Redis containers..."
+              # Preserve host /etc/nginx and /etc/letsencrypt SSL config: never run a competing Nginx container or overwrite host TLS certs.
               $DOCKER compose up -d --remove-orphans redis backend tracking-service
+              if command -v nginx >/dev/null 2>&1; then
+                echo "🔒 Verifying host Nginx configuration remains intact (untouched by deploy)..."
+                sudo nginx -t
+              fi
 
               echo "🩺 Waiting for Core (:8080) and Tracking (:8082) health endpoints..."
               http_ok() {

@@ -176,6 +176,17 @@ class DockerAndPaaSConfigTest {
                 .contains("compose up -d --remove-orphans redis backend tracking-service")
                 .contains("http://127.0.0.1:8080/api/v1/health")
                 .contains("http://127.0.0.1:8082/api/v1/health")
-                .contains("JWT_SECRET");
+                .contains("JWT_SECRET")
+                .doesNotContain("certbot")
+                .doesNotContain("nginx.conf")
+                .contains("sudo nginx -t");
+
+        String composeYml = Files.readString(Path.of("docker-compose.yml"));
+        assertThat(composeYml)
+                .doesNotContainPattern("(?m)[\"\\s-]80:80\\b")
+                .doesNotContainPattern("(?m)[\"\\s-]443:443\\b");
+
+        String installSingle = Files.readString(Path.of("deploy/install-single-ec2.sh"));
+        assertThat(installSingle).contains("OVERWRITE_NGINX:-false");
     }
 }
