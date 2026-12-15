@@ -70,6 +70,7 @@ class BookingKafkaIntegrationTest {
     //    fast at Flyway, which is the honest "blocked" state.
     // ---------------------------------------------------------------------------------------------------------
     private static com.github.fppt.jedismock.RedisServer inProcessRedis;
+    private static io.zonky.test.db.postgres.embedded.EmbeddedPostgres embeddedPostgres;
 
     @org.springframework.test.context.DynamicPropertySource
     static void infrastructure(org.springframework.test.context.DynamicPropertyRegistry registry) throws Exception {
@@ -83,13 +84,49 @@ class BookingKafkaIntegrationTest {
             registry.add("spring.datasource.url", () -> jdbcUrl);
             registry.add("spring.datasource.username", () -> System.getenv().getOrDefault("TEST_POSTGIS_USER", "postgres"));
             registry.add("spring.datasource.password", () -> System.getenv().getOrDefault("TEST_POSTGIS_PASSWORD", ""));
+        } else {
+            embeddedPostgres = io.zonky.test.db.postgres.embedded.EmbeddedPostgres.start();
+            java.nio.file.Path migrations = migrationsWithoutPostgis();
+            registry.add("spring.datasource.url",
+                    () -> embeddedPostgres.getJdbcUrl("postgres", "postgres") + "&stringtype=unspecified");
+            registry.add("spring.datasource.username", () -> "postgres");
+            registry.add("spring.datasource.password", () -> "");
+            registry.add("spring.flyway.enabled", () -> "true");
+            registry.add("spring.flyway.locations", () -> "filesystem:" + migrations.toAbsolutePath());
+            registry.add("spring.jpa.hibernate.ddl-auto", () -> "none");
         }
+    }
+
+    private static java.nio.file.Path migrationsWithoutPostgis() throws java.io.IOException {
+        java.nio.file.Path source = java.nio.file.Path.of("src/main/resources/db/migration/postgresql");
+        java.nio.file.Path target = java.nio.file.Files.createTempDirectory("flyway-kafka-e2e");
+        try (var files = java.nio.file.Files.list(source)) {
+            for (java.nio.file.Path f : (Iterable<java.nio.file.Path>) files.filter(p -> p.toString().endsWith(".sql"))::iterator) {
+                String sql = java.nio.file.Files.readString(f, java.nio.charset.StandardCharsets.UTF_8);
+                String name = f.getFileName().toString();
+                if (name.startsWith("V24__")) {
+                    sql = "-- V24 PostGIS skipped for EmbeddedPostgres\n";
+                } else if (name.startsWith("V17__")) {
+                    int from = sql.indexOf("CREATE EXTENSION IF NOT EXISTS postgis;");
+                    String endMarker = "EXECUTE FUNCTION sync_worker_location();";
+                    int to = sql.indexOf(endMarker);
+                    if (from >= 0 && to > from) {
+                        sql = sql.substring(0, from) + "-- PostGIS skipped\n" + sql.substring(to + endMarker.length());
+                    }
+                }
+                java.nio.file.Files.writeString(target.resolve(name), sql, java.nio.charset.StandardCharsets.UTF_8);
+            }
+        }
+        return target;
     }
 
     @org.junit.jupiter.api.AfterAll
     static void stopInProcessRedis() throws Exception {
         if (inProcessRedis != null) {
             inProcessRedis.stop();
+        }
+        if (embeddedPostgres != null) {
+            embeddedPostgres.close();
         }
     }
 

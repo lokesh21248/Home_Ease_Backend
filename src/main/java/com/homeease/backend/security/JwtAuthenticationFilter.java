@@ -84,13 +84,14 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 return bookingId.equalsIgnoreCase(request.getParameter("bookingId"));
             }
             String id = "(?i:" + bookingId + ")";
-            return path.matches("/bookings/" + id + "(/(status|pin|service-pin|events|session))?")
+            return path.matches("/bookings/" + id + "(/(status|pin|service-pin|events|session|extensions))?")
                     || path.matches("/tracking/" + id + "(/(history|route|location))?")
                     || path.matches("/tracking/(latest|session)/" + id);
         }
         if ("POST".equals(method)) {
             return path.equals("/slot-holds") || path.equals("/coupons/validate") || path.equals("/user/fcm-token")
-                    || path.matches("/bookings/(?i:" + bookingId + ")/(cancel|retry-dispatch|retry-matching|rating)");
+                    || path.matches("/bookings/(?i:" + bookingId + ")/(cancel|retry-dispatch|retry-matching|rating)")
+                    || path.matches("/bookings/(?i:" + bookingId + ")/extensions/" + GUEST_ID + "/(approve|reject)");
         }
         return "DELETE".equals(method) && path.matches("/slot-holds/" + GUEST_ID);
     }
@@ -112,13 +113,15 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             return GUEST_PUBLIC_READ.matcher(path).matches()
                     || path.equals("/user/me") || path.equals("/users/me")
                     || path.equals("/bookings/my-bookings")
-                    || path.matches("/bookings/" + GUEST_ID + "(/(status|pin|service-pin|events|session))?")
+                    || path.matches("/bookings/" + GUEST_ID + "(/(status|pin|service-pin|events|session|extensions))?")
                     || path.startsWith("/tracking/");
         }
         if ("POST".equals(method)) {
             return path.equals("/bookings") || path.equals("/bookings/instant") || path.equals("/bookings/scheduled")
+                    || path.equals("/bookings/validate")
                     || path.equals("/slot-holds") || path.equals("/coupons/validate") || path.equals("/user/fcm-token")
-                    || path.matches("/bookings/" + GUEST_ID + "/(cancel|retry-dispatch|retry-matching|rating)");
+                    || path.matches("/bookings/" + GUEST_ID + "/(cancel|retry-dispatch|retry-matching|rating)")
+                    || path.matches("/bookings/" + GUEST_ID + "/extensions/" + GUEST_ID + "/(approve|reject)");
         }
         return "DELETE".equals(method) && path.matches("/slot-holds/" + GUEST_ID);
     }

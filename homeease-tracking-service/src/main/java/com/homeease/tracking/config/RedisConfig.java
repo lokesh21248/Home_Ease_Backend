@@ -49,10 +49,10 @@ public class RedisConfig {
     @Value("${spring.data.redis.password:}")
     private String redisPassword;
 
-    @Value("${spring.data.redis.timeout:2000ms}")
+    @Value("${spring.data.redis.timeout:5000ms}")
     private Duration commandTimeout;
 
-    @Value("${spring.data.redis.connect-timeout:1000ms}")
+    @Value("${spring.data.redis.connect-timeout:5000ms}")
     private Duration connectTimeout;
 
     @Value("${spring.data.redis.ssl.enabled:${REDIS_SSL_ENABLED:false}}")
@@ -150,12 +150,17 @@ public class RedisConfig {
             serverConfig.setPassword(target.password());
         }
 
-        // Connection pool: keeps warm connections ready for sub-millisecond GPS ingestion
+        // Connection pool: avoid bursting 4 parallel TLS handshakes against serverless Upstash (minIdle=0 for SSL)
+        // and size maxWait to at least connectTimeout/commandTimeout so TLS handshakes never abort at 500ms.
+        Duration effectiveMaxWait = commandTimeout.compareTo(connectTimeout) >= 0 ? commandTimeout : connectTimeout;
+        if (effectiveMaxWait.compareTo(Duration.ofMillis(500)) < 0) {
+            effectiveMaxWait = Duration.ofMillis(500);
+        }
         GenericObjectPoolConfig<?> poolConfig = new GenericObjectPoolConfig<>();
-        poolConfig.setMinIdle(4);
+        poolConfig.setMinIdle(target.ssl() ? 0 : 4);
         poolConfig.setMaxIdle(16);
         poolConfig.setMaxTotal(64);
-        poolConfig.setMaxWait(Duration.ofMillis(500));
+        poolConfig.setMaxWait(effectiveMaxWait);
         poolConfig.setTestOnBorrow(false);
         poolConfig.setTestOnReturn(false);
         poolConfig.setTestWhileIdle(true);
@@ -175,8 +180,6 @@ public class RedisConfig {
                 .build();
         ClientOptions clientOptions = ClientOptions.builder()
                 .autoReconnect(true)
-                .pingBeforeActivateConnection(true)
-                .disconnectedBehavior(ClientOptions.DisconnectedBehavior.REJECT_COMMANDS)
                 .timeoutOptions(TimeoutOptions.enabled(commandTimeout))
                 .socketOptions(socketOptions)
                 .build();

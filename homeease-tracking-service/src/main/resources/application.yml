@@ -17,8 +17,8 @@ spring:
       password: ${REDIS_PASSWORD:}
       # REDIS_URL (rediss://default:<password>@host:6379) is mapped to spring.data.redis.url by
       # RedisUrlEnvironmentPostProcessor and overrides host/port/password; rediss:// enables TLS.
-      timeout: ${REDIS_COMMAND_TIMEOUT:2000ms}
-      connect-timeout: ${REDIS_CONNECT_TIMEOUT:5000ms}
+      timeout: ${REDIS_COMMAND_TIMEOUT:5000ms}
+      connect-timeout: ${REDIS_CONNECT_TIMEOUT:8000ms}
       ssl:
         enabled: ${SPRING_DATA_REDIS_SSL_ENABLED:${REDIS_SSL_ENABLED:false}}
 

@@ -46,7 +46,6 @@ public class RedisConfig {
 
             ClientOptions clientOptions = ClientOptions.builder()
                     .autoReconnect(true)
-                    .pingBeforeActivateConnection(true)
                     .timeoutOptions(TimeoutOptions.enabled(commandTimeout))
                     .socketOptions(socketOptions)
                     .build();

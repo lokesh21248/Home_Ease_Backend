@@ -152,6 +152,12 @@ public class ServiceSessionService {
             throw new SecurityException("Unauthorized: Only the assigned worker may complete this service.");
         }
 
+        if (booking.getStatus() == BookingStage.COMPLETED) {
+            throw new com.homeease.backend.exception.BookingNoLongerAvailableException(
+                    "Service session for booking " + booking.getBookingId() + " is already completed."
+            );
+        }
+
         ServiceSession session = sessionRepository.findActiveSessionForBooking(booking.getBookingId())
                 .orElseThrow(() -> new IllegalStateException("No active service session for booking " + booking.getBookingId()));
 
