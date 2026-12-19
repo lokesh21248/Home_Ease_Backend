@@ -515,11 +515,13 @@ public class ServiceDefaultResolutionService {
             firstSubServiceId = defaultSub.getSubServiceId();
             int qty = (requestedQuantity != null && requestedQuantity > 0) ? requestedQuantity : 1;
             BigDecimal unitPrice = effectiveBase;
-            int minDuration = resolveEffectiveMinutes(service);
+            int defaultDuration = resolveEffectiveMinutes(service);
+            int minDuration = service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0
+                    ? service.getMinDurationMinutes() : defaultDuration;
             int maxDuration = (service.getMaxDurationMinutes() != null && service.getMaxDurationMinutes() >= minDuration)
                     ? service.getMaxDurationMinutes()
                     : Math.max(minDuration, 240);
-            int mins = minDuration;
+            int mins = defaultDuration;
 
             if (packageId != null && packageRepository != null) {
                 ServicePackage pkg = packageRepository.findByPackageIdAndService_ServiceId(packageId, service.getServiceId())

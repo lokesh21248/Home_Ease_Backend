@@ -233,7 +233,7 @@ public class ScheduledBookingService {
 
             int bufferMins = (service.getBufferDurationMinutes() != null && service.getBufferDurationMinutes() >= 0)
                     ? service.getBufferDurationMinutes() : 0;
-            Instant scheduledEndInstant = scheduledStartInstant.plus(Math.max(15, totalEstimatedMins), ChronoUnit.MINUTES);
+            Instant scheduledEndInstant = scheduledStartInstant.plus(Math.max(1, totalEstimatedMins), ChronoUnit.MINUTES);
             Instant bufferedWindowEnd = scheduledEndInstant.plus(bufferMins, ChronoUnit.MINUTES);
             LocalTime slotEndTime = scheduledEndInstant.atZone(IST_ZONE).toLocalTime();
 

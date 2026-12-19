@@ -75,7 +75,7 @@ public class AdminServiceManagementDto {
         private BigDecimal additionalIntervalPrice;
 
         private String durationUnit;
-        @Min(value = 5, message = "Duration interval must be >= 5")
+        @Min(value = 1, message = "Duration interval must be >= 1")
         private Integer durationIntervalMinutes;
         @Min(value = 1, message = "Default duration must be >= 1")
         private Integer defaultDurationMinutes;
@@ -168,7 +168,7 @@ public class AdminServiceManagementDto {
         private BigDecimal additionalIntervalPrice;
 
         private String durationUnit;
-        @Min(value = 5, message = "Duration interval must be >= 5 minutes")
+        @Min(value = 1, message = "Duration interval must be >= 1 minute")
         private Integer durationIntervalMinutes;
         @Min(value = 1, message = "Default duration must be >= 1 minute")
         private Integer defaultDurationMinutes;
@@ -234,7 +234,7 @@ public class AdminServiceManagementDto {
         @DecimalMin(value = "0.0")
         private BigDecimal additionalIntervalPrice;
         private String durationUnit;
-        @Min(5)
+        @Min(1)
         private Integer durationIntervalMinutes;
         @Min(1)
         private Integer defaultDurationMinutes;

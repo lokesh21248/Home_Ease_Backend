@@ -201,6 +201,70 @@ class DynamicDurationPricingAndExtensionTest {
     }
 
     @Test
+    @DisplayName("Custom positive minutes expand stale bounds and preserve distinct default, pricing and short bookings")
+    void customShortDurationsAreAccepted() throws Exception {
+        ensurePincodeSeeded();
+        User admin = newUser(UserRole.ADMIN, "Admin Custom Minutes");
+        User customer = newUser(UserRole.CUSTOMER, "Customer Custom Minutes");
+        User workerUser = newUser(UserRole.WORKER, "Worker Custom Minutes");
+        JsonNode created = json(mockMvc.perform(as(admin, post("/api/v1/admin/services"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {
+                          "name": "Custom Minute Cleaning",
+                          "slug": "custom-minute-cleaning",
+                          "imageUrl": "https://cdn.homeease.in/short.jpg",
+                          "basePrice": 35,
+                          "pricingType": "FIXED",
+                          "minDurationMinutes": 60,
+                          "maxDurationMinutes": 240,
+                          "defaultDurationMinutes": 10,
+                          "durationIntervalMinutes": 1,
+                          "workerPayout": 25,
+                          "bookingTypes": ["INSTANT", "SCHEDULED"],
+                          "durationOptions": [
+                            {"minutes": 5, "price": 35, "isDefault": false, "active": true},
+                            {"minutes": 10, "price": 50, "isDefault": true, "active": true},
+                            {"minutes": 17, "price": 70, "isDefault": false, "active": true}
+                          ]
+                        }
+                        """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.minDurationMinutes").value(5))
+                .andExpect(jsonPath("$.defaultDurationMinutes").value(10))
+                .andExpect(jsonPath("$.durationIntervalMinutes").value(1))
+                .andExpect(jsonPath("$.durationOptions.length()").value(3)));
+        UUID serviceId = UUID.fromString(created.get("serviceId").asText());
+        seedVerifiedWorker(workerUser, serviceId);
+        mockMvc.perform(as(admin, post("/api/v1/admin/services/{id}/durations", serviceId))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"minutes\":3,\"price\":20,\"isActive\":true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.minutes").value(3));
+        mockMvc.perform(get("/api/v1/services/{id}", serviceId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.minDurationMinutes").value(3))
+                .andExpect(jsonPath("$.defaultDurationMinutes").value(10));
+        mockMvc.perform(as(admin, post("/api/v1/admin/services/{id}/durations", serviceId))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"minutes\":0,\"price\":20}"))
+                .andExpect(status().isBadRequest());
+        LocalDate day = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(2);
+        mockMvc.perform(as(customer, post("/api/v1/bookings/validate"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {
+                          "serviceId":"%s", "bookingType":"SCHEDULED",
+                          "requestedDurationMinutes":5, "pincode":"%s",
+                          "userLat":%s,"userLng":%s,"scheduledDate":"%s","timeSlot":"14:00"
+                        }
+                        """.formatted(serviceId, PINCODE, CUSTOMER_LAT, CUSTOMER_LNG, day)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.valid").value(true))
+                .andExpect(jsonPath("$.durationMinutes").value(5));
+    }
+
+    @Test
     @DisplayName("Admin duration rules validate bounds/duplicates/defaults, support reorder, preserve booking snapshots, and validate buffer conflicts + extensions")
     void fullDynamicDurationAndExtensionFlow() throws Exception {
         ensurePincodeSeeded();

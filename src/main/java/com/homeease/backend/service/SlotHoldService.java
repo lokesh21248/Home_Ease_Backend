@@ -188,7 +188,7 @@ public class SlotHoldService {
      */
     public List<SlotWindow> getSlots(UUID serviceId, String pincode, LocalDate date, Integer durationMinutes) {
         String cleanPincode = (pincode != null && !pincode.isBlank()) ? pincode.trim().replaceAll("\\D", "") : "GLOBAL";
-        int durKey = (durationMinutes != null && durationMinutes >= 15) ? durationMinutes : 0;
+        int durKey = (durationMinutes != null && durationMinutes >= 1) ? durationMinutes : 0;
         String cacheKey = String.format("cache:slots:%s:%s:%s:%d", serviceId, cleanPincode, date, durKey);
 
         // Check Redis cache first
@@ -225,7 +225,7 @@ public class SlotHoldService {
         }
 
         Map<String, Integer> workerSlotCapacity = Collections.emptyMap();
-        if (durationMinutes != null && durationMinutes >= 15 && workerAvailabilityService != null) {
+        if (durationMinutes != null && durationMinutes >= 1 && workerAvailabilityService != null) {
             try {
                 List<com.homeease.backend.dto.BookingDto.AvailableSlotDto> dynamic = workerAvailabilityService
                         .getAvailableTimeSlots(date, serviceId, null, "GLOBAL".equals(pincode) ? null : pincode, durationMinutes);
@@ -250,7 +250,7 @@ public class SlotHoldService {
             if (!workerSlotCapacity.isEmpty() && workerSlotCapacity.containsKey(startKey)) {
                 remaining = Math.min(remaining, workerSlotCapacity.get(startKey));
             }
-            LocalTime displayEnd = (durationMinutes != null && durationMinutes >= 15)
+            LocalTime displayEnd = (durationMinutes != null && durationMinutes >= 1)
                     ? cfg.getStartTime().plusMinutes(durationMinutes)
                     : cfg.getEndTime();
 

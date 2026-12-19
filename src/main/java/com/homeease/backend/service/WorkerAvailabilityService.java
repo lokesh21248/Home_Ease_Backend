@@ -442,17 +442,17 @@ public class WorkerAvailabilityService {
                 ? serviceRepository.findById(serviceId).orElse(null) : null;
         int defaultServiceDurationMins = settings.getSlotDurationMins() != null ? settings.getSlotDurationMins() : 60;
         if (targetService != null) {
-            if (targetService.getDefaultDurationMinutes() != null && targetService.getDefaultDurationMinutes() >= 15) {
+            if (targetService.getDefaultDurationMinutes() != null && targetService.getDefaultDurationMinutes() >= 1) {
                 defaultServiceDurationMins = targetService.getDefaultDurationMinutes();
-            } else if (targetService.getMinDurationMinutes() != null && targetService.getMinDurationMinutes() >= 15) {
+            } else if (targetService.getMinDurationMinutes() != null && targetService.getMinDurationMinutes() >= 1) {
                 defaultServiceDurationMins = targetService.getMinDurationMinutes();
             }
         }
-        int effectiveServiceDurationMins = (requestedDurationMinutes != null && requestedDurationMinutes >= 15)
+        int effectiveServiceDurationMins = (requestedDurationMinutes != null && requestedDurationMinutes >= 1)
                 ? requestedDurationMinutes
                 : defaultServiceDurationMins;
         int stepMinutes = (targetService != null && targetService.getDurationIntervalMinutes() != null
-                && targetService.getDurationIntervalMinutes() >= 15)
+                && targetService.getDurationIntervalMinutes() >= 1)
                 ? Math.min(60, targetService.getDurationIntervalMinutes())
                 : Math.min(60, defaultServiceDurationMins);
         int bufferDurationMins = (targetService != null && targetService.getBufferDurationMinutes() != null)
