@@ -308,7 +308,7 @@ public class InstantBookingService {
         Instant now = Instant.now();
         int bufferMins = (service.getBufferDurationMinutes() != null && service.getBufferDurationMinutes() >= 0)
                 ? service.getBufferDurationMinutes() : 15;
-        Instant scheduledEnd = now.plus(Math.max(15, totalEstimatedMins), ChronoUnit.MINUTES);
+        Instant scheduledEnd = now.plus(Math.max(1, totalEstimatedMins), ChronoUnit.MINUTES);
         String pinCode = String.format("%04d", new SecureRandom().nextInt(10000));
 
         Booking booking = Booking.builder()

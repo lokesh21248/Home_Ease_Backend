@@ -352,6 +352,7 @@ public class AdminServiceDetailManagementService {
         ServiceEntity service = serviceRepository.findById(serviceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + serviceId));
         validateDurationOptionInputs(service, req.getMinutes(), req.getPrice(), req.getOriginalPrice(), req.getWorkerPayout(), null);
+        includeDurationInBounds(service, req.getMinutes());
 
         boolean makeDefault = Boolean.TRUE.equals(req.getIsDefault());
         List<ServiceDuration> existing = durationRepository.findByService_ServiceIdOrderByDisplayOrderAscMinutesAsc(serviceId);
@@ -385,7 +386,9 @@ public class AdminServiceDetailManagementService {
         d = durationRepository.save(d);
         if (makeDefault) {
             service.setDefaultDurationMinutes(d.getMinutes());
+            service.setEstimatedMinutes(d.getMinutes());
         }
+        ensureSingleActiveDefault(service);
         bumpPricingAndSync(service, "SERVICE_PRICING_UPDATED");
 
         return toDurationDto(d);
@@ -401,6 +404,7 @@ public class AdminServiceDetailManagementService {
         BigDecimal nextOriginal = req.getOriginalPrice() != null ? req.getOriginalPrice() : d.getOriginalPrice();
         BigDecimal nextPayout = req.getWorkerPayout() != null ? req.getWorkerPayout() : d.getWorkerPayout();
         validateDurationOptionInputs(service, nextMinutes, nextPrice, nextOriginal, nextPayout, durationId);
+        includeDurationInBounds(service, nextMinutes);
 
         if (req.getMinutes() != null) d.setMinutes(req.getMinutes());
         if (req.getLabel() != null && !req.getLabel().isBlank()) {
@@ -467,8 +471,8 @@ public class AdminServiceDetailManagementService {
             service.setMaxDurationMinutes(req.getMaxDurationMinutes());
         }
         if (req.getDurationIntervalMinutes() != null) {
-            if (req.getDurationIntervalMinutes() < 5) {
-                throw new BadRequestException("durationIntervalMinutes must be at least 5 minutes.");
+            if (req.getDurationIntervalMinutes() < 1) {
+                throw new BadRequestException("durationIntervalMinutes must be a positive integer.");
             }
             service.setDurationIntervalMinutes(req.getDurationIntervalMinutes());
         }
@@ -572,10 +576,7 @@ public class AdminServiceDetailManagementService {
 
         Set<Integer> seenMinutes = new HashSet<>();
         int defaultCount = 0;
-        int minBound = (service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0)
-                ? service.getMinDurationMinutes() : 15;
-        int maxBound = (service.getMaxDurationMinutes() != null && service.getMaxDurationMinutes() >= minBound)
-                ? service.getMaxDurationMinutes() : Math.max(minBound, 240);
+
 
         for (DurationOptionPayload p : payloads) {
             if (p.getMinutes() == null || p.getMinutes() < 1) {
@@ -583,10 +584,6 @@ public class AdminServiceDetailManagementService {
             }
             if (!seenMinutes.add(p.getMinutes())) {
                 throw new BadRequestException("Duplicate duration option detected: " + p.getMinutes() + " minutes.");
-            }
-            if (p.getMinutes() < minBound || p.getMinutes() > maxBound) {
-                throw new BadRequestException("Duration option " + p.getMinutes()
-                        + " minutes must be within service min (" + minBound + ") and max (" + maxBound + ") minutes.");
             }
             if (p.getPrice() == null || p.getPrice().compareTo(BigDecimal.ZERO) <= 0) {
                 throw new BadRequestException("Price for " + p.getMinutes() + " minutes must be strictly positive.");
@@ -607,6 +604,12 @@ public class AdminServiceDetailManagementService {
         }
         if (defaultCount > 1) {
             throw new BadRequestException("Only one duration option can be marked as default.");
+        }
+
+        // Explicit minute options may extend the generation range. All validation is
+        // complete before changing any service bounds.
+        for (DurationOptionPayload p : payloads) {
+            includeDurationInBounds(service, p.getMinutes());
         }
 
         // Preserve durationIds for matched minutes when existing bookings/cart items reference them
@@ -664,12 +667,17 @@ public class AdminServiceDetailManagementService {
             Integer defaultOverride) {
         int minDur = (minOverride != null && minOverride > 0) ? minOverride : (service.getMinDurationMinutes() != null ? service.getMinDurationMinutes() : 60);
         int maxDur = (maxOverride != null && maxOverride >= minDur) ? maxOverride : Math.max(minDur, service.getMaxDurationMinutes() != null ? service.getMaxDurationMinutes() : minDur);
-        int step = (intervalOverride != null && intervalOverride >= 5) ? intervalOverride : (service.getDurationIntervalMinutes() != null && service.getDurationIntervalMinutes() >= 5 ? service.getDurationIntervalMinutes() : 30);
+        int step = (intervalOverride != null && intervalOverride >= 1) ? intervalOverride : (service.getDurationIntervalMinutes() != null && service.getDurationIntervalMinutes() >= 1 ? service.getDurationIntervalMinutes() : 30);
         int defDur = (defaultOverride != null && defaultOverride > 0) ? defaultOverride : (service.getDefaultDurationMinutes() != null ? service.getDefaultDurationMinutes() : minDur);
 
+        long optionCount = ((long) maxDur - minDur) / step + 1;
+        if (optionCount > 1000) {
+            throw new BadRequestException("Auto-generation exceeds 1000 options. Use manual durations or a larger interval.");
+        }
         List<DurationOptionPayload> generated = new ArrayList<>();
         int order = 0;
-        for (int m = minDur; m <= maxDur && generated.size() < 24; m += step) {
+        for (long value = minDur; value <= maxDur; value += step) {
+            int m = (int) value;
             BigDecimal calcPrice = resolutionService != null
                     ? resolutionService.calculatePriceForMinutes(service, m)
                     : (service.getBasePrice() != null ? service.getBasePrice() : BigDecimal.ZERO);
@@ -693,6 +701,15 @@ public class AdminServiceDetailManagementService {
         return generated;
     }
 
+    private void includeDurationInBounds(ServiceEntity service, int minutes) {
+        int min = service.getMinDurationMinutes() != null && service.getMinDurationMinutes() > 0
+                ? service.getMinDurationMinutes() : minutes;
+        int max = service.getMaxDurationMinutes() != null
+                ? Math.max(min, service.getMaxDurationMinutes()) : min;
+        service.setMinDurationMinutes(Math.min(min, minutes));
+        service.setMaxDurationMinutes(Math.max(max, minutes));
+    }
+
     private void validateDurationOptionInputs(
             ServiceEntity service,
             Integer minutes,
@@ -702,11 +719,6 @@ public class AdminServiceDetailManagementService {
             UUID excludeDurationId) {
         if (minutes == null || minutes < 1) {
             throw new BadRequestException("Duration minutes must be a positive integer.");
-        }
-        int minBound = service.getMinDurationMinutes() != null ? service.getMinDurationMinutes() : 15;
-        int maxBound = service.getMaxDurationMinutes() != null ? Math.max(minBound, service.getMaxDurationMinutes()) : Math.max(minBound, 240);
-        if (minutes < minBound || minutes > maxBound) {
-            throw new BadRequestException("Duration (" + minutes + " mins) must be within [" + minBound + ", " + maxBound + "] minutes.");
         }
         if (price == null || price.compareTo(BigDecimal.ZERO) <= 0) {
             throw new BadRequestException("Duration price must be greater than zero.");
@@ -757,6 +769,7 @@ public class AdminServiceDetailManagementService {
         } else {
             service.setDefaultDurationMinutes(defaults.get(0).getMinutes());
         }
+        service.setEstimatedMinutes(service.getDefaultDurationMinutes());
     }
 
     private DurationDto toDurationDto(ServiceDuration d) {
@@ -962,6 +975,9 @@ public class AdminServiceDetailManagementService {
         if (service == null) return;
         service.setPricingVersion((service.getPricingVersion() != null ? service.getPricingVersion() : 1) + 1);
         ServiceEntity saved = serviceRepository.save(service);
+        if (resolutionService != null) {
+            resolutionService.ensureAndSyncDefaultSubService(saved);
+        }
         syncOutbox(saved, eventType);
     }
 

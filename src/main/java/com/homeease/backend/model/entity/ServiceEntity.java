@@ -279,8 +279,8 @@ public class ServiceEntity {
         if (this.durationUnit == null || this.durationUnit.isBlank()) {
             this.durationUnit = "MINUTES";
         }
-        if (this.durationIntervalMinutes == null || this.durationIntervalMinutes < 5) {
-            this.durationIntervalMinutes = Math.max(5, this.additionalIntervalMinutes);
+        if (this.durationIntervalMinutes == null || this.durationIntervalMinutes < 1) {
+            this.durationIntervalMinutes = Math.max(1, this.additionalIntervalMinutes);
         }
         if (this.defaultDurationMinutes == null || this.defaultDurationMinutes <= 0) {
             this.defaultDurationMinutes = this.minDurationMinutes;

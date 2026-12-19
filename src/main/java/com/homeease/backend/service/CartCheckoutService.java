@@ -133,7 +133,8 @@ public class CartCheckoutService {
             base = item.getUnitPrice();
         }
         if (svc != null && requestedDurationMinutes != null && requestedDurationMinutes > 0) {
-            int minDur = resolution().resolveEffectiveMinutes(svc);
+            int minDur = svc.getMinDurationMinutes() != null && svc.getMinDurationMinutes() > 0
+                    ? svc.getMinDurationMinutes() : resolution().resolveEffectiveMinutes(svc);
             int maxDur = (svc.getMaxDurationMinutes() != null && svc.getMaxDurationMinutes() >= minDur)
                     ? svc.getMaxDurationMinutes()
                     : Math.max(minDur, 240);
@@ -370,7 +371,7 @@ public class CartCheckoutService {
                 totalMinutes += resolution().resolveEffectiveMinutes(item.getService()) * qty;
             }
         }
-        totalMinutes = Math.max(30, totalMinutes);
+        totalMinutes = Math.max(1, totalMinutes);
 
         Instant scheduledAt;
         Instant scheduledEndAt;
