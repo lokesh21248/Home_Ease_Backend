@@ -23,6 +23,6 @@ EXPOSE 8082
 USER homeease
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
-  CMD sh -c 'wget -q --spider "http://127.0.0.1:${SERVER_PORT:-${PORT:-8082}}/api/v1/health" || exit 1'
+  CMD sh -c 'wget -q --spider "http://127.0.0.1:${PORT:-${SERVER_PORT:-8082}}/api/v1/health" || exit 1'
 
 ENTRYPOINT ["sh", "-c", "exec java -XX:+UseContainerSupport -XX:+UseSerialGC -XX:InitialRAMPercentage=15.0 -XX:MaxRAMPercentage=${JVM_MAX_RAM_PERCENTAGE:-50.0} -XX:MaxMetaspaceSize=${JVM_MAX_METASPACE:-80m} -XX:ReservedCodeCacheSize=24m -XX:MaxDirectMemorySize=16m -Xss256k -XX:+ExitOnOutOfMemoryError -Djava.security.egd=file:/dev/./urandom ${JAVA_OPTS:-} -jar app.jar"]

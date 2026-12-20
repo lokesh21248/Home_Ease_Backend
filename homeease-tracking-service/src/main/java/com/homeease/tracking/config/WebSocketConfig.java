@@ -27,15 +27,23 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         config.setApplicationDestinationPrefixes("/app");
     }
 
+    @org.springframework.beans.factory.annotation.Value("${homeease.security.browser-origins:*}")
+    private String browserOrigins = "*";
+
+    private String[] allowedBrowserOrigins() {
+        return java.util.Arrays.stream(browserOrigins.split(","))
+                .map(String::trim).filter(s -> !s.isEmpty()).toArray(String[]::new);
+    }
+
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
         // Pure WebSockets for Mobile Apps (React Native / Android / iOS native WebSocket)
         registry.addEndpoint("/ws", "/ws/websocket")
-                .setAllowedOriginPatterns("*");
+                .setAllowedOriginPatterns(allowedBrowserOrigins());
 
         // SockJS fallback for Web Browsers
         registry.addEndpoint("/ws")
-                .setAllowedOriginPatterns("*")
+                .setAllowedOriginPatterns(allowedBrowserOrigins())
                 .withSockJS();
     }
 

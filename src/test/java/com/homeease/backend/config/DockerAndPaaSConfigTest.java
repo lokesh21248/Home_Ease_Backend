@@ -98,7 +98,7 @@ class DockerAndPaaSConfigTest {
                 .contains("credentials-json: ${FIREBASE_CREDENTIALS_JSON:}");
 
         String prodYml = Files.readString(Path.of("src/main/resources/application-prod.yml"));
-        assertThat(prodYml).contains("port: ${SERVER_PORT:${PORT:8080}}");
+        assertThat(prodYml).contains("port: ${PORT:${SERVER_PORT:8080}}");
 
         for (String svc : List.of("homeease-tracking-service", "homeease-dispatch-service", "homeease-notification-service")) {
             String yml = Files.readString(Path.of(svc, "src/main/resources/application.yml"));

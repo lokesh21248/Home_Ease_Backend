@@ -53,11 +53,13 @@ class WorkflowFilesTest {
         Map<String, Object> ci = load("ci.yml");
         // YAML 1.1 parses the key "on" as boolean true
         Map<String, Object> triggers = (Map<String, Object>) (ci.containsKey("on") ? ci.get("on") : ci.get(Boolean.TRUE));
-        assertThat(triggers).containsKeys("pull_request", "workflow_call");
+        assertThat(triggers).containsKeys("pull_request", "push", "workflow_call");
         assertThat(Files.readString(Path.of(".github/workflows/ci.yml"))).doesNotContain("systemctl").doesNotContain("ssh-action");
         Map<String, Object> jobs = (Map<String, Object>) ci.get("jobs");
         assertThat(jobs).containsKeys("unit", "integration-postgis");
-        assertThat(((Map<String, Object>) jobs.get("integration-postgis")).get("continue-on-error")).isEqualTo(true);
+        assertThat(String.valueOf(((Map<String, Object>) jobs.get("integration-postgis")).get("continue-on-error")))
+                .contains("github.event_name", "railway-migration-20261220");
+        assertThat(jobs).containsKey("railway-container-build");
     }
 
     @Test

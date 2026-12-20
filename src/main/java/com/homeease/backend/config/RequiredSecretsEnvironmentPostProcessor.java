@@ -64,6 +64,32 @@ public class RequiredSecretsEnvironmentPostProcessor implements EnvironmentPostP
             throw new IllegalStateException("Refusing to start: the 'dev'/'test'/'local' profile must not be combined with "
                     + "'prod'/'production'. Development profiles contain throw-away credentials.");
         }
+        if (profiles.contains("railway")) {
+            if (!profiles.contains("prod") || relaxed) {
+                throw new IllegalStateException("Railway requires SPRING_PROFILES_ACTIVE=prod,railway");
+            }
+            // Both services must use Railway's authenticated private Redis endpoint, never
+            // a localhost fallback, old Upstash URL or public Redis TCP proxy.
+            if ((resolve(environment, "DB_HOST") == null || resolve(environment, "DB_HOST").isBlank())
+                    && (resolve(environment, "SPRING_DATASOURCE_URL") == null
+                    || resolve(environment, "SPRING_DATASOURCE_URL").isBlank())) {
+                throw new IllegalStateException("Railway requires explicit DB_HOST or SPRING_DATASOURCE_URL");
+            }
+            String redisUrl = resolve(environment, "REDIS_URL");
+            boolean valid = false;
+            try {
+                java.net.URI uri = java.net.URI.create(redisUrl == null ? "" : redisUrl);
+                valid = ("redis".equals(uri.getScheme()) || "rediss".equals(uri.getScheme()))
+                        && uri.getHost() != null && uri.getHost().endsWith(".railway.internal")
+                        && uri.getUserInfo() != null && uri.getUserInfo().contains(":")
+                        && !uri.getUserInfo().substring(uri.getUserInfo().indexOf(':') + 1).isBlank();
+            } catch (IllegalArgumentException ignored) {
+                // Never echo a connection URL, which may contain the password.
+            }
+            if (!valid) {
+                throw new IllegalStateException("Railway requires an authenticated private REDIS_URL reference");
+            }
+        }
         if (relaxed) {
             return;
         }

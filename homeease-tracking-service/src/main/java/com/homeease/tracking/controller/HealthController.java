@@ -61,8 +61,12 @@ public class HealthController {
      *
      * Returns 503 if Redis is unreachable so load balancers can drain this node.
      */
+    @Value("${homeease.tracking.health-detail-enabled:true}")
+    private boolean detailEnabled = true;
+
     @GetMapping("/detail")
     public ResponseEntity<Map<String, Object>> detail() {
+        if (!detailEnabled) return ResponseEntity.notFound().build();
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("service", applicationName);
         response.put("port", serverPort);
