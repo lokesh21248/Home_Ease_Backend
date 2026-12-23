@@ -26,7 +26,12 @@ public class LatestFixReader {
      * @param receivedAtMs server receipt time when present (immune to the partner phone's clock), else device time
      */
     public record LatestFix(double lat, double lng, long receivedAtMs, long deviceTimestampMs,
-                            Double accuracyM, Double speedMps, Double headingDeg, boolean trackingActive) {
+                            Double accuracyM, Double speedMps, Double headingDeg, Long sequenceNumber,
+                            boolean trackingActive) {
+        public LatestFix(double lat, double lng, long receivedAtMs, long deviceTimestampMs,
+                         Double accuracyM, Double speedMps, Double headingDeg, boolean trackingActive) {
+            this(lat, lng, receivedAtMs, deviceTimestampMs, accuracyM, speedMps, headingDeg, null, trackingActive);
+        }
     }
 
     private final RedisTemplate<String, String> redisTemplate;
@@ -87,9 +92,11 @@ public class LatestFixReader {
                 return Optional.empty(); // no trustworthy time: cannot be called fresh
             }
             boolean active = !n.has("trackingActive") || n.path("trackingActive").asBoolean(true);
+            Long seq = n.hasNonNull("sequenceNumber") && n.get("sequenceNumber").isNumber()
+                    ? n.get("sequenceNumber").asLong() : null;
             return Optional.of(new LatestFix(lat, lng, received, device,
                     num(n, "accuracy", "accuracyMeters"), num(n, "speed", "speedMetersPerSecond"),
-                    num(n, "bearing", "heading"), active));
+                    num(n, "bearing", "heading"), seq, active));
         } catch (Exception e) {
             log.warn("Unreadable latest-fix payload: {}", e.getClass().getSimpleName());
             return Optional.empty();

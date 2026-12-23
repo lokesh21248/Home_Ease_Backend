@@ -30,7 +30,11 @@ public class TrackingApiException extends RuntimeException {
         /** Too many wrong PINs: verification is locked for a while. */
         PIN_LOCKED(HttpStatus.TOO_MANY_REQUESTS, true),
         /** PIN requested before the partner arrived. */
-        PIN_NOT_AVAILABLE(HttpStatus.CONFLICT, false);
+        PIN_NOT_AVAILABLE(HttpStatus.CONFLICT, false),
+        /** Duplicate or backward sequence/timestamp GPS fix rejected. */
+        DUPLICATE_OR_STALE_FIX(HttpStatus.CONFLICT, false),
+        /** Redis storage is temporarily unavailable; caller must retain latest fix and retry with backoff. */
+        TRACKING_PERSISTENCE_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, true);
 
         private final HttpStatus status;
         private final boolean retryable;

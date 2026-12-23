@@ -85,6 +85,31 @@ public class TrackingSocketHandler {
         trackingService.updateWorkerLocation(bookingId, workerUserId, locationPayload);
     }
 
+    /**
+     * WebSocket Reconnection Snapshot Recovery:
+     * Immediately pushes the latest known tracking position to the booking tracking topics
+     * when a reconnected verified participant requests a snapshot.
+     */
+    @MessageMapping({ "/tracking/{bookingId}/snapshot", "/track/{bookingId}/snapshot" })
+    public void requestSnapshot(
+            @DestinationVariable("bookingId") String bookingIdStr,
+            SimpMessageHeaderAccessor headers) {
+        if (signedInUser(headers) == null) {
+            return;
+        }
+        UUID bookingId;
+        try {
+            bookingId = UUID.fromString(bookingIdStr.trim());
+        } catch (Exception e) {
+            return;
+        }
+        var latest = trackingService.getLatestLocation(bookingId);
+        if (latest != null && Boolean.TRUE.equals(latest.getFound())) {
+            messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, latest);
+            messagingTemplate.convertAndSend("/topic/track/" + bookingId, latest);
+        }
+    }
+
     private static UUID signedInUser(SimpMessageHeaderAccessor headers) {
         Object user = headers == null || headers.getSessionAttributes() == null ? null
                 : headers.getSessionAttributes()

@@ -149,12 +149,14 @@ public class BookingCancellationService {
             });
         }
 
-        // Clean tracking caches in Redis and stop tracking session
+        // Clean tracking caches in Redis and stop tracking session immediately
         try {
             redisTemplate.delete("tracking:assignment:" + bookingId);
             redisTemplate.delete("tracking:booking:" + bookingId);
             redisTemplate.delete("homeease:tracking:" + bookingId + ":location");
             redisTemplate.delete("homeease:tracking:" + bookingId + ":route");
+            redisTemplate.delete("tracking:seq:" + bookingId);
+            redisTemplate.delete("tracking:device:" + bookingId);
         } catch (Exception ignored) {}
 
         if (trackingService != null) {

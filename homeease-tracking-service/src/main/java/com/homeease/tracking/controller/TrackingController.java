@@ -1,5 +1,6 @@
 package com.homeease.tracking.controller;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homeease.tracking.dto.LocationPayload;
 import com.homeease.tracking.exception.RateLimitExceededException;
 import com.homeease.tracking.exception.TrackingAuthorizationUnavailableException;
@@ -8,17 +9,19 @@ import com.homeease.tracking.exception.TrackingPersistenceUnavailableException;
 import com.homeease.tracking.security.JwtTokenValidator;
 import com.homeease.tracking.security.TrackingAccessGuard;
 import com.homeease.tracking.service.LiveTrackingService;
+import com.homeease.tracking.util.RetryBackoffPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 @RestController
 @RequestMapping({ "/api/v1/tracking", "/api/tracking" })
@@ -33,6 +36,7 @@ public class TrackingController {
     private final LiveTrackingService trackingService;
     private final JwtTokenValidator jwtValidator;
     private final TrackingAccessGuard accessGuard;
+    private final ObjectMapper objectMapper = new ObjectMapper();
 
     public TrackingController(LiveTrackingService trackingService,
             JwtTokenValidator jwtValidator,
@@ -128,10 +132,10 @@ public class TrackingController {
             return ResponseEntity.status(HttpStatus.GONE).body(body);
         } catch (TrackingAuthorizationUnavailableException e) {
             logger.error("Tracking authorization unavailable for booking {}: {}", payload.getBookingId(), e.getMessage());
-            return errorResponse(HttpStatus.SERVICE_UNAVAILABLE, "ERROR", "TRACKING_AUTH_UNAVAILABLE", true, e.getMessage());
+            return retryableServiceUnavailable("TRACKING_AUTH_UNAVAILABLE", e.getMessage());
         } catch (TrackingPersistenceUnavailableException e) {
             logger.error("Tracking Redis persistence unavailable for booking {}: {}", payload.getBookingId(), e.getMessage());
-            return errorResponse(HttpStatus.SERVICE_UNAVAILABLE, "ERROR", "TRACKING_PERSISTENCE_UNAVAILABLE", true, e.getMessage());
+            return retryableServiceUnavailable("TRACKING_PERSISTENCE_UNAVAILABLE", e.getMessage());
         } catch (RateLimitExceededException e) {
             logger.warn("Rate limit throttled for booking {}: {}", payload.getBookingId(), e.getMessage());
             return errorResponse(HttpStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "RATE_LIMITED", true, e.getMessage());
@@ -140,6 +144,66 @@ public class TrackingController {
             return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, "ERROR", "INTERNAL_ERROR", true,
                     "Internal server error processing live tracking update");
         }
+    }
+
+    @PostMapping({ "/partner/location/batch", "/{bookingId}/location/batch" })
+    public ResponseEntity<?> uploadBufferedLocationsBatch(
+            @PathVariable(value = "bookingId", required = false) String pathBookingId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
+            @RequestBody(required = false) Map<String, Object> body) {
+
+        var caller = accessGuard.requireVerifiedJwt(authHeader);
+        if (body == null) {
+            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "error", "Request body cannot be empty"));
+        }
+
+        String bookingId = (pathBookingId != null && !pathBookingId.isBlank())
+                ? pathBookingId.trim()
+                : String.valueOf(body.getOrDefault("bookingId", "")).trim();
+        if (bookingId.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "error", "bookingId is required"));
+        }
+
+        Object rawFixes = body.get("fixes") != null ? body.get("fixes") : body.get("locations");
+        if (!(rawFixes instanceof List<?> rawList) || rawList.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "error", "fixes array is required"));
+        }
+
+        List<LocationPayload> fixes = rawList.stream()
+                .map(item -> objectMapper.convertValue(item, LocationPayload.class))
+                .toList();
+
+        String authenticatedUserId = (caller.isAdmin() && headerUserId != null && !headerUserId.isBlank())
+                ? headerUserId.trim()
+                : caller.userId();
+
+        return ResponseEntity.ok(trackingService.processLocationBatch(bookingId, fixes, authenticatedUserId));
+    }
+
+    @PostMapping("/{bookingId}/device-status")
+    public ResponseEntity<?> reportDeviceStatus(
+            @PathVariable("bookingId") String bookingId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestBody(required = false) Map<String, Object> body) {
+        var caller = accessGuard.requireVerifiedJwt(authHeader);
+        String state = body == null ? null : String.valueOf(body.getOrDefault("state", ""));
+        return ResponseEntity.ok(trackingService.reportDeviceGpsStatus(bookingId, state, caller.userId()));
+    }
+
+    private static ResponseEntity<Map<String, Object>> retryableServiceUnavailable(String code, String message) {
+        int retryAfter = RetryBackoffPolicy.retryAfterSecondsWithJitter(1);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", "ERROR");
+        body.put("code", code);
+        body.put("retryable", true);
+        body.put("retryAfterSeconds", retryAfter);
+        body.put("retryBackoffSeconds", RetryBackoffPolicy.scheduleSeconds());
+        body.put("timestamp", Instant.now().toString());
+        body.put("error", message);
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header("Retry-After", String.valueOf(retryAfter))
+                .body(body);
     }
 
     private static ResponseEntity<Map<String, Object>> errorResponse(
@@ -169,22 +233,29 @@ public class TrackingController {
                 ? trackingService.getLatestLocation(bookingId, caller.userId(), caller.isAdmin())
                 : trackingService.getLatestLocation(bookingId);
         if (payload == null) {
-            return ResponseEntity.ok(Map.of(
-                    "found", false,
-                    "bookingId", bookingId,
-                    "message", "No active location recorded yet for this booking"));
+            return ResponseEntity.ok()
+                    .cacheControl(CacheControl.noStore())
+                    .body(Map.of(
+                            "found", false,
+                            "bookingId", bookingId,
+                            "recommendedPollIntervalMs", 6000,
+                            "message", "No active location recorded yet for this booking"));
         }
 
         if (Boolean.FALSE.equals(payload.getTrackingActive())) {
-            return ResponseEntity.ok(Map.of(
-                    "found", false,
-                    "bookingId", bookingId,
-                    "status", payload.getStatus() != null ? payload.getStatus() : "CLOSED",
-                    "trackingActive", false,
-                    "message", payload.getMessage() != null ? payload.getMessage() : "Live tracking is closed"));
+            return ResponseEntity.ok()
+                    .cacheControl(CacheControl.noStore())
+                    .body(Map.of(
+                            "found", false,
+                            "bookingId", bookingId,
+                            "status", payload.getStatus() != null ? payload.getStatus() : "CLOSED",
+                            "trackingActive", false,
+                            "message", payload.getMessage() != null ? payload.getMessage() : "Live tracking is closed"));
         }
 
-        return ResponseEntity.ok(payload);
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(payload);
     }
 
     /**
@@ -327,6 +398,7 @@ public class TrackingController {
         accessGuard.requireAdmin(authHeader);
         return ResponseEntity.ok(Map.of(
                 "activeSessions", trackingService.getActiveSessionsCount(),
+                "staleSessions", trackingService.getStaleSessionsCount(),
                 "queueSize", trackingService.getEventQueueSize(),
                 "processedEvents", trackingService.getProcessedEventsCount(),
                 "droppedEvents", trackingService.getDroppedEventsCount()));

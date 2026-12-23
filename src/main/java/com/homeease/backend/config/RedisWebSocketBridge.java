@@ -68,6 +68,13 @@ public class RedisWebSocketBridge {
                     return size() > MAX_TRACKED_BOOKINGS;
                 }
             });
+    private final Map<String, Long> lastForwardedSequence = Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                    return size() > MAX_TRACKED_BOOKINGS;
+                }
+            });
     private final AtomicLong forwarded = new AtomicLong();
     private final AtomicLong droppedMismatch = new AtomicLong();
     private final AtomicLong droppedStale = new AtomicLong();
@@ -149,16 +156,45 @@ public class RedisWebSocketBridge {
                 ts = payloadNode.path("sequenceNumber");
             }
 
-            // Duplicate / out-of-order guard (legacy timestamp, reliable per-generation sequence).
-            if (ts.isNumber()) {
-                long newTs = ts.asLong();
+            boolean isTerminalOrInactive = payloadNode.has("trackingActive")
+                    && !payloadNode.path("trackingActive").asBoolean(true);
+            String statusText = payloadNode.path("status").asText("");
+            boolean isStatusAlert = "STALE_WARNING".equalsIgnoreCase(statusText) || "STALE".equalsIgnoreCase(statusText);
+
+            if (isTerminalOrInactive) {
                 synchronized (lastForwardedTimestamp) {
-                    Long last = lastForwardedTimestamp.get(orderKey);
-                    if (last != null && newTs <= last) {
-                        droppedStale.incrementAndGet();
-                        return false;
+                    lastForwardedTimestamp.remove(bookingId);
+                }
+                synchronized (lastForwardedSequence) {
+                    lastForwardedSequence.remove(bookingId);
+                }
+            } else if (!isStatusAlert) {
+                if (!fencedRelay) {
+                    JsonNode seqNode = payloadNode.path("sequenceNumber");
+                    if (seqNode.isNumber()) {
+                        long newSeq = seqNode.asLong();
+                        synchronized (lastForwardedSequence) {
+                            Long lastSeq = lastForwardedSequence.get(orderKey);
+                            if (lastSeq != null && newSeq <= lastSeq) {
+                                droppedStale.incrementAndGet();
+                                return false;
+                            }
+                            lastForwardedSequence.put(orderKey, newSeq);
+                        }
                     }
-                    lastForwardedTimestamp.put(orderKey, newTs);
+                }
+
+                // Duplicate / out-of-order guard (legacy timestamp, reliable per-generation sequence).
+                if (ts.isNumber()) {
+                    long newTs = ts.asLong();
+                    synchronized (lastForwardedTimestamp) {
+                        Long last = lastForwardedTimestamp.get(orderKey);
+                        if (last != null && newTs <= last) {
+                            droppedStale.incrementAndGet();
+                            return false;
+                        }
+                        lastForwardedTimestamp.put(orderKey, newTs);
+                    }
                 }
             }
 

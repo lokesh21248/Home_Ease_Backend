@@ -73,6 +73,9 @@ public class GlobalExceptionHandler {
         body.put("code", ex.getCode().name());
         body.put("message", ex.getMessage());
         body.put("retryable", ex.isRetryable());
+        if (ex.isRetryable()) {
+            body.put("retryBackoffSeconds", com.homeease.backend.tracking.RetryBackoffPolicy.scheduleSeconds());
+        }
         ResponseEntity.BodyBuilder builder = ResponseEntity.status(ex.getCode().status())
                 .cacheControl(org.springframework.http.CacheControl.noStore());
         if (ex.getRetryAfterSeconds() != null) {
@@ -92,6 +95,9 @@ public class GlobalExceptionHandler {
         body.put("code", ex.getCode().name());
         body.put("message", ex.getMessage());
         body.put("retryable", ex.isRetryable());
+        if (ex.isRetryable()) {
+            body.put("retryBackoffSeconds", com.homeease.backend.tracking.RetryBackoffPolicy.scheduleSeconds());
+        }
         ResponseEntity.BodyBuilder builder = ResponseEntity.status(ex.getCode().status())
                 .cacheControl(org.springframework.http.CacheControl.noStore());
         if (ex.getRetryAfterSeconds() != null) {

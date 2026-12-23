@@ -1,5 +1,6 @@
 package com.homeease.tracking.exception;
 
+import com.homeease.tracking.util.RetryBackoffPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -89,17 +90,23 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(TrackingAuthorizationUnavailableException.class)
     public ResponseEntity<Map<String, Object>> handleAuthUnavailable(TrackingAuthorizationUnavailableException ex) {
         logger.error("Tracking authorization unavailable (fail-closed): {}", ex.getMessage());
-        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(errorBody(
-                "ERROR", "TRACKING_AUTH_UNAVAILABLE", true, ex.getMessage()
-        ));
+        return retryable503("TRACKING_AUTH_UNAVAILABLE", ex.getMessage());
     }
 
     @ExceptionHandler(TrackingPersistenceUnavailableException.class)
     public ResponseEntity<Map<String, Object>> handlePersistenceUnavailable(TrackingPersistenceUnavailableException ex) {
         logger.error("Tracking Redis persistence unavailable: {}", ex.getMessage());
-        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(errorBody(
-                "ERROR", "TRACKING_PERSISTENCE_UNAVAILABLE", true, ex.getMessage()
-        ));
+        return retryable503("TRACKING_PERSISTENCE_UNAVAILABLE", ex.getMessage());
+    }
+
+    private static ResponseEntity<Map<String, Object>> retryable503(String code, String message) {
+        int retryAfter = RetryBackoffPolicy.retryAfterSecondsWithJitter(1);
+        Map<String, Object> body = errorBody("ERROR", code, true, message);
+        body.put("retryAfterSeconds", retryAfter);
+        body.put("retryBackoffSeconds", RetryBackoffPolicy.scheduleSeconds());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header("Retry-After", String.valueOf(retryAfter))
+                .body(body);
     }
 
     @ExceptionHandler(RateLimitExceededException.class)

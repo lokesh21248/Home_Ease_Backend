@@ -21,6 +21,7 @@ public final class GpsFixValidator {
         TIMESTAMP_IN_FUTURE,
         TIMESTAMP_TOO_OLD,
         OUT_OF_ORDER,
+        DUPLICATE_OR_STALE_SEQUENCE,
         IMPOSSIBLE_MOVEMENT
     }
 
@@ -69,9 +70,22 @@ public final class GpsFixValidator {
      * @param nowMs    server wall clock (epoch millis)
      */
     public Result validate(Raw raw, GpsFix previous, long nowMs) {
+        return validate(raw, null, previous, null, nowMs);
+    }
+
+    /**
+     * Validates a raw GPS fix including optional monotonic client sequence numbers to prevent
+     * duplicate packets and backward movement.
+     */
+    public Result validate(Raw raw, Long incomingSequence, GpsFix previous, Long previousSequence, long nowMs) {
         if (raw == null || !GeoMath.isUsableCoordinate(raw.lat(), raw.lng())) {
             return Result.reject(Reason.INVALID_COORDINATES,
                     "Latitude/longitude must be finite, within range and not the 0,0 placeholder.");
+        }
+
+        if (incomingSequence != null && previousSequence != null && incomingSequence <= previousSequence) {
+            return Result.reject(Reason.DUPLICATE_OR_STALE_SEQUENCE,
+                    "Sequence " + incomingSequence + " is not newer than last accepted sequence " + previousSequence + ".");
         }
 
         Double accuracy = raw.accuracyM();
