@@ -213,6 +213,10 @@ homeease:
     manual-radius-meters: ${ARRIVAL_MANUAL_RADIUS_METERS:200}
     max-fix-age-seconds: ${ARRIVAL_MAX_FIX_AGE_SECONDS:120}
   tracking:
+    reliability:
+      routes-enabled: ${TRACKING_RELIABLE_ROUTES_ENABLED:false}
+      single-writer-enabled: ${TRACKING_SINGLE_WRITER_ENABLED:false}
+      closure-enabled: ${TRACKING_CLOSURE_RECOVERY_ENABLED:false}
     live-window-seconds: ${TRACKING_LIVE_WINDOW_SECONDS:30}  # never "live" with an older fix
     history:
       enabled: ${TRACKING_HISTORY_ENABLED:true}

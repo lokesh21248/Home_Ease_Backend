@@ -5,6 +5,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.RedisTemplate;
+import java.util.List;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.connection.Message;
 import org.springframework.data.redis.connection.MessageListener;
@@ -48,6 +52,11 @@ public class RedisWebSocketBridge {
     private static final String TRACKING_TOPIC_PREFIX = "/topic/tracking/";
     private static final String TRACK_ALIAS_PREFIX = "/topic/track/";
     static final int MAX_TRACKED_BOOKINGS = 5000;
+
+    @Value("${homeease.tracking.reliability.single-writer-enabled:false}")
+    private boolean fencedRelay;
+    @Autowired(required = false)
+    private RedisTemplate<String, String> redis;
 
     private final SimpMessagingTemplate messagingTemplate;
     private final ObjectMapper objectMapper;
@@ -114,17 +123,42 @@ public class RedisWebSocketBridge {
                 return false;
             }
 
-            // Duplicate / out-of-order guard (only when the payload carries a timestamp).
+            // With the single writer enabled, discard delayed frames from prior assignment generations.
+            // The persisted sequence is authoritative; a missed publication is recovered by REST.
+            String orderKey = bookingId;
             JsonNode ts = payloadNode.path("timestamp");
+            if (fencedRelay && payloadNode.path("lat").isNumber() && payloadNode.path("lng").isNumber()
+                    && payloadNode.path("trackingActive").asBoolean(true)) {
+                List<String> state = redis.opsForValue().multiGet(List.of(
+                        "tracking:assignment:" + bookingId, "tracking:booking:" + bookingId));
+                if (state == null || state.size() != 2 || state.get(0) == null || state.get(1) == null) return false;
+                JsonNode assignment = objectMapper.readTree(state.get(0));
+                JsonNode latest = objectMapper.readTree(state.get(1));
+                String generation = assignment.path("updatedAt").asText(assignment.path("acceptedAt").asText(""));
+                if (!"ON_THE_WAY".equals(assignment.path("status").asText()) ||
+                        !assignment.path("trackingActive").asBoolean(false) ||
+                        !assignment.path("workerId").asText().equals(payloadNode.path("assignmentWorkerId").asText()) ||
+                        !generation.equals(payloadNode.path("assignmentVersion").asText()) ||
+                        !payloadNode.path("sequenceNumber").isNumber() ||
+                        latest.path("sequenceNumber").asLong(-1) != payloadNode.path("sequenceNumber").asLong(-2) ||
+                        !latest.path("assignmentVersion").asText().equals(generation)) {
+                    droppedStale.incrementAndGet();
+                    return false;
+                }
+                orderKey = bookingId + ":" + generation;
+                ts = payloadNode.path("sequenceNumber");
+            }
+
+            // Duplicate / out-of-order guard (legacy timestamp, reliable per-generation sequence).
             if (ts.isNumber()) {
                 long newTs = ts.asLong();
                 synchronized (lastForwardedTimestamp) {
-                    Long last = lastForwardedTimestamp.get(bookingId);
+                    Long last = lastForwardedTimestamp.get(orderKey);
                     if (last != null && newTs <= last) {
                         droppedStale.incrementAndGet();
                         return false;
                     }
-                    lastForwardedTimestamp.put(bookingId, newTs);
+                    lastForwardedTimestamp.put(orderKey, newTs);
                 }
             }
 

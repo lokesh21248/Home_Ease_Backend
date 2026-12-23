@@ -9,6 +9,7 @@ import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.Optional;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -45,6 +46,27 @@ public class LatestFixReader {
             return Optional.empty();
         }
         return parse(json);
+    }
+
+    public Optional<LatestFix> readFenced(UUID bookingId, UUID workerId) {
+        if (workerId == null) return Optional.empty();
+        try {
+            List<String> state = redisTemplate.opsForValue().multiGet(List.of("tracking:assignment:" + bookingId,
+                    LOCATION_KEY_PREFIX + bookingId));
+            if (state == null || state.size() != 2 || state.get(0) == null || state.get(1) == null)
+                return Optional.empty();
+            JsonNode a = objectMapper.readTree(state.get(0));
+            JsonNode fix = objectMapper.readTree(state.get(1));
+            String generation = a.path("updatedAt").asText(a.path("acceptedAt").asText(""));
+            if (!"ON_THE_WAY".equals(a.path("status").asText()) || !a.path("trackingActive").asBoolean(false) ||
+                    !workerId.toString().equalsIgnoreCase(a.path("workerId").asText()) ||
+                    !workerId.toString().equalsIgnoreCase(fix.path("assignmentWorkerId").asText()) ||
+                    !generation.equals(fix.path("assignmentVersion").asText())) return Optional.empty();
+            return parse(state.get(1));
+        } catch (Exception e) {
+            log.warn("Fenced snapshot unavailable for booking {} ({})", bookingId, e.getClass().getSimpleName());
+            return Optional.empty();
+        }
     }
 
     Optional<LatestFix> parse(String json) {

@@ -305,4 +305,66 @@ class LiveTrackingReliabilityAndAuthTest {
         handler.streamLocation(bookingId, validPayload(System.currentTimeMillis() + 1000), () -> WORKER_USER_ID, accessor);
         verify(messagingTemplate, times(1)).convertAndSend(eq("/topic/tracking/" + bookingId), any(LocationPayload.class));
     }
+
+    @Test
+    void strictMissingTimestampAndDuplicateNeverBroadcast() throws Exception {
+        ReflectionTestUtils.setField(service, "reliabilityEnabled", true);
+        String assignment = onTheWayAssignmentJson(WORKER_USER_ID, OTHER_WORKER_ID);
+        when(valueOps.get("tracking:assignment:" + bookingId)).thenReturn(assignment);
+        LocationPayload missing = validPayload(System.currentTimeMillis());
+        missing.setTimestamp(null);
+        assertThrows(IllegalArgumentException.class,
+                () -> service.processLocationUpdate(bookingId, missing, WORKER_USER_ID));
+
+        long now = System.currentTimeMillis();
+        LocationPayload committed = validPayload(now);
+        committed.setWorkerId(WORKER_USER_ID);
+        committed.setPartnerId(WORKER_USER_ID);
+        committed.setAssignmentWorkerId(OTHER_WORKER_ID);
+        committed.setAssignmentVersion("");
+        when(valueOps.multiGet(anyCollection())).thenReturn(java.util.List.of(
+                assignment, objectMapper.writeValueAsString(committed)));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.processLocationUpdate(bookingId, validPayload(now), WORKER_USER_ID));
+        verify(messagingTemplate, never()).convertAndSend(anyString(), any(Object.class));
+    }
+
+    @Test
+    void strictAtomicWriteRejectsAssignmentRaceWithoutBroadcast() {
+        ReflectionTestUtils.setField(service, "reliabilityEnabled", true);
+        String assignment = onTheWayAssignmentJson(WORKER_USER_ID, OTHER_WORKER_ID);
+        when(valueOps.get("tracking:assignment:" + bookingId)).thenReturn(assignment);
+        when(valueOps.multiGet(anyCollection())).thenReturn(java.util.Arrays.asList(assignment, null));
+        when(redisTemplate.execute(eq(LiveTrackingService.FENCED_SAVE), anyList(), any(Object[].class)))
+                .thenReturn(-1L);
+        assertThrows(TrackingAuthorizationUnavailableException.class,
+                () -> service.processLocationUpdate(bookingId, validPayload(System.currentTimeMillis()), WORKER_USER_ID));
+        verify(messagingTemplate, never()).convertAndSend(anyString(), any(Object.class));
+        verify(valueOps, never()).set(startsWith("tracking:booking:"), anyString(), any(Duration.class));
+    }
+
+    @Test
+    void strictReadDoesNotLeakPriorWorkersSnapshotOrTreatRedisOutageAsMissing() throws Exception {
+        ReflectionTestUtils.setField(service, "reliabilityEnabled", true);
+        String assignment = onTheWayAssignmentJson(WORKER_USER_ID, WORKER_USER_ID);
+        when(valueOps.get("tracking:assignment:" + bookingId)).thenReturn(assignment);
+        LocationPayload old = validPayload(System.currentTimeMillis());
+        old.setPartnerId(OTHER_WORKER_ID);
+        old.setAssignmentWorkerId(OTHER_WORKER_ID);
+        old.setAssignmentVersion("");
+        when(valueOps.multiGet(anyCollection())).thenReturn(java.util.List.of(assignment, objectMapper.writeValueAsString(old)));
+        assertNull(service.getLatestLocation(bookingId));
+        when(valueOps.multiGet(anyCollection())).thenThrow(new QueryTimeoutException("Redis disconnected"));
+        assertThrows(TrackingPersistenceUnavailableException.class, () -> service.getLatestLocation(bookingId));
+    }
+
+    @Test
+    void strictReadAuthorizationRedisTimeoutIsRetryableNotForbidden() {
+        TrackingAccessGuard guard = new TrackingAccessGuard(jwtValidator, redisTemplate, objectMapper, 12, 300);
+        ReflectionTestUtils.setField(guard, "reliabilityEnabled", true);
+        when(jwtValidator.validateAndExtractClaims("Bearer worker-jwt"))
+                .thenReturn(Map.of("userId", WORKER_USER_ID, "role", "PARTNER"));
+        when(valueOps.get("tracking:assignment:" + bookingId)).thenThrow(new QueryTimeoutException("Redis disconnected"));
+        assertThrows(TrackingAuthorizationUnavailableException.class, () -> guard.requireParticipant("Bearer worker-jwt", bookingId));
+    }
 }

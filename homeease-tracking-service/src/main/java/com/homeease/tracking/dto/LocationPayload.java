@@ -30,6 +30,9 @@ public class LocationPayload {
     private String partnerId;
     private String workerId;
     private String bookingId;
+    /** Server-only identity and generation of the validated booking assignment. */
+    private String assignmentWorkerId;
+    private String assignmentVersion;
     @JsonAlias({"latitude", "lat"})
     private Double lat;
     @JsonAlias({"longitude", "lng"})

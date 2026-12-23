@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homeease.tracking.exception.AuthenticationRequiredException;
 import com.homeease.tracking.exception.RateLimitExceededException;
+import com.homeease.tracking.exception.TrackingAuthorizationUnavailableException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -52,6 +53,9 @@ public class TrackingAccessGuard {
             return "ADMIN".equalsIgnoreCase(role);
         }
     }
+
+    @Value("${homeease.tracking.reliability.enabled:false}")
+    private boolean reliabilityEnabled;
 
     private final JwtTokenValidator jwt;
     private final StringRedisTemplate redis;
@@ -201,6 +205,9 @@ public class TrackingAccessGuard {
             }
             return objectMapper.readTree(json);
         } catch (Exception e) {
+            if (reliabilityEnabled) {
+                throw new TrackingAuthorizationUnavailableException("Tracking authorization temporarily unavailable", e);
+            }
             // Fail closed: if participation cannot be established, nobody gets location data.
             logger.warn("Could not read tracking assignment for booking {}: {}", bookingId, e.getMessage());
             return null;

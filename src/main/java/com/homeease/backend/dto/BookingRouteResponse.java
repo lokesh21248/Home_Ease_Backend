@@ -36,7 +36,18 @@ public record BookingRouteResponse(
         /** Hint: the earliest sensible time (seconds) for the client to ask for a periodic refresh. */
         int refreshAfterSeconds,
         /** Provider turn-by-turn steps (instruction text, manoeuvre, start point). Empty when not supplied. */
-        java.util.List<com.homeease.backend.routing.ComputedRoute.RouteStep> steps) {
+        java.util.List<com.homeease.backend.routing.ComputedRoute.RouteStep> steps,
+        Boolean stale) {
+
+    public BookingRouteResponse(UUID bookingId, String status, boolean found, String provider, String polyline,
+                                String polylineEncoding, long distanceMeters, long durationSeconds,
+                                Long staticDurationSeconds, GeoPoint origin, GeoPoint destination,
+                                Instant calculatedAt, long calculatedAtEpochMs, boolean cached,
+                                int refreshAfterSeconds, java.util.List<com.homeease.backend.routing.ComputedRoute.RouteStep> steps) {
+        this(bookingId, status, found, provider, polyline, polylineEncoding, distanceMeters, durationSeconds,
+                staticDurationSeconds, origin, destination, calculatedAt, calculatedAtEpochMs, cached,
+                refreshAfterSeconds, steps, null);
+    }
 
     public BookingRouteResponse(UUID bookingId, String status, boolean found, String provider, String polyline,
                                 String polylineEncoding, long distanceMeters, long durationSeconds,

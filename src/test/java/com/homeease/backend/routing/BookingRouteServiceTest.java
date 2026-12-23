@@ -410,4 +410,32 @@ class BookingRouteServiceTest {
             return Instant.ofEpochMilli(nowMs);
         }
     }
+
+    @Test
+    void optInRoutePreservesLastGoodAndOriginalTimeDuringProviderFailure() {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "reliableRoutes", true);
+        when(valueOps.get("tracking:booking:" + BOOKING)).thenReturn(locationJson(17.46, 78.51, clock.millis(), true)
+                .replace("}", ",\"assignmentWorkerId\":\"" + WORKER_ENTITY + "\"}"));
+        BookingRouteResponse initial = service.getRoute(BOOKING, CUSTOMER, false, RouteRefreshReason.INITIAL, true);
+        clock.advanceMs(65_000);
+        when(valueOps.get("tracking:booking:" + BOOKING)).thenReturn(locationJson(17.46, 78.51, clock.millis(), true)
+                .replace("}", ",\"assignmentWorkerId\":\"" + WORKER_ENTITY + "\"}"));
+        when(provider.computeRoute(anyDouble(), anyDouble(), anyDouble(), anyDouble()))
+                .thenThrow(new RoutingException(Code.ROUTING_PROVIDER_ERROR, "down", 20));
+        BookingRouteResponse stale = service.getRoute(BOOKING, CUSTOMER, false, RouteRefreshReason.PERIODIC, true);
+        assertThat(stale.stale()).isTrue();
+        assertThat(stale.polyline()).isEqualTo(initial.polyline());
+        assertThat(stale.calculatedAtEpochMs()).isEqualTo(initial.calculatedAtEpochMs());
+        expectCode(() -> asCustomer(RouteRefreshReason.PERIODIC), Code.ROUTING_PROVIDER_ERROR);
+        verify(provider, times(2)).computeRoute(anyDouble(), anyDouble(), anyDouble(), anyDouble());
+    }
+
+    @Test
+    void reliableRouteDoesNotUsePreviousWorkerCoordinates() {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "reliableRoutes", true);
+        when(valueOps.get("tracking:booking:" + BOOKING)).thenReturn(locationJson(17.46, 78.51, clock.millis(), true)
+                .replace("}", ",\"assignmentWorkerId\":\"old-worker\"}"));
+        expectCode(() -> asCustomer(RouteRefreshReason.INITIAL), Code.WORKER_LOCATION_UNAVAILABLE);
+        verify(provider, never()).computeRoute(anyDouble(), anyDouble(), anyDouble(), anyDouble());
+    }
 }
