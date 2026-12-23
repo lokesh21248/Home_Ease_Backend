@@ -10,6 +10,9 @@ RUN mvn -B -Dmaven.test.skip=true package
 
 # Stage 2: Minimal Java 17 runtime tuned for container limits (including 256 MB free tier)
 FROM eclipse-temurin:17-jre-alpine
+# Opt-in only for H3 JNI validation on Alpine; default runtime stays unchanged.
+ARG H3_GLIBC_COMPAT=false
+RUN if [ "$H3_GLIBC_COMPAT" = "true" ]; then apk add --no-cache gcompat; fi
 WORKDIR /app
 
 RUN addgroup -S homeease && adduser -S homeease -G homeease

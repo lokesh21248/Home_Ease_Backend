@@ -918,6 +918,25 @@ public class BookingAssignmentService {
         return handleWorkerArrival(bookingId, booking.getWorker().getUser().getUserId());
     }
 
+    /** Enhanced automatic arrival: a reassignment or address edit invalidates the old GPS streak. */
+    @Transactional
+    public Booking handleAutoArrival(UUID bookingId, UUID expectedWorkerId, double expectedLat, double expectedLng) {
+        Booking booking = bookingRepository.findByIdForUpdate(bookingId)
+                .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
+        if (booking.getStatus() != BookingStage.ON_THE_WAY) {
+            return booking;
+        }
+        Worker worker = booking.getWorker();
+        if (expectedWorkerId == null || worker == null || worker.getUser() == null
+                || !(expectedWorkerId.equals(worker.getWorkerId()) || expectedWorkerId.equals(worker.getUser().getUserId()))
+                || booking.getUserLat() == null || booking.getUserLng() == null
+                || Double.compare(booking.getUserLat(), expectedLat) != 0
+                || Double.compare(booking.getUserLng(), expectedLng) != 0) {
+            throw new IllegalStateException("Automatic arrival context changed; wait for a fresh GPS confirmation.");
+        }
+        return handleWorkerArrival(bookingId, worker.getUser().getUserId());
+    }
+
     /**
      * Worker arrival verification: marks booking as ARRIVED and issues 4-digit OTP
      * to customer.
@@ -1512,6 +1531,9 @@ public class BookingAssignmentService {
     @Value("${homeease.public-api.nearby-workers.cache-seconds:10}")
     private int nearbyCacheSeconds = 0;
 
+    @Value("${homeease.public-api.nearby-workers.h3-enabled:false}")
+    private boolean nearbyH3Enabled = false;
+
     private volatile NearbyWorkersCache<NearbyWorkerDto> nearbyWorkersCache;
 
     private NearbyWorkersCache<NearbyWorkerDto> nearbyCache() {
@@ -1520,7 +1542,7 @@ public class BookingAssignmentService {
             synchronized (this) {
                 c = nearbyWorkersCache;
                 if (c == null) {
-                    c = new NearbyWorkersCache<>(nearbyCacheSeconds, 4, 2000, System::currentTimeMillis);
+                    c = new NearbyWorkersCache<>(nearbyCacheSeconds, 4, 2000, System::currentTimeMillis, nearbyH3Enabled);
                     nearbyWorkersCache = c;
                 }
             }

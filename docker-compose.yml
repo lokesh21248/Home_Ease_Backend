@@ -16,7 +16,10 @@ services:
 
   # HomeEase Core Backend (Monolith)
   backend:
-    build: .
+    build:
+      context: .
+      args:
+        H3_GLIBC_COMPAT: ${H3_GLIBC_COMPAT:-false}
     container_name: homeease-backend
     restart: always
     ports:

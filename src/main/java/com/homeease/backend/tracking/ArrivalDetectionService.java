@@ -45,6 +45,9 @@ public class ArrivalDetectionService {
     private final ObjectProvider<BookingAssignmentService> assignmentService;
     private final SimpMessagingTemplate messagingTemplate;
     private final ArrivalGeofence geofence;
+    private final EnhancedArrivalGeofence enhancedGeofence;
+    @Value("${homeease.arrival.enhanced-enabled:false}")
+    private boolean enhancedEnabled = false;
     private final Clock clock;
     private final boolean enabled;
     private final long contextTtlMs;
@@ -79,6 +82,7 @@ public class ArrivalDetectionService {
         this.assignmentService = assignmentService;
         this.messagingTemplate = messagingTemplate;
         this.geofence = geofence;
+        this.enhancedGeofence = new EnhancedArrivalGeofence(geofence.config());
         this.clock = clock;
         this.enabled = enabled;
         this.contextTtlMs = contextTtlMs;
@@ -90,6 +94,11 @@ public class ArrivalDetectionService {
 
     /** @return the geofence verdict, or empty when the booking is not a travelling one (nothing evaluated) */
     public Optional<Evaluation> onFix(UUID bookingId, GpsFix fix) {
+        return onFix(bookingId, null, fix);
+    }
+
+    /** Worker identity is taken from the accepted tracking envelope, never a new client request. */
+    public Optional<Evaluation> onFix(UUID bookingId, UUID workerId, GpsFix fix) {
         if (!enabled || bookingId == null || fix == null) {
             return Optional.empty();
         }
@@ -99,7 +108,14 @@ public class ArrivalDetectionService {
             return Optional.empty();
         }
 
-        Evaluation e = geofence.evaluate(bookingId, fix, ctx.destLat(), ctx.destLng());
+        if (enhancedEnabled && (workerId == null
+                || !(workerId.equals(ctx.workerEntityId()) || workerId.equals(ctx.workerUserId())))) {
+            return Optional.empty();
+        }
+        UUID stableWorker = ctx.workerEntityId() != null ? ctx.workerEntityId() : ctx.workerUserId();
+        Evaluation e = enhancedEnabled
+                ? enhancedGeofence.evaluate(bookingId, stableWorker, fix, ctx.destLat(), ctx.destLng(), clock.millis())
+                : geofence.evaluate(bookingId, fix, ctx.destLat(), ctx.destLng());
 
         if ((e.verdict() == Verdict.NEARBY || e.verdict() == Verdict.INSIDE_CONFIRMING)
                 && nearbyAnnounced.add(bookingId)) {
@@ -107,7 +123,12 @@ public class ArrivalDetectionService {
         }
         if (e.verdict() == Verdict.ARRIVED && arriving.add(bookingId)) {
             try {
-                assignmentService.getObject().handleAutoArrival(bookingId);
+                if (enhancedEnabled) {
+                    // Recheck worker and destination under the same database lock as the transition.
+                    assignmentService.getObject().handleAutoArrival(bookingId, workerId, ctx.destLat(), ctx.destLng());
+                } else {
+                    assignmentService.getObject().handleAutoArrival(bookingId);
+                }
                 log.info("[GEOFENCE_ARRIVED] booking {} auto-marked ARRIVED ({} m, {} consecutive fixes)",
                         bookingId, Math.round(e.distanceMeters()), e.consecutiveFixes());
             } catch (RuntimeException ex) {
@@ -123,6 +144,7 @@ public class ArrivalDetectionService {
     /** Clears all per-booking state (after arrival, cancellation or completion). */
     public void forget(UUID bookingId) {
         geofence.reset(bookingId);
+        enhancedGeofence.reset(bookingId);
         contexts.remove(bookingId);
     }
 
