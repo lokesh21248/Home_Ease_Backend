@@ -32,6 +32,14 @@ public class TrackingFixConsumer {
     private final LocationHistoryRecorder history;
     private final ArrivalDetectionService arrivalDetection;
     private final GpsFixValidator validator = new GpsFixValidator();
+    private com.homeease.backend.routing.OsrmShadowPilot osrmPilot;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setOsrmPilot(com.homeease.backend.routing.OsrmShadowPilot pilot) {
+        this.osrmPilot = pilot;
+    }
+    @org.springframework.beans.factory.annotation.Value("${homeease.arrival.enhanced-enabled:false}")
+    private boolean enhancedArrival = false;
 
     private final AtomicLong accepted = new AtomicLong();
     private final AtomicLong rejected = new AtomicLong();
@@ -88,7 +96,18 @@ public class TrackingFixConsumer {
             UUID workerId = uuid(p.path("workerId").asText(p.path("partnerId").asText("")));
 
             history.offer(bookingId, workerId, r.fix(), receivedAt);
-            arrivalDetection.onFix(bookingId, r.fix());
+            if (enhancedArrival) {
+                arrivalDetection.onFix(bookingId, workerId, r.fix());
+            } else {
+                arrivalDetection.onFix(bookingId, r.fix());
+            }
+            if (osrmPilot != null) {
+                try {
+                    osrmPilot.observeFix(bookingId, workerId, r.fix());
+                } catch (RuntimeException ignored) {
+                    // Optional map-matching telemetry must not change fix acceptance.
+                }
+            }
             accepted.incrementAndGet();
             return true;
         } catch (Exception e) {

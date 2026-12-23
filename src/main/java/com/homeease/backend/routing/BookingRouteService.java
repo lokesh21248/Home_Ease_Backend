@@ -58,6 +58,12 @@ public class BookingRouteService {
     private final ObjectMapper objectMapper;
     private final GoogleRoutesClient routesClient;
     private final Clock clock;
+    private OsrmShadowPilot osrmPilot;
+
+    @Autowired(required = false)
+    void setOsrmPilot(OsrmShadowPilot pilot) {
+        this.osrmPilot = pilot;
+    }
 
     private final long minIntervalMs;
     private final long offRouteMinIntervalMs;
@@ -293,6 +299,13 @@ public class BookingRouteService {
             cache.put(id, fresh);
             evictIfNeeded(now);
             mine.complete(fresh);
+            if (osrmPilot != null) {
+                try {
+                    osrmPilot.compareRoute(id, fix.lat(), fix.lng(), ctx.destLat(), ctx.destLng(), computed);
+                } catch (RuntimeException ignored) {
+                    // A shadow-pilot failure must never fail the authoritative Google route.
+                }
+            }
             return fresh;
         } catch (RoutingException e) {
             long backoff = e.getRetryAfterSeconds() != null

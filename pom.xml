@@ -22,6 +22,12 @@
     </properties>
 
     <dependencies>
+        <!-- Optional H3 nearby-preview cache; native loading is lazy and failure falls back to the original key. -->
+        <dependency>
+            <groupId>com.uber</groupId>
+            <artifactId>h3</artifactId>
+            <version>4.5.1</version>
+        </dependency>
         <!-- Spring Boot Starters -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
