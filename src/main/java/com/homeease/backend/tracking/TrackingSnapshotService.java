@@ -39,6 +39,9 @@ public class TrackingSnapshotService {
     private static final Set<BookingStage> POSITION_VISIBLE =
             EnumSet.of(BookingStage.ACCEPTED, BookingStage.CONFIRMED, BookingStage.ON_THE_WAY);
 
+    @org.springframework.beans.factory.annotation.Value("${homeease.tracking.reliability.single-writer-enabled:false}")
+    private boolean fencedSnapshot;
+
     private final TrackingBookingLoader loader;
     private final LatestFixReader fixReader;
     private final DeviceStatusStore deviceStatus;
@@ -93,7 +96,9 @@ public class TrackingSnapshotService {
         long now = clock.millis();
 
         // Redis reads happen here, after the read-only DB transaction has ended.
-        Optional<LatestFix> fix = POSITION_VISIBLE.contains(f.stage()) ? fixReader.read(bookingId) : Optional.empty();
+        Optional<LatestFix> fix = POSITION_VISIBLE.contains(f.stage())
+                ? (fencedSnapshot ? fixReader.readFenced(bookingId, f.workerEntityId()) : fixReader.read(bookingId))
+                : Optional.empty();
         fix = fix.filter(LatestFix::trackingActive);
         DeviceGpsState device = f.stage() == BookingStage.ON_THE_WAY ? deviceStatus.read(bookingId) : DeviceGpsState.UNKNOWN;
 

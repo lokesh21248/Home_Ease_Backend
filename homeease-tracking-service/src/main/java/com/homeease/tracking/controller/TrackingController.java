@@ -10,6 +10,7 @@ import com.homeease.tracking.security.TrackingAccessGuard;
 import com.homeease.tracking.service.LiveTrackingService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -25,6 +26,9 @@ import java.util.UUID;
 public class TrackingController {
 
     private static final Logger logger = LoggerFactory.getLogger(TrackingController.class);
+
+    @Value("${homeease.tracking.reliability.enabled:false}")
+    private boolean reliabilityEnabled;
 
     private final LiveTrackingService trackingService;
     private final JwtTokenValidator jwtValidator;
@@ -160,8 +164,10 @@ public class TrackingController {
     public ResponseEntity<?> getLatestLocation(
             @PathVariable("bookingId") String bookingId,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
-        accessGuard.requireParticipant(authHeader, bookingId);
-        LocationPayload payload = trackingService.getLatestLocation(bookingId);
+        TrackingAccessGuard.Caller caller = accessGuard.requireParticipant(authHeader, bookingId);
+        LocationPayload payload = reliabilityEnabled
+                ? trackingService.getLatestLocation(bookingId, caller.userId(), caller.isAdmin())
+                : trackingService.getLatestLocation(bookingId);
         if (payload == null) {
             return ResponseEntity.ok(Map.of(
                     "found", false,

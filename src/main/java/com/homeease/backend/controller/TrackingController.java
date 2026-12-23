@@ -32,6 +32,9 @@ public class TrackingController {
 
     private static final Logger logger = LoggerFactory.getLogger(TrackingController.class);
 
+    @org.springframework.beans.factory.annotation.Value("${homeease.tracking.reliability.single-writer-enabled:false}")
+    private boolean singleWriterEnabled;
+
     private final TrackingService trackingService;
     private final JwtService jwtService;
     private final BookingRouteService bookingRouteService;
@@ -142,6 +145,13 @@ public class TrackingController {
             @RequestParam(value = "userId", required = false) UUID queryUserId,
             @Valid @RequestBody LocationUpdateRequest request) {
 
+        if (singleWriterEnabled) {
+            // In the AWS split-service setup this route must reach :8082 through Nginx.
+            // Never acknowledge or overwrite the atomic GPS snapshot from the legacy core writer.
+            return ResponseEntity.status(503).body(LocationUpdateResult.builder()
+                    .success(false).status("TRACKING_TEMPORARILY_UNAVAILABLE").message("Use the tracking service.")
+                    .build());
+        }
         UUID workerUserId = resolveUserId(authHeader, headerUserId, queryUserId);
         UUID bookingId = pathBookingId;
 
@@ -187,6 +197,7 @@ public class TrackingController {
     public ResponseEntity<TrackingLocationResponse> getLatestLocation(
             @PathVariable("bookingId") UUID bookingId) {
         requireParticipant(bookingId);
+        if (singleWriterEnabled) return ResponseEntity.status(503).build();
         return ResponseEntity.ok(trackingService.getLatestLocation(bookingId));
     }
 
@@ -265,7 +276,8 @@ public class TrackingController {
     public ResponseEntity<BookingRouteResponse> getBookingRoute(
             @PathVariable("bookingId") UUID bookingId,
             @RequestParam(value = "reason", required = false) String reason,
-            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestParam(value = "allowStale", defaultValue = "false") boolean allowStale) {
 
         Map<String, Object> claims = jwtService.validateAndExtractClaims(authHeader);
         UUID callerId = claims == null ? null : verifiedUserId(claims);
@@ -274,11 +286,16 @@ public class TrackingController {
         }
         boolean admin = "ADMIN".equalsIgnoreCase(String.valueOf(claims.get("role")));
 
-        BookingRouteResponse response = bookingRouteService.getRoute(
-                bookingId, callerId, admin, RouteRefreshReason.parse(reason));
+        BookingRouteResponse response = allowStale
+                ? bookingRouteService.getRoute(bookingId, callerId, admin, RouteRefreshReason.parse(reason), true)
+                : bookingRouteService.getRoute(bookingId, callerId, admin, RouteRefreshReason.parse(reason));
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(response);
+    }
+
+    public ResponseEntity<BookingRouteResponse> getBookingRoute(UUID bookingId, String reason, String authHeader) {
+        return getBookingRoute(bookingId, reason, authHeader, false);
     }
 
     private static UUID verifiedUserId(Map<String, Object> claims) {

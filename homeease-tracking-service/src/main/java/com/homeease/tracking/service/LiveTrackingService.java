@@ -21,6 +21,7 @@ import org.springframework.data.geo.Metrics;
 import org.springframework.data.geo.Point;
 import org.springframework.data.redis.connection.RedisGeoCommands;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -62,6 +63,29 @@ public class LiveTrackingService {
      */
     @Value("${homeease.tracking.require-assignment:true}")
     private boolean requireAssignment = true;
+
+    @Value("${homeease.tracking.reliability.enabled:false}")
+    private boolean reliabilityEnabled;
+
+    // The assignment comparison, timestamp/sequence check and all three writes share one Redis operation.
+    static final DefaultRedisScript<Long> FENCED_SAVE = new DefaultRedisScript<>("""
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return -1 end
+            local previous = redis.call('GET', KEYS[2])
+            if previous == ARGV[2] then return 1 end
+            local seq = redis.call('GET', KEYS[4])
+            if seq and tonumber(seq) >= tonumber(ARGV[3]) then return -2 end
+            if previous then
+              local ok, old = pcall(cjson.decode, previous)
+              local incoming = cjson.decode(ARGV[2])
+              if ok and type(old) == 'table' and old.assignmentWorkerId == incoming.assignmentWorkerId and
+                 old.assignmentVersion == incoming.assignmentVersion and
+                 tonumber(old.timestamp or 0) >= tonumber(incoming.timestamp) then return -2 end
+            end
+            redis.call('SET', KEYS[2], ARGV[2], 'EX', 7200)
+            redis.call('SET', KEYS[3], ARGV[2], 'EX', 120)
+            redis.call('SET', KEYS[4], ARGV[3], 'EX', 7200)
+            return 1
+            """, Long.class);
 
     /** Same switch as the core and dispatch services (WORKER_PRESENCE_ENFORCE). */
     @Value("${homeease.worker.presence.enforce:false}")
@@ -253,7 +277,7 @@ public class LiveTrackingService {
      * to Redis before any L1 update, WebSocket broadcast, Pub/Sub relay, or HTTP
      * 200 acknowledgement.
      */
-    private void persistLatestLocationDurable(String bookingId, long seq, String serializedJson) {
+    private void persistLatestLocationDurable(String bookingId, long seq, String serializedJson, String assignmentJson) {
         Exception lastError = null;
         String trackingKey = "tracking:booking:" + bookingId;
         String sharedLocationKey = "homeease:tracking:" + bookingId + ":location";
@@ -261,10 +285,25 @@ public class LiveTrackingService {
 
         for (int attempt = 1; attempt <= MAX_DURABLE_PERSIST_ATTEMPTS; attempt++) {
             try {
+                if (reliabilityEnabled) {
+                    Long result = redisTemplate.execute(FENCED_SAVE,
+                            List.of("tracking:assignment:" + bookingId, trackingKey, sharedLocationKey, seqKey),
+                            assignmentJson, serializedJson, String.valueOf(seq));
+                    if (Long.valueOf(-1).equals(result)) {
+                        throw new TrackingAuthorizationUnavailableException("Assignment changed; retry authorization", null);
+                    }
+                    if (Long.valueOf(-2).equals(result)) {
+                        throw new TrackingPersistenceUnavailableException("Newer tracking state exists; retry latest fix", null);
+                    }
+                    if (!Long.valueOf(1).equals(result)) throw new IllegalStateException("Redis save not confirmed");
+                    return;
+                }
                 redisTemplate.opsForValue().set(trackingKey, serializedJson, TRACKING_TTL);
                 redisTemplate.opsForValue().set(sharedLocationKey, serializedJson, Duration.ofSeconds(120));
                 redisTemplate.opsForValue().set(seqKey, String.valueOf(seq), TRACKING_TTL);
                 return;
+            } catch (TrackingAuthorizationUnavailableException | TrackingPersistenceUnavailableException e) {
+                throw e;
             } catch (Exception e) {
                 lastError = e;
                 logger.warn("[TRACKING_DIAG] stage=REDIS_PERSIST_RETRY bookingId={} seq={} attempt={}/{} error={}",
@@ -535,9 +574,12 @@ public class LiveTrackingService {
             effectiveWorkerId = payload.getEffectiveId();
         }
 
+        payload.setAssignmentWorkerId(null);
+        payload.setAssignmentVersion(null);
         String assignmentKey = "tracking:assignment:" + bookingId;
+        String assignmentJson;
         try {
-            String assignmentJson = redisTemplate.opsForValue().get(assignmentKey);
+            assignmentJson = redisTemplate.opsForValue().get(assignmentKey);
             if (assignmentJson != null && !assignmentJson.isBlank()) {
                 JsonNode assignmentNode = objectMapper.readTree(assignmentJson);
                 if (assignmentNode == null || !assignmentNode.isObject()) {
@@ -595,7 +637,10 @@ public class LiveTrackingService {
                             "Live tracking requires ON_THE_WAY status for booking " + bookingId
                                     + " (status=" + statusLabel + ", trackingActive=" + trackingActiveFlag + ")");
                 }
-            } else if (requireAssignment) {
+                // Ignore caller-controlled assignment fields. They are populated only by the verified server.
+                payload.setAssignmentWorkerId(reliabilityEnabled ? assignedWorkerId : null);
+                payload.setAssignmentVersion(reliabilityEnabled ? assignmentVersion(assignmentNode) : null);
+            } else if (requireAssignment || reliabilityEnabled) {
                 // Fail closed: without an active Redis assignment record, updates are never
                 // accepted or broadcast.
                 logger.warn("[TRACKING_DIAG] stage=ASSIGNMENT_MISSING bookingId={}", bookingId);
@@ -624,6 +669,10 @@ public class LiveTrackingService {
 
         synchronized (bookingLock) {
             long now = System.currentTimeMillis();
+            if (reliabilityEnabled && (payload.getTimestamp() == null || payload.getTimestamp() <= 0 ||
+                    payload.getTimestamp() > now + 5_000 || payload.getTimestamp() < now - 30_000)) {
+                throw new IllegalArgumentException("A recent, genuine device timestamp is required");
+            }
             long clientTimestamp = payload.getTimestamp() != null ? payload.getTimestamp() : now;
             long effectiveTimestamp = Math.min(clientTimestamp, now + 5000);
             payload.setTimestamp(effectiveTimestamp);
@@ -636,17 +685,19 @@ public class LiveTrackingService {
             synchronized (deduplicationCache) {
                 prevSeen = deduplicationCache.get(dedupFingerprint);
             }
-            if (prevSeen != null && (now - prevSeen) < 60_000) {
+            if (!reliabilityEnabled && prevSeen != null && (now - prevSeen) < 60_000) {
                 logger.debug("[TRACKING_DIAG] stage=DEDUP_DROP bookingId={}", bookingId);
                 LocationPayload cached = activeLocationsMap.get(bookingId);
                 return cached != null ? cached : payload;
             }
 
-            LocationPayload latestExisting = loadLatestLocationFromCacheOrRedis(bookingId);
+            LocationPayload latestExisting = reliabilityEnabled ? readFencedSnapshot(bookingId, assignmentJson)
+                    : loadLatestLocationFromCacheOrRedis(bookingId);
             if (latestExisting != null && latestExisting.getTimestamp() != null) {
                 if (effectiveTimestamp <= latestExisting.getTimestamp()) {
                     logger.warn("[TRACKING_DIAG] stage=STALE_TS_REJECT bookingId={} incomingTs={} cachedTs={}",
                             bookingId, effectiveTimestamp, latestExisting.getTimestamp());
+                    if (reliabilityEnabled) throw new IllegalArgumentException("Duplicate or out-of-order GPS fix");
                     return latestExisting;
                 }
 
@@ -659,6 +710,7 @@ public class LiveTrackingService {
                     if (distanceMeters > 300.0 && speedMps > 55.0) {
                         logger.warn("[TRACKING_DIAG] stage=TELEPORT_REJECT bookingId={} movedMeters={} dtMs={} kmh={}",
                                 bookingId, Math.round(distanceMeters), dtMs, Math.round(speedMps * 3.6));
+                        if (reliabilityEnabled) throw new IllegalArgumentException("Implausible GPS movement");
                         return latestExisting;
                     }
                 }
@@ -666,7 +718,7 @@ public class LiveTrackingService {
                 // 3d. Stationary noise suppression: threshold 1.5m
                 double movedDistMeters = haversine(latestExisting.getLat(), latestExisting.getLng(), lat, lng) * 1000.0;
                 boolean bearingSame = Objects.equals(latestExisting.getBearing(), payload.getBearing());
-                if (movedDistMeters < STATIONARY_NOISE_THRESHOLD_METERS && bearingSame &&
+                if (!reliabilityEnabled && movedDistMeters < STATIONARY_NOISE_THRESHOLD_METERS && bearingSame &&
                         (effectiveTimestamp - latestExisting.getTimestamp() < 3000)) {
                     latestExisting.setTimestamp(effectiveTimestamp);
                     activeLocationsMap.put(bookingId, latestExisting);
@@ -724,7 +776,7 @@ public class LiveTrackingService {
             // 503) so the worker retains
             // its newest GPS fix and no customer receives an unpersisted broadcast.
             long persistStartMs = System.currentTimeMillis();
-            persistLatestLocationDurable(bookingId, seq, serializedPayload);
+            persistLatestLocationDurable(bookingId, seq, serializedPayload, assignmentJson);
             long persistLatencyMs = System.currentTimeMillis() - persistStartMs;
 
             // Record deduplication only after durable persistence succeeds so 503 retries
@@ -763,6 +815,15 @@ public class LiveTrackingService {
 
             processedEventsCount.incrementAndGet();
             broadcastPayload = payload;
+
+            if (reliabilityEnabled) {
+                try {
+                    if (!Objects.equals(assignmentJson, redisTemplate.opsForValue().get(assignmentKey))) return broadcastPayload;
+                } catch (Exception e) {
+                    // Already persisted; recovery uses REST, never publish against unverifiable assignment.
+                    return broadcastPayload;
+                }
+            }
 
             // 7. Broadcast to booking-specific STOMP topics and Redis Pub/Sub bridge AFTER
             // Redis persist
@@ -873,7 +934,40 @@ public class LiveTrackingService {
      * Uses in-memory L1 cache (O(1)) with Redis L2 fallback after verifying active
      * assignment state.
      */
+    private static String assignmentVersion(JsonNode assignment) {
+        return assignment.path("updatedAt").asText(assignment.path("acceptedAt").asText(""));
+    }
+
+    private LocationPayload readFencedSnapshot(String bookingId, String assignmentJson) {
+        try {
+            List<String> state = redisTemplate.opsForValue().multiGet(
+                    List.of("tracking:assignment:" + bookingId, "tracking:booking:" + bookingId));
+            if (state == null || state.size() != 2 || !Objects.equals(state.get(0), assignmentJson)) {
+                throw new TrackingAuthorizationUnavailableException("Assignment changed; retry authorization", null);
+            }
+            if (state.get(1) == null) return null;
+            JsonNode assignment = objectMapper.readTree(assignmentJson);
+            LocationPayload fix = objectMapper.readValue(state.get(1), LocationPayload.class);
+            if (!Objects.equals(bookingId, fix.getBookingId())) return null;
+            String assignedWorker = assignment.path("workerId").asText("");
+            String assignedUser = assignment.path("userId").asText("");
+            if ((!assignedUser.equalsIgnoreCase(fix.getEffectiveId()) &&
+                    !assignedWorker.equalsIgnoreCase(fix.getEffectiveId())) ||
+                    !Objects.equals(assignedWorker, fix.getAssignmentWorkerId()) ||
+                    !Objects.equals(assignmentVersion(assignment), fix.getAssignmentVersion())) return null;
+            return fix;
+        } catch (TrackingAuthorizationUnavailableException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new TrackingPersistenceUnavailableException("Unable to read authoritative tracking snapshot", e);
+        }
+    }
+
     public LocationPayload getLatestLocation(String bookingId) {
+        return getLatestLocation(bookingId, null, false);
+    }
+
+    public LocationPayload getLatestLocation(String bookingId, String callerId, boolean admin) {
         if (bookingId == null || bookingId.isBlank()) {
             return null;
         }
@@ -883,6 +977,12 @@ public class LiveTrackingService {
             String assignmentJson = redisTemplate.opsForValue().get(assignmentKey);
             if (assignmentJson != null && !assignmentJson.isBlank()) {
                 JsonNode assignmentNode = objectMapper.readTree(assignmentJson);
+                if (reliabilityEnabled && callerId != null && !admin &&
+                        !callerId.equalsIgnoreCase(assignmentNode.path("customerId").asText("")) &&
+                        !callerId.equalsIgnoreCase(assignmentNode.path("userId").asText("")) &&
+                        !callerId.equalsIgnoreCase(assignmentNode.path("workerId").asText(""))) {
+                    throw new SecurityException("Caller is no longer assigned to this booking");
+                }
                 String status = assignmentNode.path("status").asText("").trim();
                 String normalizedStatus = status.toUpperCase(Locale.ROOT);
                 boolean trackingActive = assignmentNode.has("trackingActive")
@@ -897,8 +997,16 @@ public class LiveTrackingService {
                             .message("Tracking ended: booking status is " + (!status.isBlank() ? status : "INACTIVE"))
                             .build();
                 }
+                if (reliabilityEnabled) {
+                    return "ON_THE_WAY".equals(normalizedStatus) ? readFencedSnapshot(bookingId, assignmentJson) : null;
+                }
+            } else if (reliabilityEnabled) {
+                return null;
             }
+        } catch (SecurityException | TrackingAuthorizationUnavailableException | TrackingPersistenceUnavailableException e) {
+            throw e;
         } catch (Exception e) {
+            if (reliabilityEnabled) throw new TrackingAuthorizationUnavailableException("Unable to read assignment", e);
             logger.warn("Could not check assignment state in getLatestLocation for booking {}: {}", bookingId,
                     e.getMessage());
         }
@@ -1088,6 +1196,25 @@ public class LiveTrackingService {
     public void stopTracking(String bookingId, String reason) {
         if (bookingId == null || bookingId.isBlank())
             return;
+        if (reliabilityEnabled) {
+            // The authoritative booking lifecycle owns closure. A delayed worker stop call must
+            // never delete a new worker's coordinates or tell the customer that active travel ended.
+            try {
+                String raw = redisTemplate.opsForValue().get("tracking:assignment:" + bookingId);
+                if (raw == null) return;
+                JsonNode assignment = objectMapper.readTree(raw);
+                if (assignment.path("trackingActive").asBoolean(true)) {
+                    throw new TrackingNotActiveException(assignment.path("status").asText("UNKNOWN"),
+                            "Finish travel through the booking lifecycle before stopping tracking.");
+                }
+                evictBookingState(bookingId);
+                return; // core's terminal cleanup and recovery job own Redis and customer notifications
+            } catch (TrackingNotActiveException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new TrackingAuthorizationUnavailableException("Cannot verify tracking closure", e);
+            }
+        }
         evictBookingState(bookingId);
         bookingLocks.remove(bookingId);
 

@@ -29,6 +29,13 @@ public interface BookingRepository extends JpaRepository<Booking, UUID>, JpaSpec
     List<Booking> findByWorker_WorkerIdAndStatusInOrderByScheduledAtAsc(UUID workerId, Collection<BookingStage> statuses);
     List<Booking> findByWorker_WorkerIdAndScheduledAtBetweenOrderByScheduledAtAsc(UUID workerId, Instant start, Instant end);
     List<Booking> findByStatus(BookingStage status);
+
+    /** Bounded recovery scan: only committed bookings whose travel phase has ended recently. */
+    @Query("SELECT b FROM Booking b JOIN FETCH b.user LEFT JOIN FETCH b.worker w LEFT JOIN FETCH w.user " +
+           "WHERE b.status IN :statuses AND (b.arrivedAt >= :since OR b.completedAt >= :since OR b.cancelledAt >= :since) " +
+           "ORDER BY COALESCE(b.cancelledAt, b.completedAt, b.arrivedAt) DESC, b.bookingId")
+    List<Booking> findRecentTrackingClosures(@Param("statuses") Collection<BookingStage> statuses,
+            @Param("since") Instant since, org.springframework.data.domain.Pageable pageable);
     List<Booking> findByStatusIn(Collection<BookingStage> statuses);
     List<Booking> findByStatusNotIn(Collection<BookingStage> excludedStatuses);
 

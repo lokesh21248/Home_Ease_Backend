@@ -72,3 +72,22 @@ jobs:
         env:
           TEST_POSTGIS_JDBC_URL: jdbc:postgresql://localhost:5432/homeease_it_test
           TEST_POSTGIS_USER: postgres
+
+  tracking-redis-atomicity:
+    name: Tracking reliability against real Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify atomic GPS writes, reassignment and closure fencing
+        run: python3 tests/tracking_reliability_redis_test.py -v

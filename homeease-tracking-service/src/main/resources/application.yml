@@ -41,6 +41,8 @@ homeease:
     maps:
       api-key: ${GOOGLE_MAPS_API_KEY:}
   tracking:
+    reliability:
+      enabled: ${TRACKING_RELIABILITY_ENABLED:false}
     rate-limit:
       window-seconds: ${TRACKING_RATE_LIMIT_WINDOW:60}
       max-updates: ${TRACKING_RATE_LIMIT_MAX:30}
