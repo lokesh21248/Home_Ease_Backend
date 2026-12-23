@@ -23,6 +23,14 @@ loads only if the flag is on and the cache is enabled; native loading/index erro
 rounded coordinate keys. No H3-based candidate exclusions. H3 can be extended later to zone aggregation
 without changing booking eligibility.
 
+The current core Dockerfile uses Alpine (musl); the H3 Linux JNI library links against glibc. For a
+Docker staging build set `H3_GLIBC_COMPAT=true` in the Compose environment before building the
+backend; the optional build argument installs Alpine's gcompat layer. Leave it false for unchanged
+images. The layer is not yet verified in the actual production container: on first preview request
+look for `H3 preview cache active at resolution 13`; a warning means the old cache is active instead.
+If native loading still fails, use a tested glibc-based runtime in staging or leave H3 disabled.
+Do not switch production images merely to enable a pilot.
+
 Enhanced automatic arrival requires a numerical accuracy radius contained within the configured
 75 m default fence, three or more increasing fresh fixes, configured dwell, slow movement, no
 inter-fix gap over 25 s, maximum fix age 30 s, and matching assigned worker identity. Unknown or

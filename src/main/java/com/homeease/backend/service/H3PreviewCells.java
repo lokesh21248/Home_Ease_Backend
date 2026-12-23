@@ -19,7 +19,11 @@ final class H3PreviewCells {
 
     static H3PreviewCells tryCreate() {
         try {
-            return new H3PreviewCells(H3Core.newInstance());
+            H3PreviewCells cells = new H3PreviewCells(H3Core.newInstance());
+            // Exercise the actual JNI entry point before reporting that H3 is active.
+            cells.core.latLngToCell(17.4486, 78.3908, RESOLUTION);
+            log.info("H3 preview cache active at resolution {}", RESOLUTION);
+            return cells;
         } catch (java.io.IOException | RuntimeException | LinkageError e) {
             log.warn("H3 preview unavailable; using existing coordinate cache: {}", e.getClass().getSimpleName());
             return null;
