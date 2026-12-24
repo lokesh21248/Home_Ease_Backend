@@ -971,9 +971,10 @@ class InstantBookingDispatchPostgresTest {
         assertThat(jdbc.queryForObject("SELECT status FROM service_session WHERE booking_id = ?", String.class, bookingId)).isEqualTo("COMPLETED");
         assertThat(count("SELECT count(*) FROM payments WHERE booking_id = ?", bookingId)).isEqualTo(1);
 
-        // Domain events actually emitted (Kafka outbox). ON_THE_WAY and ARRIVED emit none today: documented, not changed.
+        // Check each committed transition exactly once, including both travel events.
         assertThat(jdbc.queryForList("SELECT event_type FROM booking_event_outbox WHERE aggregate_id = ?", String.class, bookingId))
-                .containsExactlyInAnyOrder("BOOKING_CREATED", "PARTNER_ACCEPTED", "SERVICE_STARTED", "SERVICE_COMPLETED");
+                .containsExactlyInAnyOrder("BOOKING_CREATED", "PARTNER_ACCEPTED", "WORKER_ON_THE_WAY",
+                        "WORKER_ARRIVED", "SERVICE_STARTED", "SERVICE_COMPLETED");
     }
 
     @Test

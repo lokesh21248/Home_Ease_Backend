@@ -24,28 +24,41 @@ jobs:
           cache: maven
 
       # BookingKafkaIntegrationTest needs PostgreSQL + PostGIS; it runs in the 'integration-postgis' job below.
-      # Everything else (including the real-PostgreSQL advisory-lock tests, which use an embedded PostgreSQL) runs here.
+      # All *LiveTest classes run in redis-tls with a fresh server and trust store.
       - name: Core backend tests
-        run: mvn -B test "-Dtest=!BookingKafkaIntegrationTest"
+        run: mvn -B test "-Dtest=!BookingKafkaIntegrationTest,!*LiveTest"
 
       - name: Tracking service tests
-        run: mvn -B test
+        run: mvn -B test "-Dtest=!*LiveTest"
         working-directory: homeease-tracking-service
 
       - name: Dispatch service tests
-        run: mvn -B test
+        run: mvn -B test "-Dtest=!*LiveTest"
         working-directory: homeease-dispatch-service
 
       - name: Deploy pre-flight script tests
         run: bash deploy/test-preflight-env.sh
 
+  redis-tls:
+    name: Core, tracking and dispatch integrations on private TLS Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Build the separate GPS process for the dual-service test
+        run: mvn -B -ntp -f homeease-tracking-service/pom.xml package -DskipTests
+      - name: Run all live Redis tests and fail on skips
+        run: bash tests/run-live-redis-ci.sh
+
   integration-postgis:
     name: BookingKafkaIntegrationTest against a real PostGIS database
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # NOT gating yet: this test has never run against a real PostGIS database. Once it is green on GitHub, remove
-    # this line so a failure blocks deployment too.
-    continue-on-error: true
     services:
       postgis:
         image: postgis/postgis:16-3.4
