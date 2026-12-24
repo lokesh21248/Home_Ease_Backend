@@ -56,8 +56,12 @@ class WorkflowFilesTest {
         assertThat(triggers).containsKeys("pull_request", "workflow_call");
         assertThat(Files.readString(Path.of(".github/workflows/ci.yml"))).doesNotContain("systemctl").doesNotContain("ssh-action");
         Map<String, Object> jobs = (Map<String, Object>) ci.get("jobs");
-        assertThat(jobs).containsKeys("unit", "integration-postgis");
-        assertThat(((Map<String, Object>) jobs.get("integration-postgis")).get("continue-on-error")).isEqualTo(true);
+        assertThat(jobs).containsKeys("unit", "integration-postgis", "tracking-redis-atomicity", "redis-tls");
+        for (String key : List.of("unit", "integration-postgis", "tracking-redis-atomicity", "redis-tls")) {
+            assertThat((Map<String, Object>) jobs.get(key)).as("%s must gate deployment", key)
+                    .doesNotContainKey("continue-on-error");
+        }
+        assertThat(Files.readString(Path.of(".github/workflows/ci.yml"))).contains("bash tests/run-live-redis-ci.sh");
     }
 
     @Test

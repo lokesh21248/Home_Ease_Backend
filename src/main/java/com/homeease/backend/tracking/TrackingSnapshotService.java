@@ -115,10 +115,21 @@ public class TrackingSnapshotService {
         body.put("bookingStatus", f.stage() == null ? null : f.stage().name());
         body.put("phase", r.phase().name());
         body.put("live", r.live());
+        boolean travelling = f.stage() == BookingStage.ON_THE_WAY;
+        boolean fresh = r.live() && r.lastFixAgeMs() != null && r.lastFixAgeMs() <= 10_000L;
+        boolean stale = travelling && !r.live();
+        body.put("fresh", fresh);
+        body.put("stale", stale);
+        body.put("freshnessTargetSeconds", 10);
         body.put("liveWindowSeconds", resolver.liveWindowMs() / 1000);
+        body.put("staleWarningSeconds", resolver.liveWindowMs() / 1000);
         body.put("lastUpdateAt", fix.map(x -> Instant.ofEpochMilli(x.receivedAtMs()).toString()).orElse(null));
         body.put("lastUpdateAgeSeconds", r.lastFixAgeMs() == null ? null : r.lastFixAgeMs() / 1000);
         body.put("deviceGpsState", device.name());
+        body.put("recommendedPollIntervalMs", 6000);
+        body.put("recommendedUploadIntervalMs", r.phase() == TrackingPhase.PARTNER_NEARBY ? 3000 : 5000);
+        body.put("recommendedAnimationMs", r.phase() == TrackingPhase.PARTNER_NEARBY ? 650 : 850);
+        body.put("retryBackoffSeconds", RetryBackoffPolicy.scheduleSeconds());
 
         if (fix.isPresent()) {
             LatestFix x = fix.get();
@@ -128,6 +139,9 @@ public class TrackingSnapshotService {
             loc.put("heading", x.headingDeg());
             loc.put("speedMps", x.speedMps());
             loc.put("accuracyM", x.accuracyM());
+            if (x.sequenceNumber() != null) {
+                loc.put("sequenceNumber", x.sequenceNumber());
+            }
             loc.put("recordedAtEpochMs", x.deviceTimestampMs());
             loc.put("receivedAtEpochMs", x.receivedAtMs());
             body.put("workerLocation", loc);

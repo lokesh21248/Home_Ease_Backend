@@ -3,16 +3,25 @@ package com.homeease.tracking.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.homeease.tracking.config.TrackingResilienceConfig;
 import com.homeease.tracking.dto.LocationPayload;
 import com.homeease.tracking.exception.RateLimitExceededException;
 import com.homeease.tracking.exception.TrackingAuthorizationUnavailableException;
 import com.homeease.tracking.exception.TrackingNotActiveException;
 import com.homeease.tracking.exception.TrackingPersistenceUnavailableException;
+import com.homeease.tracking.metrics.TrackingMetrics;
 import com.homeease.tracking.util.GeohashUtils;
+import com.homeease.tracking.util.GpsKalmanFilter;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.retry.Retry;
+import io.github.resilience4j.retry.RetryRegistry;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.geo.Circle;
 import org.springframework.data.geo.Distance;
@@ -39,28 +48,29 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 @Service
 public class LiveTrackingService {
 
     private static final Logger logger = LoggerFactory.getLogger(LiveTrackingService.class);
 
+    public static final String CONTROL_CHANNEL = "tracking:control";
+    private static final String DEVICE_STATUS_PREFIX = "tracking:device:";
+    private static final Duration DEVICE_STATUS_TTL = Duration.ofSeconds(180);
+
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
     private final SimpMessagingTemplate messagingTemplate;
     private final RestTemplate restTemplate;
 
+    private TrackingMetrics trackingMetrics = TrackingMetrics.noop();
+    private CircuitBreakerRegistry circuitBreakerRegistry;
+    private RetryRegistry retryRegistry;
+
     @Value("${homeease.google.maps.api-key:}")
     private String googleMapsApiKey;
 
-    /**
-     * When true (default) a GPS update is only accepted for a booking that has an
-     * assignment record
-     * (tracking:assignment:{id}, written by the core on acceptance). Set
-     * TRACKING_REQUIRE_ASSIGNMENT=false only as
-     * an emergency rollback or for local simulator testing against unassigned
-     * booking ids.
-     */
     @Value("${homeease.tracking.require-assignment:true}")
     private boolean requireAssignment = true;
 
@@ -78,8 +88,11 @@ public class LiveTrackingService {
               local ok, old = pcall(cjson.decode, previous)
               local incoming = cjson.decode(ARGV[2])
               if ok and type(old) == 'table' and old.assignmentWorkerId == incoming.assignmentWorkerId and
-                 old.assignmentVersion == incoming.assignmentVersion and
-                 tonumber(old.timestamp or 0) >= tonumber(incoming.timestamp) then return -2 end
+                 old.assignmentVersion == incoming.assignmentVersion then
+                if tonumber(old.timestamp or 0) >= tonumber(incoming.timestamp) then return -2 end
+                if type(old.clientSequence) == 'number' and type(incoming.clientSequence) == 'number' and
+                   old.clientSequence >= incoming.clientSequence then return -2 end
+              end
             end
             redis.call('SET', KEYS[2], ARGV[2], 'EX', 7200)
             redis.call('SET', KEYS[3], ARGV[2], 'EX', 120)
@@ -87,75 +100,66 @@ public class LiveTrackingService {
             return 1
             """, Long.class);
 
-    /** Same switch as the core and dispatch services (WORKER_PRESENCE_ENFORCE). */
     @Value("${homeease.worker.presence.enforce:false}")
     private boolean enforcePresence = false;
 
     @Value("${homeease.tracking.rate-limit.window-seconds:60}")
-    private int windowSeconds;
+    private int windowSeconds = 60;
 
     @Value("${homeease.tracking.rate-limit.max-updates:30}")
-    private int maxUpdates;
+    private int maxUpdates = 30;
 
     @Value("${homeease.tracking.rate-limit.movement-threshold-meters:15.0}")
-    private double movementThresholdMeters;
+    private double movementThresholdMeters = 15.0;
 
-    /**
-     * Absolute per-partner ceiling, movement or not (default 60/min = one per
-     * second; the app sends every 3-10 s).
-     */
     @Value("${homeease.tracking.rate-limit.hard-max-updates-per-minute:60}")
     private int hardMaxUpdatesPerMinute = 60;
 
     private final ConcurrentMap<String, Deque<Long>> partnerHardWindows = new ConcurrentHashMap<>();
 
-    /**
-     * Maximum acceptable GPS horizontal accuracy in metres.
-     * Updates with accuracy > this value are rejected to prevent noise injection.
-     * Default: 50m. Set via TRACKING_MAX_ACCURACY_METERS env var.
-     */
     @Value("${homeease.tracking.max-accuracy-meters:50.0}")
-    private double maxAccuracyMeters;
+    private double maxAccuracyMeters = 50.0;
 
-    /**
-     * Minimum movement required to not be classified as stationary noise.
-     * Below this threshold, updates are suppressed if bearing is unchanged and
-     * the update arrived within 3 seconds of the previous one.
-     */
+    @Value("${homeease.tracking.kalman.enabled:true}")
+    private boolean kalmanEnabled = true;
+
+    @Value("${homeease.tracking.normal-upload-interval-ms:5000}")
+    private int normalUploadIntervalMs = 5000;
+
+    @Value("${homeease.tracking.near-destination-upload-interval-ms:3000}")
+    private int nearDestinationUploadIntervalMs = 3000;
+
+    @Value("${homeease.tracking.nearby-radius-meters:500.0}")
+    private double nearbyRadiusMeters = 500.0;
+
+    @Value("${homeease.tracking.freshness-target-seconds:10}")
+    private long freshnessTargetSeconds = 10L;
+
+    @Value("${homeease.tracking.stale-warning-seconds:30}")
+    private long staleWarningSeconds = 30L;
+
+    @Value("${homeease.tracking.rest-fallback-poll-ms:6000}")
+    private int restFallbackPollMs = 6000;
+
+    @Value("${homeease.tracking.marker-animation-min-ms:600}")
+    private int markerAnimationMinMs = 600;
+
+    @Value("${homeease.tracking.marker-animation-max-ms:1000}")
+    private int markerAnimationMaxMs = 1000;
+
     private static final double STATIONARY_NOISE_THRESHOLD_METERS = 1.5;
-
-    // Cache TTL: 2 hours for in-transit tracking data
     private static final Duration TRACKING_TTL = Duration.ofHours(2);
     private static final String GEO_WORKERS_KEY = "active_workers_geo";
-
-    // Maximum entries per booking history deque (breadcrumbs)
     private static final int MAX_HISTORY_ENTRIES = 20;
-    // Maximum active tracking sessions in L1 cache before pruning
     private static final int MAX_L1_CAPACITY = 5000;
 
-    // =========================================================================
-    // DSA 1: In-Memory L1 Hash Table (ConcurrentHashMap) for ultra-low latency O(1)
-    // reads
-    // =========================================================================
     private final ConcurrentMap<String, LocationPayload> activeLocationsMap = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Long> locationLastAccessMap = new ConcurrentHashMap<>();
-
-    // =========================================================================
-    // DSA 2: Per-booking monotonic sequence counter (AtomicLong, O(1))
-    // Backed by Redis to preserve monotonicity across restarts & multi-node
-    // instances.
-    // =========================================================================
     private final ConcurrentMap<String, AtomicLong> sequenceCounters = new ConcurrentHashMap<>();
-
-    // =========================================================================
-    // DSA 3: Bounded Deque for recent GPS history (Breadcrumb Trail & Smoothing)
-    // =========================================================================
+    private final ConcurrentMap<String, Long> lastClientSequences = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, GpsKalmanFilter> kalmanFilters = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Deque<LocationPayload>> locationHistoryMap = new ConcurrentHashMap<>();
 
-    // =========================================================================
-    // DSA 4: Bounded Expiring Deduplication Cache (LRU LinkedHashMap)
-    // Drops exact duplicate packet retries from noisy cellular connections
-    // =========================================================================
     private final Map<String, Long> deduplicationCache = Collections.synchronizedMap(
             new LinkedHashMap<>(256, 0.75f, true) {
                 @Override
@@ -164,9 +168,6 @@ public class LiveTrackingService {
                 }
             });
 
-    // =========================================================================
-    // DSA 5: Per-Booking Serialization + Async Coalescing Redis GEO Queue
-    // =========================================================================
     public record TrackingTask(String bookingId, LocationPayload payload, String effectiveWorkerId) {
     }
 
@@ -180,6 +181,10 @@ public class LiveTrackingService {
         public int compareTo(GeoRetryTask o) {
             return Long.compare(this.scheduledAtMs, o.scheduledAtMs);
         }
+    }
+
+    private record AssignmentCheckResult(String assignmentJson, String assignedWorkerId, String assignmentVersion,
+            Double customerLat, Double customerLng) {
     }
 
     private static final int MAX_DURABLE_PERSIST_ATTEMPTS = 3;
@@ -202,26 +207,18 @@ public class LiveTrackingService {
     });
     private volatile boolean running = true;
 
-    // =========================================================================
-    // DSA 7: Geohash Spatial Index (Morton Z-Order Space Filling Curve)
-    // =========================================================================
     private final ConcurrentMap<String, Set<String>> spatialGeohashIndex = new ConcurrentHashMap<>();
-
-    // =========================================================================
-    // DSA 8: Sliding-Window Rate Limiter (Circular timestamp deque per partner)
-    // =========================================================================
     private final ConcurrentMap<String, Deque<Long>> partnerRateLimitWindows = new ConcurrentHashMap<>();
 
-    // =========================================================================
-    // DSA 9: Graph Routing LRU Cache (Spatial Quantization)
-    // =========================================================================
     private static class RouteCacheEntry {
         final Map<String, Object> data;
+        final long computedAtMs;
         final long expiresAt;
 
         RouteCacheEntry(Map<String, Object> data, long ttlMillis) {
             this.data = data;
-            this.expiresAt = System.currentTimeMillis() + ttlMillis;
+            this.computedAtMs = System.currentTimeMillis();
+            this.expiresAt = this.computedAtMs + ttlMillis;
         }
 
         boolean isExpired() {
@@ -245,15 +242,31 @@ public class LiveTrackingService {
         this.messagingTemplate = messagingTemplate;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(2000);
-        factory.setReadTimeout(5000);
+        factory.setReadTimeout(4500);
         this.restTemplate = new RestTemplate(factory);
+    }
+
+    @Autowired(required = false)
+    public void setObservabilityAndResilience(
+            @Autowired(required = false) TrackingMetrics trackingMetrics,
+            @Autowired(required = false) CircuitBreakerRegistry circuitBreakerRegistry,
+            @Autowired(required = false) RetryRegistry retryRegistry) {
+        if (trackingMetrics != null) {
+            this.trackingMetrics = trackingMetrics;
+        }
+        this.circuitBreakerRegistry = circuitBreakerRegistry;
+        this.retryRegistry = retryRegistry;
     }
 
     @PostConstruct
     public void init() {
         queueExecutor.submit(this::processQueuedGeoEvents);
+        trackingMetrics.bindSessionGauges(
+                this::getActiveSessionsCount,
+                this::getStaleSessionsCount,
+                this::getEventQueueSize);
         logger.info(
-                "LiveTrackingService initialized: fail-closed assignment validation, durable Redis write-before-publish, monotonic sequence, and coalescing async GEO index");
+                "LiveTrackingService initialized: Kalman smoothing, sequence+timestamp validation, Resilience4j, Prometheus metrics, durable Redis write-before-publish");
     }
 
     @PreDestroy
@@ -271,13 +284,17 @@ public class LiveTrackingService {
         logger.info("LiveTrackingService gracefully shut down async GEO worker");
     }
 
-    /**
-     * Synchronously persists the latest authoritative booking GPS snapshot and
-     * monotonic sequence
-     * to Redis before any L1 update, WebSocket broadcast, Pub/Sub relay, or HTTP
-     * 200 acknowledgement.
-     */
     private void persistLatestLocationDurable(String bookingId, long seq, String serializedJson, String assignmentJson) {
+        CircuitBreaker cb = circuitBreakerRegistry != null
+                ? circuitBreakerRegistry.circuitBreaker(TrackingResilienceConfig.CB_REDIS_PERSISTENCE)
+                : null;
+        if (cb != null && !cb.tryAcquirePermission()) {
+            trackingMetrics.recordRedisFailure();
+            throw new TrackingPersistenceUnavailableException(
+                    "Redis persistence circuit breaker is OPEN for booking " + bookingId, null);
+        }
+
+        long startNanos = System.nanoTime();
         Exception lastError = null;
         String trackingKey = "tracking:booking:" + bookingId;
         String sharedLocationKey = "homeease:tracking:" + bookingId + ":location";
@@ -295,17 +312,27 @@ public class LiveTrackingService {
                     if (Long.valueOf(-2).equals(result)) {
                         throw new TrackingPersistenceUnavailableException("Newer tracking state exists; retry latest fix", null);
                     }
-                    if (!Long.valueOf(1).equals(result)) throw new IllegalStateException("Redis save not confirmed");
+                    if (!Long.valueOf(1).equals(result)) {
+                        throw new IllegalStateException("Redis save not confirmed");
+                    }
+                    if (cb != null) {
+                        cb.onSuccess(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+                    }
                     return;
                 }
                 redisTemplate.opsForValue().set(trackingKey, serializedJson, TRACKING_TTL);
                 redisTemplate.opsForValue().set(sharedLocationKey, serializedJson, Duration.ofSeconds(120));
                 redisTemplate.opsForValue().set(seqKey, String.valueOf(seq), TRACKING_TTL);
+                if (cb != null) {
+                    cb.onSuccess(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+                }
                 return;
             } catch (TrackingAuthorizationUnavailableException | TrackingPersistenceUnavailableException e) {
+                if (cb != null) cb.releasePermission();
                 throw e;
             } catch (Exception e) {
                 lastError = e;
+                trackingMetrics.recordRedisFailure();
                 logger.warn("[TRACKING_DIAG] stage=REDIS_PERSIST_RETRY bookingId={} seq={} attempt={}/{} error={}",
                         bookingId, seq, attempt, MAX_DURABLE_PERSIST_ATTEMPTS, e.getMessage());
                 if (attempt < MAX_DURABLE_PERSIST_ATTEMPTS) {
@@ -313,6 +340,9 @@ public class LiveTrackingService {
                         Thread.sleep(DURABLE_RETRY_BACKOFF_MS[attempt - 1]);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
+                        if (cb != null) {
+                            cb.onError(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS, ie);
+                        }
                         throw new TrackingPersistenceUnavailableException(
                                 "Interrupted while persisting GPS location for booking " + bookingId, ie);
                     }
@@ -320,16 +350,13 @@ public class LiveTrackingService {
             }
         }
 
+        if (cb != null && lastError != null) {
+            cb.onError(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS, lastError);
+        }
         throw new TrackingPersistenceUnavailableException(
                 "Unable to durably persist GPS location in Redis for booking " + bookingId, lastError);
     }
 
-    /**
-     * Queues a coalesced Redis GEO index update for the worker so stale queued
-     * writes or retries
-     * can never overwrite newer coordinates or block booking-specific tracking
-     * delivery.
-     */
     private void enqueueCoalescedGeoWrite(String bookingId, String effectiveWorkerId, LocationPayload payload) {
         if (effectiveWorkerId == null || effectiveWorkerId.isBlank()
                 || payload.getLat() == null || payload.getLng() == null) {
@@ -357,10 +384,6 @@ public class LiveTrackingService {
         }
     }
 
-    /**
-     * Background consumer thread for coalesced Redis GEO updates and bounded
-     * backoff retries.
-     */
     private void processQueuedGeoEvents() {
         while (running) {
             try {
@@ -437,6 +460,7 @@ public class LiveTrackingService {
             }
             return true;
         } catch (Exception e) {
+            trackingMetrics.recordRedisFailure();
             logger.warn("[TRACKING_DIAG] stage=GEO_PERSIST_FAIL bookingId={} seq={} error={}",
                     task.bookingId(), task.sequenceNumber(), e.getMessage());
             return false;
@@ -465,117 +489,16 @@ public class LiveTrackingService {
         return e.getMessage().replaceAll("(?i)([?&]key=)[^&\\s\"']+", "$1<redacted>");
     }
 
-    /**
-     * Backward-compatible overload for existing calls.
-     */
     public LocationPayload processLocationUpdate(String bookingId, LocationPayload payload) {
         return processLocationUpdate(bookingId, payload, null);
     }
 
-    /**
-     * Direct processing of location updates.
-     */
     public LocationPayload processLocationUpdateDirect(String bookingId, LocationPayload payload,
             String authenticatedUserId) {
         return processLocationUpdate(bookingId, payload, authenticatedUserId);
     }
 
-    /**
-     * Records partner live coordinates in L1 Cache & Redis (Key-Value + Redis GEO)
-     * and broadcasts live to customer WebSocket subscribers.
-     *
-     * Validates:
-     * 1. Coordinate ranges (-90 to +90 lat, -180 to +180 lng, non-NaN)
-     * 2. Bearing (0..360) and Speed sanity (0..160 km/h)
-     * 3. Teleportation anomaly filter (rejects impossible speeds > 200 km/h)
-     * 4. Deduplication filter (drops duplicate cellular retransmissions)
-     * 5. Assignment & booking state in Redis (rejects if completed/cancelled or
-     * unauthorized)
-     * 6. Sliding-window rate limit (throttles spam while permitting legitimate
-     * movement)
-     * 7. Timestamp ordering (rejects stale updates, clamps future timestamps)
-     * 8. Stationary duplicate suppression (avoids redundant broadcasts when
-     * stopped)
-     * 9. Geohash spatial bucketing & Monotonic atomic sequence generation
-     * 10. Bounded breadcrumb history deque
-     */
-    public LocationPayload processLocationUpdate(String bookingId, LocationPayload payload,
-            String authenticatedUserId) {
-        if (payload == null) {
-            throw new IllegalArgumentException("Payload cannot be null");
-        }
-
-        if (bookingId == null || bookingId.isBlank()) {
-            throw new IllegalArgumentException("bookingId cannot be blank");
-        }
-
-        payload.setBookingId(bookingId);
-
-        long receiptMs = System.currentTimeMillis();
-        payload.setServerTimestamp(receiptMs);
-
-        // 1. Validate coordinates
-        Double lat = payload.getLat();
-        Double lng = payload.getLng();
-        if (lat == null || lng == null ||
-                Double.isNaN(lat) || Double.isInfinite(lat) ||
-                Double.isNaN(lng) || Double.isInfinite(lng) ||
-                lat < -90.0 || lat > 90.0 ||
-                lng < -180.0 || lng > 180.0) {
-            throw new IllegalArgumentException(String.format(
-                    "Invalid GPS coordinates: lat=%s, lng=%s (Must be between -90..90 and -180..180)", lat, lng));
-        }
-
-        // 1b. Validate GPS accuracy – reject fixes with excessive positional
-        // uncertainty or negative values
-        if (payload.getAccuracy() != null
-                && (payload.getAccuracy() < 0.0 || payload.getAccuracy() > maxAccuracyMeters)) {
-            logger.warn(
-                    "[tracking] Rejected invalid/poor-accuracy GPS fix for booking {}: accuracy={}m (threshold={}m)",
-                    bookingId, payload.getAccuracy(), maxAccuracyMeters);
-            throw new IllegalArgumentException(String.format(
-                    "GPS accuracy %.1fm is invalid or exceeds maximum allowed %.1fm — fix rejected",
-                    payload.getAccuracy(), maxAccuracyMeters));
-        }
-
-        // 1c. Validate and normalize Bearing (0..360 degrees)
-        if (payload.getBearing() != null) {
-            double b = payload.getBearing();
-            if (Double.isNaN(b) || Double.isInfinite(b)) {
-                payload.setBearing(0.0);
-            } else {
-                b = b % 360.0;
-                if (b < 0.0)
-                    b += 360.0;
-                payload.setBearing(Math.round(b * 10.0) / 10.0);
-            }
-        }
-
-        // 1d. Validate Speed sanity
-        if (payload.getSpeed() != null) {
-            double s = payload.getSpeed();
-            if (Double.isNaN(s) || Double.isInfinite(s) || s < 0.0) {
-                payload.setSpeed(0.0);
-            } else if (s > 45.0) { // > 162 km/h
-                logger.warn("[tracking] High speed fix reported for booking {}: {} m/s ({} km/h)",
-                        bookingId, s, Math.round(s * 3.6));
-            }
-        }
-
-        // 2. Fail-closed booking assignment, identity & status validation in Redis
-        String effectiveWorkerId;
-        if (authenticatedUserId != null && !authenticatedUserId.isBlank()) {
-            effectiveWorkerId = authenticatedUserId.trim();
-            // Never trust client-supplied workerId/partnerId: always overwrite with
-            // authenticated identity.
-            payload.setWorkerId(effectiveWorkerId);
-            payload.setPartnerId(effectiveWorkerId);
-        } else {
-            effectiveWorkerId = payload.getEffectiveId();
-        }
-
-        payload.setAssignmentWorkerId(null);
-        payload.setAssignmentVersion(null);
+    private AssignmentCheckResult validateAssignmentAndResolveDestination(String bookingId, String authenticatedUserId) {
         String assignmentKey = "tracking:assignment:" + bookingId;
         String assignmentJson;
         try {
@@ -583,20 +506,21 @@ public class LiveTrackingService {
             if (assignmentJson != null && !assignmentJson.isBlank()) {
                 JsonNode assignmentNode = objectMapper.readTree(assignmentJson);
                 if (assignmentNode == null || !assignmentNode.isObject()) {
+                    trackingMetrics.recordRejected("unauthorized");
                     throw new SecurityException("Invalid booking assignment metadata for booking " + bookingId);
                 }
 
-                // Require an explicit worker/user identity in the assignment record
                 String assignedUserId = assignmentNode.path("userId").asText("").trim();
                 String assignedWorkerId = assignmentNode.path("workerId").asText("").trim();
                 if (assignedUserId.isBlank() && assignedWorkerId.isBlank()) {
+                    trackingMetrics.recordRejected("unauthorized");
                     logger.warn("[TRACKING_DIAG] stage=ASSIGNMENT_NO_WORKER bookingId={}", bookingId);
                     throw new SecurityException(
                             "Invalid booking assignment metadata: missing worker identity for booking " + bookingId);
                 }
 
-                // Verify caller identity BEFORE revealing booking status
                 if (authenticatedUserId == null || authenticatedUserId.isBlank()) {
+                    trackingMetrics.recordRejected("unauthorized");
                     throw new SecurityException(
                             "Authentication required: unauthenticated location update rejected for assigned booking "
                                     + bookingId);
@@ -605,6 +529,7 @@ public class LiveTrackingService {
                 boolean isAssigned = (!assignedUserId.isBlank() && assignedUserId.equalsIgnoreCase(callerId))
                         || (!assignedWorkerId.isBlank() && assignedWorkerId.equalsIgnoreCase(callerId));
                 if (!isAssigned) {
+                    trackingMetrics.recordRejected("unauthorized");
                     logger.warn("[TRACKING_DIAG] stage=ASSIGNMENT_WRONG_WORKER bookingId={} caller={}", bookingId,
                             callerId);
                     throw new SecurityException("Authenticated user is not assigned to booking " + bookingId);
@@ -618,6 +543,7 @@ public class LiveTrackingService {
 
                 if (TERMINAL_BOOKING_STATUSES.contains(normalizedStatus)) {
                     evictBookingState(bookingId);
+                    trackingMetrics.recordRejected("inactive");
                     logger.info("[TRACKING_DIAG] stage=BOOKING_TERMINAL bookingId={} status={}", bookingId,
                             normalizedStatus);
                     throw new IllegalStateException(
@@ -627,125 +553,362 @@ public class LiveTrackingService {
                 if (!"ON_THE_WAY".equals(normalizedStatus) || !trackingActiveFlag) {
                     if (!trackingActiveFlag && normalizedStatus.isBlank()) {
                         evictBookingState(bookingId);
+                        trackingMetrics.recordRejected("inactive");
                         throw new IllegalStateException(
                                 "Live tracking has ended: booking " + bookingId + " is INACTIVE");
                     }
                     String statusLabel = normalizedStatus.isBlank() ? "UNKNOWN" : normalizedStatus;
+                    trackingMetrics.recordRejected("inactive");
                     logger.info("[TRACKING_DIAG] stage=BOOKING_NOT_ON_THE_WAY bookingId={} status={} trackingActive={}",
                             bookingId, statusLabel, trackingActiveFlag);
                     throw new TrackingNotActiveException(statusLabel,
                             "Live tracking requires ON_THE_WAY status for booking " + bookingId
                                     + " (status=" + statusLabel + ", trackingActive=" + trackingActiveFlag + ")");
                 }
-                // Ignore caller-controlled assignment fields. They are populated only by the verified server.
-                payload.setAssignmentWorkerId(reliabilityEnabled ? assignedWorkerId : null);
-                payload.setAssignmentVersion(reliabilityEnabled ? assignmentVersion(assignmentNode) : null);
+
+                Double custLat = assignmentNode.path("customerLat").isNumber()
+                        ? assignmentNode.path("customerLat").asDouble() : null;
+                Double custLng = assignmentNode.path("customerLng").isNumber()
+                        ? assignmentNode.path("customerLng").asDouble() : null;
+                return new AssignmentCheckResult(assignmentJson, assignedWorkerId, assignmentVersion(assignmentNode),
+                        custLat, custLng);
             } else if (requireAssignment || reliabilityEnabled) {
-                // Fail closed: without an active Redis assignment record, updates are never
-                // accepted or broadcast.
+                trackingMetrics.recordRejected("unauthorized");
                 logger.warn("[TRACKING_DIAG] stage=ASSIGNMENT_MISSING bookingId={}", bookingId);
                 throw new SecurityException("No active assignment for booking " + bookingId
                         + ": location update rejected");
             }
+            return new AssignmentCheckResult(null, null, null, null, null);
         } catch (IllegalArgumentException | IllegalStateException | SecurityException
                 | TrackingAuthorizationUnavailableException e) {
             throw e;
         } catch (JsonProcessingException e) {
+            trackingMetrics.recordRejected("unauthorized");
             logger.warn("[TRACKING_DIAG] stage=ASSIGNMENT_PARSE_FAIL bookingId={} error={}", bookingId, e.getMessage());
             throw new SecurityException("Invalid booking assignment metadata for booking " + bookingId);
         } catch (Exception e) {
+            trackingMetrics.recordRedisFailure();
             logger.error("[TRACKING_DIAG] stage=ASSIGNMENT_REDIS_FAIL bookingId={} error={}", bookingId,
                     e.getMessage());
             throw new TrackingAuthorizationUnavailableException(
                     "Unable to validate booking assignment in Redis for booking " + bookingId, e);
         }
+    }
 
-        // 3-7. Serialize per-booking ordering so concurrent pings or retries never
-        // overwrite newer coordinates.
+    public Map<String, Object> processLocationBatch(String bookingId, List<LocationPayload> fixes,
+            String authenticatedUserId) {
+        if (bookingId == null || bookingId.isBlank()) {
+            throw new IllegalArgumentException("bookingId cannot be blank");
+        }
+        if (fixes == null || fixes.isEmpty()) {
+            throw new IllegalArgumentException("fixes batch cannot be empty");
+        }
+        if (fixes.size() > 120) {
+            throw new IllegalArgumentException("fixes batch size exceeds maximum of 120 buffered points");
+        }
+
+        validateAssignmentAndResolveDestination(bookingId, authenticatedUserId);
+
+        List<LocationPayload> sorted = new ArrayList<>(fixes);
+        sorted.removeIf(Objects::isNull);
+        sorted.sort((a, b) -> {
+            Long seqA = extractInboundClientSequence(a);
+            Long seqB = extractInboundClientSequence(b);
+            if (seqA != null && seqB != null && !seqA.equals(seqB)) {
+                return Long.compare(seqA, seqB);
+            }
+            long tsA = a.getTimestamp() != null ? a.getTimestamp() : 0L;
+            long tsB = b.getTimestamp() != null ? b.getTimestamp() : 0L;
+            return Long.compare(tsA, tsB);
+        });
+
+        int accepted = 0;
+        int rejected = 0;
+        LocationPayload latestSaved = null;
+
+        for (int i = 0; i < sorted.size(); i++) {
+            LocationPayload candidate = sorted.get(i);
+            candidate.setBookingId(bookingId);
+            candidate.setWorkerId(authenticatedUserId);
+            candidate.setPartnerId(authenticatedUserId);
+            boolean isFinal = (i == sorted.size() - 1);
+            try {
+                Long prevSeq = activeLocationsMap.containsKey(bookingId)
+                        ? activeLocationsMap.get(bookingId).getSequenceNumber()
+                        : null;
+                LocationPayload out = processLocationUpdateInternal(bookingId, candidate, authenticatedUserId, isFinal);
+                if (out != null && !Objects.equals(prevSeq, out.getSequenceNumber())) {
+                    accepted++;
+                    latestSaved = out;
+                } else {
+                    rejected++;
+                }
+            } catch (IllegalArgumentException | RateLimitExceededException ex) {
+                rejected++;
+            }
+        }
+
+        if (latestSaved != null && sorted.size() > 1) {
+            LocationPayload lastAttempt = sorted.get(sorted.size() - 1);
+            if (!Objects.equals(latestSaved.getTimestamp(), lastAttempt.getTimestamp())) {
+                broadcastLocationFrame(bookingId, latestSaved, latestSaved.getSequenceNumber(), 0L, System.currentTimeMillis());
+            }
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("status", "SUCCESS");
+        result.put("bookingId", bookingId);
+        result.put("receivedCount", fixes.size());
+        result.put("acceptedCount", accepted);
+        result.put("rejectedCount", rejected);
+        result.put("latest", latestSaved != null ? latestSaved : getLatestLocation(bookingId));
+        return result;
+    }
+
+    public LocationPayload processLocationUpdate(String bookingId, LocationPayload payload,
+            String authenticatedUserId) {
+        return processLocationUpdateInternal(bookingId, payload, authenticatedUserId, true);
+    }
+
+    private static Long extractInboundClientSequence(LocationPayload payload) {
+        if (payload == null) {
+            return null;
+        }
+        if (payload.getClientSequence() != null) {
+            return payload.getClientSequence();
+        }
+        return payload.getSequenceNumber();
+    }
+
+    private LocationPayload processLocationUpdateInternal(String bookingId, LocationPayload payload,
+            String authenticatedUserId, boolean broadcast) {
+        if (payload == null) {
+            throw new IllegalArgumentException("Payload cannot be null");
+        }
+
+        if (bookingId == null || bookingId.isBlank()) {
+            throw new IllegalArgumentException("bookingId cannot be blank");
+        }
+
+        Long inboundClientSeq = extractInboundClientSequence(payload);
+        if (inboundClientSeq != null && (inboundClientSeq <= 0 || inboundClientSeq > 9007199254740991L)) {
+            throw new IllegalArgumentException("Invalid GPS client sequence");
+        }
+        payload.setClientSequence(inboundClientSeq);
+        // Only server-validated input may supply raw coordinates for route and arrival calculations.
+        payload.setRawLat(null);
+        payload.setRawLng(null);
+        payload.setBookingId(bookingId);
+
+        long receiptMs = System.currentTimeMillis();
+        payload.setServerTimestamp(receiptMs);
+
+        Double rawLatObj = payload.getLat();
+        Double rawLngObj = payload.getLng();
+        if (rawLatObj == null || rawLngObj == null ||
+                Double.isNaN(rawLatObj) || Double.isInfinite(rawLatObj) ||
+                Double.isNaN(rawLngObj) || Double.isInfinite(rawLngObj) ||
+                rawLatObj < -90.0 || rawLatObj > 90.0 ||
+                rawLngObj < -180.0 || rawLngObj > 180.0) {
+            trackingMetrics.recordRejected("invalid_coordinates");
+            throw new IllegalArgumentException(String.format(
+                    "Invalid GPS coordinates: lat=%s, lng=%s (Must be between -90..90 and -180..180)",
+                    rawLatObj, rawLngObj));
+        }
+        final double rawLat = rawLatObj;
+        final double rawLng = rawLngObj;
+
+        if (payload.getAccuracy() != null
+                && (payload.getAccuracy() < 0.0 || payload.getAccuracy() > maxAccuracyMeters)) {
+            trackingMetrics.recordRejected("accuracy_exceeded");
+            logger.warn(
+                    "[tracking] Rejected invalid/poor-accuracy GPS fix for booking {}: accuracy={}m (threshold={}m)",
+                    bookingId, payload.getAccuracy(), maxAccuracyMeters);
+            throw new IllegalArgumentException(String.format(
+                    "GPS accuracy %.1fm is invalid or exceeds maximum allowed %.1fm — fix rejected",
+                    payload.getAccuracy(), maxAccuracyMeters));
+        }
+
+        if (payload.getBearing() != null) {
+            double b = payload.getBearing();
+            if (Double.isNaN(b) || Double.isInfinite(b)) {
+                payload.setBearing(0.0);
+            } else {
+                b = b % 360.0;
+                if (b < 0.0)
+                    b += 360.0;
+                payload.setBearing(Math.round(b * 10.0) / 10.0);
+            }
+        }
+
+        if (payload.getSpeed() != null) {
+            double s = payload.getSpeed();
+            if (Double.isNaN(s) || Double.isInfinite(s) || s < 0.0) {
+                payload.setSpeed(0.0);
+            } else if (s > 45.0) {
+                logger.warn("[tracking] High speed fix reported for booking {}: {} m/s ({} km/h)",
+                        bookingId, s, Math.round(s * 3.6));
+            }
+        }
+
+        String effectiveWorkerId;
+        if (authenticatedUserId != null && !authenticatedUserId.isBlank()) {
+            effectiveWorkerId = authenticatedUserId.trim();
+            payload.setWorkerId(effectiveWorkerId);
+            payload.setPartnerId(effectiveWorkerId);
+        } else {
+            effectiveWorkerId = payload.getEffectiveId();
+        }
+
+        payload.setAssignmentWorkerId(null);
+        payload.setAssignmentVersion(null);
+        AssignmentCheckResult assignmentInfo = validateAssignmentAndResolveDestination(bookingId, authenticatedUserId);
+        if (reliabilityEnabled) {
+            payload.setAssignmentWorkerId(assignmentInfo.assignedWorkerId());
+            payload.setAssignmentVersion(assignmentInfo.assignmentVersion());
+        }
+
+        String assignmentKey = "tracking:assignment:" + bookingId;
+        String assignmentJson = assignmentInfo.assignmentJson();
+
         Object bookingLock = bookingLocks.computeIfAbsent(bookingId, k -> new Object());
         LocationPayload broadcastPayload;
-        long broadcastStartMs;
         long seq;
 
         synchronized (bookingLock) {
             long now = System.currentTimeMillis();
             if (reliabilityEnabled && (payload.getTimestamp() == null || payload.getTimestamp() <= 0 ||
                     payload.getTimestamp() > now + 5_000 || payload.getTimestamp() < now - 30_000)) {
+                trackingMetrics.recordRejected("stale_timestamp");
                 throw new IllegalArgumentException("A recent, genuine device timestamp is required");
             }
             long clientTimestamp = payload.getTimestamp() != null ? payload.getTimestamp() : now;
             long effectiveTimestamp = Math.min(clientTimestamp, now + 5000);
             payload.setTimestamp(effectiveTimestamp);
 
-            // 3b. Bounded Expiring Deduplication Check (check before persisting; commit
-            // only after durable save)
-            String dedupFingerprint = String.format(Locale.US, "%s:%.6f:%.6f:%d", bookingId, lat, lng,
+            LocationPayload latestExisting = reliabilityEnabled
+                    ? readFencedSnapshot(bookingId, assignmentJson)
+                    : loadLatestLocationFromCacheOrRedis(bookingId);
+            LocationPayload local = activeLocationsMap.get(bookingId);
+            boolean resetFilter = reliabilityEnabled && (latestExisting == null || local == null
+                    || !Objects.equals(local.getAssignmentVersion(), payload.getAssignmentVersion())
+                    || !Objects.equals(local.getAssignmentWorkerId(), payload.getAssignmentWorkerId())
+                    || !Objects.equals(local.getSequenceNumber(), latestExisting.getSequenceNumber()));
+            if (inboundClientSeq != null) {
+                // A new assignment must never inherit the previous device's sequence floor.
+                Long prevClientSeq = reliabilityEnabled ? null : lastClientSequences.get(bookingId);
+                if (prevClientSeq == null && latestExisting != null) {
+                    prevClientSeq = latestExisting.getClientSequence();
+                }
+                if (prevClientSeq != null && inboundClientSeq <= prevClientSeq) {
+                    trackingMetrics.recordRejected("client_sequence");
+                    logger.warn("[TRACKING_DIAG] stage=CLIENT_SEQ_REJECT bookingId={} incomingClientSeq={} lastClientSeq={}",
+                            bookingId, inboundClientSeq, prevClientSeq);
+                    if (reliabilityEnabled) {
+                        throw new IllegalArgumentException("Duplicate or out-of-order GPS sequence");
+                    }
+                    LocationPayload cached = loadLatestLocationFromCacheOrRedis(bookingId);
+                    return cached != null ? cached : payload;
+                }
+            }
+
+            String dedupFingerprint = String.format(Locale.US, "%s:%.6f:%.6f:%d", bookingId, rawLat, rawLng,
                     effectiveTimestamp);
             Long prevSeen;
             synchronized (deduplicationCache) {
                 prevSeen = deduplicationCache.get(dedupFingerprint);
             }
             if (!reliabilityEnabled && prevSeen != null && (now - prevSeen) < 60_000) {
+                trackingMetrics.recordRejected("duplicate");
                 logger.debug("[TRACKING_DIAG] stage=DEDUP_DROP bookingId={}", bookingId);
                 LocationPayload cached = activeLocationsMap.get(bookingId);
                 return cached != null ? cached : payload;
             }
 
-            LocationPayload latestExisting = reliabilityEnabled ? readFencedSnapshot(bookingId, assignmentJson)
-                    : loadLatestLocationFromCacheOrRedis(bookingId);
+            double prevRawLat = latestExisting != null
+                    ? (latestExisting.getRawLat() != null ? latestExisting.getRawLat() : latestExisting.getLat())
+                    : rawLat;
+            double prevRawLng = latestExisting != null
+                    ? (latestExisting.getRawLng() != null ? latestExisting.getRawLng() : latestExisting.getLng())
+                    : rawLng;
+
             if (latestExisting != null && latestExisting.getTimestamp() != null) {
                 if (effectiveTimestamp <= latestExisting.getTimestamp()) {
+                    trackingMetrics.recordRejected("out_of_order");
                     logger.warn("[TRACKING_DIAG] stage=STALE_TS_REJECT bookingId={} incomingTs={} cachedTs={}",
                             bookingId, effectiveTimestamp, latestExisting.getTimestamp());
-                    if (reliabilityEnabled) throw new IllegalArgumentException("Duplicate or out-of-order GPS fix");
+                    if (reliabilityEnabled) {
+                        throw new IllegalArgumentException("Duplicate or out-of-order GPS fix");
+                    }
                     return latestExisting;
                 }
 
-                // 3c. Teleportation Anomaly Filter
                 long dtMs = effectiveTimestamp - latestExisting.getTimestamp();
                 if (dtMs > 0 && dtMs < 300_000) {
-                    double distanceMeters = haversine(latestExisting.getLat(), latestExisting.getLng(), lat, lng)
-                            * 1000.0;
+                    double distanceMeters = haversine(prevRawLat, prevRawLng, rawLat, rawLng) * 1000.0;
                     double speedMps = distanceMeters / (dtMs / 1000.0);
                     if (distanceMeters > 300.0 && speedMps > 55.0) {
+                        trackingMetrics.recordRejected("teleport");
                         logger.warn("[TRACKING_DIAG] stage=TELEPORT_REJECT bookingId={} movedMeters={} dtMs={} kmh={}",
                                 bookingId, Math.round(distanceMeters), dtMs, Math.round(speedMps * 3.6));
-                        if (reliabilityEnabled) throw new IllegalArgumentException("Implausible GPS movement");
+                        if (reliabilityEnabled) {
+                            throw new IllegalArgumentException("Implausible GPS movement");
+                        }
                         return latestExisting;
                     }
                 }
 
-                // 3d. Stationary noise suppression: threshold 1.5m
-                double movedDistMeters = haversine(latestExisting.getLat(), latestExisting.getLng(), lat, lng) * 1000.0;
+                double movedDistMeters = haversine(prevRawLat, prevRawLng, rawLat, rawLng) * 1000.0;
                 boolean bearingSame = Objects.equals(latestExisting.getBearing(), payload.getBearing());
                 if (!reliabilityEnabled && movedDistMeters < STATIONARY_NOISE_THRESHOLD_METERS && bearingSame &&
                         (effectiveTimestamp - latestExisting.getTimestamp() < 3000)) {
                     latestExisting.setTimestamp(effectiveTimestamp);
                     activeLocationsMap.put(bookingId, latestExisting);
                     locationLastAccessMap.put(bookingId, now);
+                    trackingMetrics.recordRejected("stationary");
                     logger.debug("[TRACKING_DIAG] stage=STATIONARY_SUPPRESS bookingId={}", bookingId);
                     return latestExisting;
                 }
             }
 
-            // 4. Sliding-Window Rate Limiting (DSA 8)
             String rateLimitKey = (effectiveWorkerId != null && !effectiveWorkerId.isBlank()) ? effectiveWorkerId
                     : bookingId;
-            checkSlidingWindowRateLimit(rateLimitKey, lat, lng, latestExisting);
+            checkSlidingWindowRateLimit(rateLimitKey, rawLat, rawLng, latestExisting, prevRawLat, prevRawLng);
 
-            // 5. Never invent straight-line distance or ETA on GPS frames; routes come from
-            // Core Google Routes v2.
+            double finalLat = rawLat;
+            double finalLng = rawLng;
+            double kalmanAdjustmentMeters = 0.0;
+            if (kalmanEnabled) {
+                if (resetFilter) kalmanFilters.remove(bookingId);
+                GpsKalmanFilter filter = kalmanFilters.computeIfAbsent(bookingId, k -> new GpsKalmanFilter());
+                GpsKalmanFilter.FilteredFix smoothed = filter.filter(rawLat, rawLng, payload.getAccuracy(), effectiveTimestamp);
+                finalLat = smoothed.lat();
+                finalLng = smoothed.lng();
+                kalmanAdjustmentMeters = smoothed.adjustmentMeters();
+                payload.setRawLat(rawLat);
+                payload.setRawLng(rawLng);
+            }
+            payload.setLat(finalLat);
+            payload.setLng(finalLng);
+
             payload.setDistanceKm(null);
             payload.setEtaMinutes(null);
             payload.setTrackingActive(true);
             payload.setStatus("TRACKING");
 
-            // 5b. Compute Geohash Spatial Key (~153m street block precision)
-            String geohash = GeohashUtils.encode(lat, lng, 7);
+            long fixAgeMs = Math.max(0L, now - effectiveTimestamp);
+            payload.setFresh(fixAgeMs <= freshnessTargetSeconds * 1000L);
+            payload.setStale(fixAgeMs > staleWarningSeconds * 1000L);
+            boolean nearDestination = assignmentInfo.customerLat() != null && assignmentInfo.customerLng() != null
+                    && (haversine(rawLat, rawLng, assignmentInfo.customerLat(), assignmentInfo.customerLng()) * 1000.0) <= nearbyRadiusMeters;
+            int uploadCadenceMs = nearDestination ? nearDestinationUploadIntervalMs : normalUploadIntervalMs;
+            payload.setRecommendedUploadIntervalMs(uploadCadenceMs);
+            payload.setRecommendedPollIntervalMs(restFallbackPollMs);
+            payload.setRecommendedAnimationMs(computeRecommendedAnimationMs(nearDestination, payload.getSpeed()));
+
+            String geohash = GeohashUtils.encode(finalLat, finalLng, 7);
             payload.setGeohash(geohash);
 
-            // 5c. Assign monotonic sequence number strictly above both local counter &
-            // persisted Redis state
             AtomicLong counter = sequenceCounters.computeIfAbsent(bookingId, k -> new AtomicLong(0L));
             long floor = 0L;
             if (latestExisting != null && latestExisting.getSequenceNumber() != null) {
@@ -770,23 +933,25 @@ public class LiveTrackingService {
                 throw new IllegalArgumentException("Failed to serialize GPS payload", e);
             }
 
-            // 6. Durable Synchronous Redis Persistence BEFORE L1 cache mutation, WebSocket
-            // broadcast, or HTTP 200.
-            // On Redis outage this throws TrackingPersistenceUnavailableException (HTTP
-            // 503) so the worker retains
-            // its newest GPS fix and no customer receives an unpersisted broadcast.
             long persistStartMs = System.currentTimeMillis();
-            persistLatestLocationDurable(bookingId, seq, serializedPayload, assignmentJson);
+            try {
+                persistLatestLocationDurable(bookingId, seq, serializedPayload, assignmentJson);
+            } catch (RuntimeException failure) {
+                // An uncommitted or reassigned point must not affect the next displayed position.
+                kalmanFilters.remove(bookingId);
+                throw failure;
+            }
             long persistLatencyMs = System.currentTimeMillis() - persistStartMs;
 
-            // Record deduplication only after durable persistence succeeds so 503 retries
-            // are never suppressed.
             synchronized (deduplicationCache) {
                 deduplicationCache.put(dedupFingerprint, now);
             }
+            if (inboundClientSeq != null) {
+                lastClientSequences.put(bookingId, inboundClientSeq);
+            }
 
-            // Update Spatial Geohash Index & L1 Cache (DSA 1 & DSA 3) only after durable
-            // persistence
+            payload.setDeviceGpsState("OK");
+
             spatialGeohashIndex.computeIfAbsent(geohash, k -> ConcurrentHashMap.newKeySet()).add(bookingId);
             if (latestExisting != null && latestExisting.getGeohash() != null
                     && !latestExisting.getGeohash().equals(geohash)) {
@@ -816,59 +981,208 @@ public class LiveTrackingService {
             processedEventsCount.incrementAndGet();
             broadcastPayload = payload;
 
+            long e2eLatencyMs = System.currentTimeMillis() - receiptMs;
+            trackingMetrics.recordAccepted(e2eLatencyMs, persistLatencyMs, fixAgeMs, kalmanAdjustmentMeters);
+
             if (reliabilityEnabled) {
                 try {
-                    if (!Objects.equals(assignmentJson, redisTemplate.opsForValue().get(assignmentKey))) return broadcastPayload;
+                    if (!Objects.equals(assignmentJson, redisTemplate.opsForValue().get(assignmentKey))) {
+                        return broadcastPayload;
+                    }
                 } catch (Exception e) {
-                    // Already persisted; recovery uses REST, never publish against unverifiable assignment.
                     return broadcastPayload;
                 }
             }
 
-            // 7. Broadcast to booking-specific STOMP topics and Redis Pub/Sub bridge AFTER
-            // Redis persist
-            broadcastStartMs = System.currentTimeMillis();
-            try {
-                messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, broadcastPayload);
-                messagingTemplate.convertAndSend("/topic/track/" + bookingId, broadcastPayload);
-                messagingTemplate.convertAndSend("/topic/tracking/booking/" + bookingId, broadcastPayload);
-
-                // Distributed WebSocket Relay: publish to Redis pub/sub channel so
-                // homeease-core (:8080) forwards
-                try {
-                    Map<String, Object> bridgeMsg = new HashMap<>();
-                    bridgeMsg.put("destination", "/topic/tracking/" + bookingId);
-                    bridgeMsg.put("bookingId", bookingId);
-                    bridgeMsg.put("payload", broadcastPayload);
-                    redisTemplate.convertAndSend("ws:broadcast:tracking", objectMapper.writeValueAsString(bridgeMsg));
-                } catch (Exception redisEx) {
-                    logger.warn("[TRACKING_DIAG] stage=PUBSUB_RELAY_WARN bookingId={} seq={} error={}",
-                            bookingId, seq, redisEx.getMessage());
-                }
-
-                long broadcastLatencyMs = System.currentTimeMillis() - broadcastStartMs;
-                long e2eLatencyMs = System.currentTimeMillis() - receiptMs;
-                logger.debug(
-                        "[TRACKING_DIAG] stage=PERSIST_AND_BROADCAST bookingId={} seq={} persistMs={} broadcastMs={} e2eMs={}",
-                        bookingId, seq, persistLatencyMs, broadcastLatencyMs, e2eLatencyMs);
-            } catch (Exception e) {
-                logger.warn("[TRACKING_DIAG] stage=STOMP_BROADCAST_WARN bookingId={} seq={} error={}",
-                        bookingId, seq, e.getMessage());
+            if (broadcast) {
+                broadcastLocationFrame(bookingId, broadcastPayload, seq, persistLatencyMs, receiptMs);
             }
 
-            // 8. Coalesced Async Redis GEO Update (separate from critical booking location
-            // path)
             enqueueCoalescedGeoWrite(bookingId, effectiveWorkerId, broadcastPayload);
         }
 
         return broadcastPayload;
     }
 
+    private int computeRecommendedAnimationMs(boolean nearDestination, Double speedMps) {
+        int raw = nearDestination ? 650 : 850;
+        if (speedMps != null && speedMps > 12.0) {
+            raw = 650;
+        } else if (speedMps != null && speedMps < 2.0) {
+            raw = 900;
+        }
+        return Math.max(markerAnimationMinMs, Math.min(markerAnimationMaxMs, raw));
+    }
+
+    private void broadcastLocationFrame(String bookingId, LocationPayload broadcastPayload, long seq,
+            long persistLatencyMs, long receiptMs) {
+        long broadcastStartMs = System.currentTimeMillis();
+        try {
+            messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, broadcastPayload);
+            messagingTemplate.convertAndSend("/topic/track/" + bookingId, broadcastPayload);
+            messagingTemplate.convertAndSend("/topic/tracking/booking/" + bookingId, broadcastPayload);
+
+            try {
+                Map<String, Object> bridgeMsg = new HashMap<>();
+                bridgeMsg.put("destination", "/topic/tracking/" + bookingId);
+                bridgeMsg.put("bookingId", bookingId);
+                bridgeMsg.put("payload", broadcastPayload);
+                redisTemplate.convertAndSend("ws:broadcast:tracking", objectMapper.writeValueAsString(bridgeMsg));
+            } catch (Exception redisEx) {
+                logger.warn("[TRACKING_DIAG] stage=PUBSUB_RELAY_WARN bookingId={} seq={} error={}",
+                        bookingId, seq, redisEx.getMessage());
+            }
+
+            long broadcastLatencyMs = System.currentTimeMillis() - broadcastStartMs;
+            long e2eLatencyMs = System.currentTimeMillis() - receiptMs;
+            logger.debug(
+                    "[TRACKING_DIAG] stage=PERSIST_AND_BROADCAST bookingId={} seq={} persistMs={} broadcastMs={} e2eMs={}",
+                    bookingId, seq, persistLatencyMs, broadcastLatencyMs, e2eLatencyMs);
+        } catch (Exception e) {
+            logger.warn("[TRACKING_DIAG] stage=STOMP_BROADCAST_WARN bookingId={} seq={} error={}",
+                    bookingId, seq, e.getMessage());
+        }
+    }
+
+    public Map<String, Object> reportDeviceGpsStatus(String bookingId, String rawState, String authenticatedUserId) {
+        if (bookingId == null || bookingId.isBlank()) {
+            throw new IllegalArgumentException("bookingId is required");
+        }
+        String normalized = rawState == null ? "" : rawState.trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("OK", "GPS_DISABLED", "PERMISSION_DENIED").contains(normalized)) {
+            throw new IllegalArgumentException("state must be one of OK, PERMISSION_DENIED, GPS_DISABLED");
+        }
+
+        validateAssignmentAndResolveDestination(bookingId, authenticatedUserId);
+
+        try {
+            redisTemplate.opsForValue().set(DEVICE_STATUS_PREFIX + bookingId, normalized, DEVICE_STATUS_TTL);
+        } catch (Exception e) {
+            trackingMetrics.recordRedisFailure();
+            throw new TrackingPersistenceUnavailableException(
+                    "Unable to persist device GPS status for booking " + bookingId, e);
+        }
+
+        if (!"OK".equals(normalized)) {
+            trackingMetrics.recordDeviceGpsDisabled();
+
+            if (authenticatedUserId != null && !authenticatedUserId.isBlank()) {
+                Map<String, Object> workerAlert = new LinkedHashMap<>();
+                workerAlert.put("type", "GPS_DISABLED_ALERT");
+                workerAlert.put("bookingId", bookingId);
+                workerAlert.put("deviceGpsState", normalized);
+                workerAlert.put("actionRequired", "ENABLE_LOCATION_SERVICES");
+                workerAlert.put("message", "PERMISSION_DENIED".equals(normalized)
+                        ? "Location permission is denied. Enable location access so the customer can see your arrival."
+                        : "Device GPS is turned off. Please enable Location Services immediately.");
+                workerAlert.put("timestamp", System.currentTimeMillis());
+                try {
+                    messagingTemplate.convertAndSend("/topic/worker/" + authenticatedUserId.trim() + "/tracking", workerAlert);
+                    messagingTemplate.convertAndSend("/topic/worker/" + authenticatedUserId.trim() + "/stream", workerAlert);
+                } catch (Exception ignored) {
+                }
+            }
+
+            LocationPayload current = loadLatestLocationFromCacheOrRedis(bookingId);
+            LocationPayload staleFrame = LocationPayload.builder()
+                    .bookingId(bookingId)
+                    .workerId(authenticatedUserId)
+                    .partnerId(authenticatedUserId)
+                    .lat(current != null ? current.getLat() : null)
+                    .lng(current != null ? current.getLng() : null)
+                    .bearing(current != null ? current.getBearing() : null)
+                    .timestamp(current != null ? current.getTimestamp() : System.currentTimeMillis())
+                    .serverTimestamp(System.currentTimeMillis())
+                    .sequenceNumber(current != null ? current.getSequenceNumber() : null)
+                    .trackingActive(true)
+                    .status("STALE")
+                    .fresh(false)
+                    .stale(true)
+                    .deviceGpsState(normalized)
+                    .recommendedPollIntervalMs(restFallbackPollMs)
+                    .message("Partner location signal unavailable (" + normalized + ")")
+                    .build();
+            if (current != null) {
+                current.setStale(true);
+                current.setFresh(false);
+                current.setDeviceGpsState(normalized);
+                current.setStatus("STALE");
+                activeLocationsMap.put(bookingId, current);
+            }
+            try {
+                messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, staleFrame);
+                messagingTemplate.convertAndSend("/topic/track/" + bookingId, staleFrame);
+                messagingTemplate.convertAndSend("/topic/tracking/booking/" + bookingId, staleFrame);
+            } catch (Exception ignored) {
+            }
+        }
+
+        return Map.of(
+                "bookingId", bookingId,
+                "deviceGpsState", normalized,
+                "stale", !"OK".equals(normalized));
+    }
+
+    public void handleControlSignal(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(rawJson);
+            String bookingId = node.path("bookingId").asText("").trim();
+            String action = node.path("action").asText("").trim().toUpperCase(Locale.ROOT);
+            String reason = node.path("reason").asText("STOPPED").trim();
+            if (bookingId.isEmpty() || action.isEmpty()) {
+                return;
+            }
+            switch (action) {
+                case "REASSIGNED", "RESET" -> resetForReassignment(bookingId);
+                case "STOP", "CANCELLED", "ARRIVED", "COMPLETED" -> stopTracking(bookingId, reason);
+                default -> logger.debug("Ignored unknown tracking control action {} for booking {}", action, bookingId);
+            }
+        } catch (Exception e) {
+            logger.warn("Failed to parse tracking control signal: {}", e.getClass().getSimpleName());
+        }
+    }
+
+    public void resetForReassignment(String bookingId) {
+        if (bookingId == null || bookingId.isBlank()) {
+            return;
+        }
+        evictBookingState(bookingId);
+        bookingLocks.remove(bookingId);
+
+        LocationPayload resetEvent = LocationPayload.builder()
+                .bookingId(bookingId)
+                .trackingActive(false)
+                .status("REASSIGNING")
+                .message("Partner reassigned; resetting live tracking state")
+                .serverTimestamp(System.currentTimeMillis())
+                .build();
+        try {
+            messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, resetEvent);
+            messagingTemplate.convertAndSend("/topic/track/" + bookingId, resetEvent);
+            messagingTemplate.convertAndSend("/topic/tracking/booking/" + bookingId, resetEvent);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void evictBookingState(String bookingId) {
-        activeLocationsMap.remove(bookingId);
+        LocationPayload removed = activeLocationsMap.remove(bookingId);
+        if (removed != null && removed.getGeohash() != null) {
+            Set<String> bucket = spatialGeohashIndex.get(removed.getGeohash());
+            if (bucket != null) {
+                bucket.remove(bookingId);
+                if (bucket.isEmpty()) {
+                    spatialGeohashIndex.remove(removed.getGeohash());
+                }
+            }
+        }
         locationLastAccessMap.remove(bookingId);
         locationHistoryMap.remove(bookingId);
         sequenceCounters.remove(bookingId);
+        lastClientSequences.remove(bookingId);
+        kalmanFilters.remove(bookingId);
     }
 
     private void pruneStaleL1Entries(long now) {
@@ -879,16 +1193,16 @@ public class LiveTrackingService {
                 activeLocationsMap.remove(bId);
                 locationHistoryMap.remove(bId);
                 sequenceCounters.remove(bId);
+                lastClientSequences.remove(bId);
+                kalmanFilters.remove(bId);
                 return true;
             }
             return false;
         });
     }
 
-    /**
-     * Sliding-Window Rate Limiter (DSA 8)
-     */
-    private void checkSlidingWindowRateLimit(String rateLimitKey, double lat, double lng, LocationPayload previous) {
+    private void checkSlidingWindowRateLimit(String rateLimitKey, double rawLat, double rawLng,
+            LocationPayload previous, double prevRawLat, double prevRawLng) {
         long nowHard = System.currentTimeMillis();
         Deque<Long> hard = partnerHardWindows.computeIfAbsent(rateLimitKey, k -> new ConcurrentLinkedDeque<>());
         synchronized (hard) {
@@ -896,6 +1210,7 @@ public class LiveTrackingService {
                 hard.pollFirst();
             }
             if (hard.size() >= hardMaxUpdatesPerMinute) {
+                trackingMetrics.recordRejected("rate_limited");
                 throw new RateLimitExceededException(String.format(
                         "GPS update hard limit exceeded for partner %s: %d updates per minute", rateLimitKey,
                         hardMaxUpdatesPerMinute));
@@ -904,7 +1219,7 @@ public class LiveTrackingService {
         }
 
         if (previous != null && previous.getLat() != null && previous.getLng() != null) {
-            double distanceMovedMeters = haversine(previous.getLat(), previous.getLng(), lat, lng) * 1000.0;
+            double distanceMovedMeters = haversine(prevRawLat, prevRawLng, rawLat, rawLng) * 1000.0;
             if (distanceMovedMeters >= movementThresholdMeters) {
                 return;
             }
@@ -920,6 +1235,7 @@ public class LiveTrackingService {
             }
 
             if (window.size() >= maxUpdates) {
+                trackingMetrics.recordRejected("rate_limited");
                 throw new RateLimitExceededException(String.format(
                         "GPS update rate limit exceeded for partner %s: %d updates within %ds window",
                         rateLimitKey, maxUpdates, windowSeconds));
@@ -929,11 +1245,6 @@ public class LiveTrackingService {
         }
     }
 
-    /**
-     * Retrieves the latest known location for a booking.
-     * Uses in-memory L1 cache (O(1)) with Redis L2 fallback after verifying active
-     * assignment state.
-     */
     private static String assignmentVersion(JsonNode assignment) {
         return assignment.path("updatedAt").asText(assignment.path("acceptedAt").asText(""));
     }
@@ -955,7 +1266,7 @@ public class LiveTrackingService {
                     !assignedWorker.equalsIgnoreCase(fix.getEffectiveId())) ||
                     !Objects.equals(assignedWorker, fix.getAssignmentWorkerId()) ||
                     !Objects.equals(assignmentVersion(assignment), fix.getAssignmentVersion())) return null;
-            return fix;
+            return enrichFreshness(bookingId, fix);
         } catch (TrackingAuthorizationUnavailableException e) {
             throw e;
         } catch (Exception e) {
@@ -1006,16 +1317,50 @@ public class LiveTrackingService {
         } catch (SecurityException | TrackingAuthorizationUnavailableException | TrackingPersistenceUnavailableException e) {
             throw e;
         } catch (Exception e) {
-            if (reliabilityEnabled) throw new TrackingAuthorizationUnavailableException("Unable to read assignment", e);
+            if (reliabilityEnabled) {
+                throw new TrackingAuthorizationUnavailableException("Unable to read assignment", e);
+            }
             logger.warn("Could not check assignment state in getLatestLocation for booking {}: {}", bookingId,
                     e.getMessage());
         }
 
-        return loadLatestLocationFromCacheOrRedis(bookingId);
+        return enrichFreshness(bookingId, loadLatestLocationFromCacheOrRedis(bookingId));
+    }
+
+    private LocationPayload enrichFreshness(String bookingId, LocationPayload latest) {
+        if (latest != null && Boolean.TRUE.equals(latest.getTrackingActive())) {
+            long now = System.currentTimeMillis();
+            long refTs = latest.getServerTimestamp() != null && latest.getServerTimestamp() > 0
+                    ? latest.getServerTimestamp()
+                    : (latest.getTimestamp() != null ? latest.getTimestamp() : now);
+            long ageMs = Math.max(0L, now - refTs);
+            String deviceState = readDeviceStatus(bookingId);
+            boolean gpsOff = "GPS_DISABLED".equals(deviceState) || "PERMISSION_DENIED".equals(deviceState);
+            boolean isStale = ageMs > (staleWarningSeconds * 1000L) || (gpsOff && ageMs > 10_000L);
+            latest.setFresh(!isStale && ageMs <= (freshnessTargetSeconds * 1000L));
+            latest.setStale(isStale);
+            if (deviceState != null) {
+                latest.setDeviceGpsState(deviceState);
+            }
+            if (latest.getRecommendedPollIntervalMs() == null) {
+                latest.setRecommendedPollIntervalMs(restFallbackPollMs);
+            }
+            if (latest.getRecommendedAnimationMs() == null) {
+                latest.setRecommendedAnimationMs(computeRecommendedAnimationMs(false, latest.getSpeed()));
+            }
+        }
+        return latest;
+    }
+
+    private String readDeviceStatus(String bookingId) {
+        try {
+            return redisTemplate.opsForValue().get(DEVICE_STATUS_PREFIX + bookingId);
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private LocationPayload loadLatestLocationFromCacheOrRedis(String bookingId) {
-        // 1. Check in-memory L1 cache (DSA 1)
         LocationPayload cached = activeLocationsMap.get(bookingId);
         if (cached != null) {
             Long lastAccess = locationLastAccessMap.get(bookingId);
@@ -1028,8 +1373,6 @@ public class LiveTrackingService {
             }
         }
 
-        // 2. Check Redis L2 storage: homeease:tracking:{bookingId}:location first,
-        // fallback to tracking:booking:{bookingId}
         try {
             String raw = redisTemplate.opsForValue().get("homeease:tracking:" + bookingId + ":location");
             if (raw == null || raw.isBlank()) {
@@ -1061,14 +1404,32 @@ public class LiveTrackingService {
                 }
             }
         } catch (Exception e) {
+            trackingMetrics.recordRedisFailure();
             logger.error("Error reading live location from Redis for booking {}: {}", bookingId, e.getMessage());
         }
         return null;
     }
 
-    /**
-     * DSA 3: Retrieves recent GPS breadcrumb history (bounded to last 20 fixes).
-     */
+    Map<String, LocationPayload> snapshotActiveSessions() {
+        return new HashMap<>(activeLocationsMap);
+    }
+
+    SimpMessagingTemplate messagingTemplate() {
+        return messagingTemplate;
+    }
+
+    StringRedisTemplate redisTemplate() {
+        return redisTemplate;
+    }
+
+    ObjectMapper objectMapper() {
+        return objectMapper;
+    }
+
+    int restFallbackPollMs() {
+        return restFallbackPollMs;
+    }
+
     public List<LocationPayload> getRecentHistory(String bookingId) {
         if (bookingId == null || bookingId.isBlank()) {
             return Collections.emptyList();
@@ -1080,9 +1441,6 @@ public class LiveTrackingService {
         return new ArrayList<>(history);
     }
 
-    /**
-     * DSA 8: Proximity Query using Redis GEO (Nearest active workers).
-     */
     public List<Map<String, Object>> findNearestWorkers(double lat, double lng, double radiusKm, int limit) {
         List<Map<String, Object>> results = new ArrayList<>();
         try {
@@ -1096,9 +1454,6 @@ public class LiveTrackingService {
             GeoResults<RedisGeoCommands.GeoLocation<String>> geoResults = redisTemplate.opsForGeo()
                     .radius(GEO_WORKERS_KEY, circle, args);
             if (geoResults != null) {
-                // GEO members never expire: keep only workers with a live worker:heartbeat:<id>
-                // key
-                // (written by the core with the configured TTL). One MGET for all candidates.
                 Set<String> alive = null;
                 if (enforcePresence) {
                     List<String> names = new ArrayList<>();
@@ -1134,15 +1489,12 @@ public class LiveTrackingService {
                 }
             }
         } catch (Exception e) {
+            trackingMetrics.recordRedisFailure();
             logger.warn("Redis GEO proximity query failed: {}", e.getMessage());
         }
         return results;
     }
 
-    /**
-     * Calculates distance (Haversine formula in KM) and estimated time of arrival
-     * (ETA in minutes).
-     */
     public Map<String, Object> calculateDistanceAndEta(String bookingId, double customerLat, double customerLng) {
         Map<String, Object> response = new HashMap<>();
         LocationPayload workerLoc = getLatestLocation(bookingId);
@@ -1166,8 +1518,10 @@ public class LiveTrackingService {
         int etaMinutes = Math.max(1, (int) Math.round((distanceKm / 25.0) * 60.0) + 2);
 
         long now = System.currentTimeMillis();
-        long ageMs = now - (workerLoc.getTimestamp() != null ? workerLoc.getTimestamp() : now);
-        boolean isStale = ageMs > 45_000;
+        long refTs = workerLoc.getTimestamp() != null ? workerLoc.getTimestamp() : now;
+        long ageMs = Math.max(0L, now - refTs);
+        boolean isStale = ageMs > (staleWarningSeconds * 1000L);
+        boolean isFresh = ageMs <= (freshnessTargetSeconds * 1000L);
 
         response.put("found", true);
         response.put("bookingId", bookingId);
@@ -1181,24 +1535,21 @@ public class LiveTrackingService {
         response.put("etaMinutes", etaMinutes);
         response.put("lastUpdated", workerLoc.getTimestamp());
         response.put("trackingActive", true);
+        response.put("isFresh", isFresh);
         response.put("isStale", isStale);
-        response.put("ageSeconds", Math.max(0, ageMs / 1000));
+        response.put("ageSeconds", ageMs / 1000);
+        response.put("recommendedPollIntervalMs", restFallbackPollMs);
         if (isStale) {
-            response.put("staleNotice", "Location signal may be delayed");
+            response.put("staleNotice", "Location signal has not updated for over " + staleWarningSeconds + " seconds");
         }
 
         return response;
     }
 
-    /**
-     * Explicitly stops tracking for a booking and evicts cached entries.
-     */
     public void stopTracking(String bookingId, String reason) {
         if (bookingId == null || bookingId.isBlank())
             return;
         if (reliabilityEnabled) {
-            // The authoritative booking lifecycle owns closure. A delayed worker stop call must
-            // never delete a new worker's coordinates or tell the customer that active travel ended.
             try {
                 String raw = redisTemplate.opsForValue().get("tracking:assignment:" + bookingId);
                 if (raw == null) return;
@@ -1208,7 +1559,7 @@ public class LiveTrackingService {
                             "Finish travel through the booking lifecycle before stopping tracking.");
                 }
                 evictBookingState(bookingId);
-                return; // core's terminal cleanup and recovery job own Redis and customer notifications
+                return;
             } catch (TrackingNotActiveException e) {
                 throw e;
             } catch (Exception e) {
@@ -1221,6 +1572,8 @@ public class LiveTrackingService {
         try {
             redisTemplate.delete("homeease:tracking:" + bookingId + ":location");
             redisTemplate.delete("tracking:booking:" + bookingId);
+            redisTemplate.delete("tracking:seq:" + bookingId);
+            redisTemplate.delete(DEVICE_STATUS_PREFIX + bookingId);
         } catch (Exception ignored) {
         }
 
@@ -1248,16 +1601,6 @@ public class LiveTrackingService {
         }
     }
 
-    // REMOVED getBookingRoute(): it accepted the destination from the client and
-    // had no booking authorization.
-    // The authoritative booking route is served by the core service
-    // (BookingRouteService).
-
-    /**
-     * Computes driving route using Google Maps with LRU Cache (DSA 9).
-     * Quantizes coordinates to ~100m grid bucket to avoid repeated API requests for
-     * slight movements.
-     */
     public Map<String, Object> getDrivingRoute(double startLat, double startLng, double destLat, double destLng) {
         if (Double.isNaN(startLat) || Double.isNaN(startLng) || Double.isNaN(destLat) || Double.isNaN(destLng) ||
                 startLat < -90.0 || startLat > 90.0 || destLat < -90.0 || destLat > 90.0 ||
@@ -1277,23 +1620,69 @@ public class LiveTrackingService {
 
         String googleKey = getEffectiveGoogleMapsKey();
         if (googleKey.isBlank()) {
+            if (cached != null) {
+                return markPreservedRouteStale(cached);
+            }
             logger.warn("Road routing skipped: GOOGLE_MAPS_API_KEY is not configured");
             return Map.of("found", false, "provider", "google", "message", "Google Maps API key not configured");
         }
 
+        Supplier<Map<String, Object>> supplier = () -> fetchRouteFromGoogle(startLat, startLng, destLat, destLng, googleKey);
+        if (retryRegistry != null) {
+            Retry retry = retryRegistry.retry(TrackingResilienceConfig.RETRY_GOOGLE_ROUTES);
+            supplier = Retry.decorateSupplier(retry, supplier);
+        }
+        if (circuitBreakerRegistry != null) {
+            CircuitBreaker cb = circuitBreakerRegistry.circuitBreaker(TrackingResilienceConfig.CB_GOOGLE_ROUTES);
+            supplier = CircuitBreaker.decorateSupplier(cb, supplier);
+        }
+
+        try {
+            Map<String, Object> fresh = supplier.get();
+            if (fresh != null && Boolean.TRUE.equals(fresh.get("found"))) {
+                fresh.put("stale", false);
+                fresh.put("etaAvailable", true);
+                fresh.put("etaStale", false);
+                routeCache.put(cacheKey, new RouteCacheEntry(fresh, 300_000L));
+                return fresh;
+            }
+        } catch (CallNotPermittedException cbOpen) {
+            logger.warn("Google Routes circuit breaker OPEN in tracking service");
+        } catch (Exception ex) {
+            logger.warn("Google Routes failed in tracking service: {}", sanitizeError(ex));
+        }
+
+        if (cached != null && Boolean.TRUE.equals(cached.data.get("found"))) {
+            return markPreservedRouteStale(cached);
+        }
+
+        return Map.of("found", false, "provider", "google", "etaAvailable", false,
+                "message", "Routing service temporarily unavailable and no cached route to preserve");
+    }
+
+    private Map<String, Object> markPreservedRouteStale(RouteCacheEntry preserved) {
+        trackingMetrics.recordRouteStaleFallback();
+        Map<String, Object> degraded = new LinkedHashMap<>(preserved.data);
+        degraded.put("cached", true);
+        degraded.put("stale", true);
+        degraded.put("etaAvailable", false);
+        degraded.put("etaStale", true);
+        degraded.put("preservedCalculatedAtMs", preserved.computedAtMs);
+        degraded.put("staleNotice", "Google Routes temporarily unavailable; showing last valid route with stale ETA");
+        return degraded;
+    }
+
+    private Map<String, Object> fetchRouteFromGoogle(double startLat, double startLng, double destLat, double destLng,
+            String googleKey) {
         Map<String, Object> routesV2 = getGoogleRoutesV2(startLat, startLng, destLat, destLng, googleKey);
         if (routesV2 != null && Boolean.TRUE.equals(routesV2.get("found"))) {
-            routeCache.put(cacheKey, new RouteCacheEntry(routesV2, 300_000L)); // 5 min TTL
             return routesV2;
         }
-
         Map<String, Object> googleRes = getGoogleRoadRoute(startLat, startLng, destLat, destLng, googleKey);
         if (googleRes != null && Boolean.TRUE.equals(googleRes.get("found"))) {
-            routeCache.put(cacheKey, new RouteCacheEntry(googleRes, 300_000L)); // 5 min TTL
             return googleRes;
         }
-
-        return Map.of("found", false, "provider", "google", "message", "No road route found for specified coordinates");
+        throw new IllegalStateException("Google Routes returned no valid route");
     }
 
     private Map<String, Object> getGoogleRoutesV2(double startLat, double startLng, double destLat, double destLng,
@@ -1471,7 +1860,7 @@ public class LiveTrackingService {
     }
 
     public double haversine(double lat1, double lon1, double lat2, double lon2) {
-        final int R = 6371; // Earth radius in km
+        final int R = 6371;
         double dLat = Math.toRadians(lat2 - lat1);
         double dLon = Math.toRadians(lon2 - lon1);
         double a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
@@ -1495,5 +1884,21 @@ public class LiveTrackingService {
 
     public int getActiveSessionsCount() {
         return activeLocationsMap.size();
+    }
+
+    public int getStaleSessionsCount() {
+        long now = System.currentTimeMillis();
+        long thresholdMs = staleWarningSeconds * 1000L;
+        int count = 0;
+        for (LocationPayload p : activeLocationsMap.values()) {
+            if (p != null && Boolean.TRUE.equals(p.getTrackingActive())) {
+                long ref = p.getServerTimestamp() != null ? p.getServerTimestamp()
+                        : (p.getTimestamp() != null ? p.getTimestamp() : now);
+                if (now - ref > thresholdMs) {
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 }

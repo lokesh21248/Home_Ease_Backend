@@ -2,12 +2,14 @@ package com.homeease.tracking;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 import java.io.File;
 import java.nio.file.Files;
 import java.util.List;
 
 @SpringBootApplication
+@EnableScheduling
 public class TrackingServiceApplication {
     public static void main(String[] args) {
         loadDotenv();

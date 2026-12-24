@@ -100,7 +100,8 @@ public class TrackingController {
         if (snapshotService == null || deviceStatusStore == null) {
             return ResponseEntity.notFound().build();
         }
-        snapshotService.requireAssignedWorker(bookingId, VerifiedCaller.current());
+        VerifiedCaller caller = VerifiedCaller.current();
+        var facts = snapshotService.requireAssignedWorker(bookingId, caller);
         DeviceGpsState state;
         try {
             state = DeviceGpsState.valueOf(
@@ -112,7 +113,13 @@ public class TrackingController {
             throw new IllegalArgumentException("state must be one of OK, PERMISSION_DENIED, GPS_DISABLED");
         }
         deviceStatusStore.report(bookingId, state);
-        return ResponseEntity.ok(Map.of("bookingId", bookingId, "deviceGpsState", state.name()));
+        if (trackingService != null) {
+            trackingService.onDeviceGpsStateReported(bookingId, state, facts, caller.userId());
+        }
+        return ResponseEntity.ok(Map.of(
+                "bookingId", bookingId,
+                "deviceGpsState", state.name(),
+                "stale", state != DeviceGpsState.OK));
     }
 
     /**
@@ -184,7 +191,49 @@ public class TrackingController {
         if (!result.isSuccess() && ("ARRIVED".equals(result.getStatus()) || "STOPPED".equals(result.getStatus()))) {
             return ResponseEntity.status(409).body(result);
         }
+        if (!result.isSuccess() && "INVALID_ACCURACY".equals(result.getStatus())) {
+            return ResponseEntity.unprocessableEntity().body(result);
+        }
+        if (!result.isSuccess() && "DUPLICATE_REJECTED".equals(result.getStatus())) {
+            return ResponseEntity.status(409).body(result);
+        }
         return ResponseEntity.ok(result);
+    }
+
+    @PostMapping({ "/partner/location/batch", "/{bookingId}/location/batch" })
+    public ResponseEntity<Map<String, Object>> updateLiveLocationBatch(
+            @PathVariable(value = "bookingId", required = false) UUID pathBookingId,
+            @RequestHeader(value = "X-User-Id", required = false) String headerUserId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestBody(required = false) Map<String, Object> body) {
+
+        if (singleWriterEnabled) {
+            return ResponseEntity.status(503).body(Map.of(
+                    "success", false,
+                    "status", "TRACKING_TEMPORARILY_UNAVAILABLE",
+                    "message", "Use the tracking service."));
+        }
+        UUID workerUserId = resolveUserId(authHeader, headerUserId, queryUserId);
+        if (body == null) {
+            throw new IllegalArgumentException("Request body cannot be empty");
+        }
+        UUID bookingId = pathBookingId;
+        if (bookingId == null && body.get("bookingId") != null) {
+            bookingId = UUID.fromString(String.valueOf(body.get("bookingId")).trim());
+        }
+        if (bookingId == null) {
+            throw new IllegalArgumentException("bookingId is required");
+        }
+        Object rawFixes = body.get("fixes") != null ? body.get("fixes") : body.get("locations");
+        if (!(rawFixes instanceof java.util.List<?> rawList) || rawList.isEmpty()) {
+            throw new IllegalArgumentException("fixes array is required");
+        }
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        java.util.List<LocationUpdateRequest> fixes = rawList.stream()
+                .map(item -> mapper.convertValue(item, LocationUpdateRequest.class))
+                .toList();
+        return ResponseEntity.ok(trackingService.updateWorkerLocationBatch(bookingId, workerUserId, fixes));
     }
 
     /**
@@ -198,7 +247,9 @@ public class TrackingController {
             @PathVariable("bookingId") UUID bookingId) {
         requireParticipant(bookingId);
         if (singleWriterEnabled) return ResponseEntity.status(503).build();
-        return ResponseEntity.ok(trackingService.getLatestLocation(bookingId));
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(trackingService.getLatestLocation(bookingId));
     }
 
     /**

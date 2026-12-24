@@ -114,9 +114,11 @@ public class WorkerDto {
         @NotNull(message = "Longitude is required")
         private Double lng;
         private Double bearing;   // Heading in degrees (0-360) for marker rotation
-        private Double speed;     // Speed in km/h
-        private Double accuracy;  // GPS accuracy in metres
+        private Double speed;     // Speed in m/s or km/h
+        private Double accuracy;  // GPS accuracy in metres (max 50m)
         private Long timestamp;
+        @com.fasterxml.jackson.annotation.JsonAlias({"clientSequence", "clientSeq", "sequenceNumber", "seq"})
+        private Long clientSequence;
         private String workerId;
         private String partnerId;
     }

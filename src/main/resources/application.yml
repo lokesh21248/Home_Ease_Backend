@@ -217,7 +217,30 @@ homeease:
       routes-enabled: ${TRACKING_RELIABLE_ROUTES_ENABLED:false}
       single-writer-enabled: ${TRACKING_SINGLE_WRITER_ENABLED:false}
       closure-enabled: ${TRACKING_CLOSURE_RECOVERY_ENABLED:false}
-    live-window-seconds: ${TRACKING_LIVE_WINDOW_SECONDS:30}  # never "live" with an older fix
+    websocket:
+      heartbeat-ms: ${TRACKING_WS_HEARTBEAT_MS:10000}        # 10s STOMP server/client heartbeat
+    kalman:
+      enabled: ${TRACKING_KALMAN_ENABLED:true}               # 2D Kalman filter for GPS noise/shake reduction
+    max-accuracy-meters: ${TRACKING_MAX_ACCURACY_METERS:50.0} # 50m max horizontal GPS accuracy radius
+    normal-upload-interval-ms: ${TRACKING_NORMAL_UPLOAD_MS:5000}     # Every 5 seconds normal travel
+    near-destination-upload-interval-ms: ${TRACKING_NEAR_DEST_UPLOAD_MS:3000} # Every 3 seconds near destination
+    freshness-target-seconds: ${TRACKING_FRESHNESS_TARGET_SECONDS:10} # Within 10 seconds customer freshness target
+    live-window-seconds: ${TRACKING_LIVE_WINDOW_SECONDS:30}  # 30s stale location warning threshold
+    rest-fallback-poll-ms: ${TRACKING_REST_FALLBACK_POLL_MS:6000}    # 5-7 seconds REST fallback polling
+    marker-animation-min-ms: ${TRACKING_MARKER_ANIMATION_MIN_MS:600} # 600-1000ms smooth marker interpolation
+    marker-animation-max-ms: ${TRACKING_MARKER_ANIMATION_MAX_MS:1000}
+    watchdog:
+      enabled: ${TRACKING_WATCHDOG_ENABLED:true}
+      check-interval-ms: ${TRACKING_WATCHDOG_CHECK_INTERVAL_MS:3000}
+      missing-update-seconds: ${TRACKING_WATCHDOG_MISSING_UPDATE_SECONDS:9} # ~8-10s missing update recovery
+    resilience:
+      routes:
+        failure-rate-threshold: ${TRACKING_ROUTES_CB_FAILURE_RATE:50}
+        open-wait-seconds: ${TRACKING_ROUTES_CB_OPEN_WAIT_SECONDS:20}
+        timeout-ms: ${TRACKING_ROUTES_TIMEOUT_MS:4500}
+      redis:
+        failure-rate-threshold: ${TRACKING_REDIS_CB_FAILURE_RATE:60}
+        open-wait-seconds: ${TRACKING_REDIS_CB_OPEN_WAIT_SECONDS:10}
     history:
       enabled: ${TRACKING_HISTORY_ENABLED:true}
       min-interval-seconds: ${TRACKING_HISTORY_MIN_INTERVAL_SECONDS:15}
@@ -235,7 +258,8 @@ homeease:
       batch-size: 50
       max-attempts: 5
       initial-backoff-seconds: 2
-      max-backoff-seconds: 300
+      max-backoff-seconds: 30
+      jitter-ratio: 0.20
       publish-timeout-seconds: 5
       cleanup-enabled: true
       cleanup-cron: "0 0 3 * * ?"

@@ -49,6 +49,24 @@ public class LocationPayload {
     private Long serverTimestamp;   // Server receipt time (ms epoch)
     /** Monotonic sequence counter assigned by the server, per bookingId. */
     private Long sequenceNumber;
+    /** Optional monotonic sequence number sent by the partner device to reject duplicate/out-of-order packets. */
+    @JsonAlias({"clientSequence", "clientSeq", "seq"})
+    private Long clientSequence;
+    /** Original unsmoothed coordinates before Kalman filtering (present when Kalman smoothing applied). */
+    private Double rawLat;
+    private Double rawLng;
+    /** True when fix age is within the 10-second customer location freshness target. */
+    private Boolean fresh;
+    /** True when fix age exceeds the 30-second stale warning threshold or device GPS is disabled. */
+    private Boolean stale;
+    /** Partner device GPS state when reported (OK | GPS_DISABLED | PERMISSION_DENIED). */
+    private String deviceGpsState;
+    /** Adaptive upload cadence hint for worker app: 5000ms normal, 3000ms near destination. */
+    private Integer recommendedUploadIntervalMs;
+    /** REST fallback polling interval hint for customer app when WebSocket disconnects (5000-7000ms). */
+    private Integer recommendedPollIntervalMs;
+    /** Smooth marker interpolation duration hint for customer map (600-1000ms). */
+    private Integer recommendedAnimationMs;
     @Builder.Default
     private Boolean trackingActive = true;
     private String status;          // "TRACKING" | "COMPLETED" | "CANCELLED"

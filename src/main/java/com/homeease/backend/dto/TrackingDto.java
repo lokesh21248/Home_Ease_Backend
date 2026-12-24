@@ -25,10 +25,15 @@ public class TrackingDto {
         private Boolean trackingActive;
         private Double lastLat;
         private Double lastLng;
+        private Double lastRawLat;
+        private Double lastRawLng;
         private Double bearing;
         private Double speed;
         private Double accuracy;
         private Long lastTimestamp;
+        private Long lastServerTimestamp;
+        private Long lastSequenceNumber;
+        private Long lastClientSequence;
         private Instant createdAt;
         private Instant startedAt;
         private Instant arrivedAt;
@@ -53,7 +58,14 @@ public class TrackingDto {
         private Double speed;
         private Double accuracy;
         private Long timestamp;
+        private Long serverTimestamp;
+        private Long sequenceNumber;
         private Boolean trackingActive;
+        private Boolean fresh;
+        private Boolean stale;
+        private String deviceGpsState;
+        private Integer recommendedPollIntervalMs;
+        private Integer recommendedAnimationMs;
         private String status;
         private String workerName;
         private String distanceText;
@@ -79,6 +91,8 @@ public class TrackingDto {
         private String etaText;
         private Boolean found;
         private Boolean trackingActive;
+        private Boolean fresh;
+        private Boolean stale;
         private LatLng workerLocation;
     }
 
@@ -116,6 +130,12 @@ public class TrackingDto {
         private boolean success;
         private String status;
         private boolean trackingActive;
+        private Long sequenceNumber;
+        private Boolean fresh;
+        private Boolean stale;
+        private Integer recommendedUploadIntervalMs;
+        private Integer recommendedPollIntervalMs;
+        private Integer recommendedAnimationMs;
         private String message;
     }
 
@@ -137,8 +157,14 @@ public class TrackingDto {
         private Double speed;
         private Double accuracy;
         private Long timestamp;
+        private Long sequenceNumber;
+        private Boolean fresh;
+        private Boolean stale;
+        private String deviceGpsState;
+        private Integer recommendedUploadIntervalMs;
+        private Integer recommendedPollIntervalMs;
+        private Integer recommendedAnimationMs;
         private String message;
         private String reason;
     }
 }
-

@@ -2,11 +2,18 @@ package com.homeease.backend.routing;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.homeease.backend.config.TrackingResilienceConfig;
 import com.homeease.backend.dto.BookingRouteResponse;
 import com.homeease.backend.dto.BookingRouteResponse.GeoPoint;
 import com.homeease.backend.exception.RoutingException;
 import com.homeease.backend.exception.RoutingException.Code;
 import com.homeease.backend.model.enums.BookingStage;
+import com.homeease.backend.tracking.TrackingMetrics;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.retry.Retry;
+import io.github.resilience4j.retry.RetryRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,44 +22,38 @@ import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
-/**
- * Produces the road route from an assigned worker's latest GPS fix to the booking's <em>persisted</em>
- * service address.
- *
- * <h3>Guarantees</h3>
- * <ul>
- *   <li><b>Origin</b> is the assigned worker's latest valid, fresh GPS fix (Redis {@code tracking:booking:{id}}).</li>
- *   <li><b>Destination</b> is {@code bookings.user_lat/user_lng}. The request carries no coordinates, so a
- *       client cannot steer the route, and the customer's own GPS / a pincode centroid is never substituted.</li>
- *   <li><b>Authorization</b>: only the booking's customer, its assigned worker, or an admin.</li>
- *   <li><b>Cost control</b>: a per-booking cache + minimum interval + single-flight guarantee that, however
- *       often clients call (GPS ticks every ~5 s), the provider is called at most once per
- *       {@code min-interval} per booking, plus negative caching after provider failures.</li>
- * </ul>
- */
 @Service
 public class BookingRouteService {
 
     private static final Logger log = LoggerFactory.getLogger(BookingRouteService.class);
 
     static final String LOCATION_KEY_PREFIX = "tracking:booking:";
+    static final String ROUTE_PERSIST_PREFIX = "homeease:tracking:";
+    static final String ROUTE_PERSIST_SUFFIX = ":route";
+    static final Duration PERSISTED_ROUTE_TTL = Duration.ofHours(2);
     static final String PROVIDER = "google-routes-v2";
     private static final Set<BookingStage> TRAVEL_STAGES =
             EnumSet.of(BookingStage.ACCEPTED, BookingStage.CONFIRMED, BookingStage.ON_THE_WAY);
     private static final int MAX_CACHE_ENTRIES = 5000;
     private static final long FOLLOWER_WAIT_MS = 7_000L;
     private static final long MAX_NEGATIVE_BACKOFF_MS = 120_000L;
+    private static final long LAST_GOOD_MAX_AGE_MS = 300_000L;
 
     private final BookingRouteContextLoader contextLoader;
     private final RedisTemplate<String, String> redisTemplate;
@@ -76,14 +77,20 @@ public class BookingRouteService {
     @Value("${homeease.tracking.reliability.routes-enabled:false}")
     private boolean reliableRoutes;
 
-    private record CacheKey(UUID bookingId, UUID workerEntityId, UUID workerUserId) {}
+    private CircuitBreakerRegistry circuitBreakerRegistry;
+    private RetryRegistry retryRegistry;
+    private TrackingMetrics trackingMetrics = TrackingMetrics.noop();
+
+    private record CacheKey(UUID bookingId, UUID workerEntityId, UUID workerUserId) {
+    }
+
     private CacheKey cacheKey(RouteContext ctx) {
         return new CacheKey(ctx.bookingId(), reliableRoutes ? ctx.workerEntityId() : null,
                 reliableRoutes ? ctx.workerUserId() : null);
     }
+
     private final ConcurrentHashMap<CacheKey, CachedRoute> cache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<CacheKey, CompletableFuture<CachedRoute>> inFlight = new ConcurrentHashMap<>();
-    private static final long LAST_GOOD_MAX_AGE_MS = 300_000L;
 
     @Autowired
     public BookingRouteService(
@@ -126,10 +133,29 @@ public class BookingRouteService {
         this.errorBackoffMs = errorBackoffSeconds * 1000L;
     }
 
-    /**
-     * @param callerUserId  user id taken from a <em>cryptographically verified</em> JWT
-     * @param callerIsAdmin role claim of that verified JWT
-     */
+    @Autowired(required = false)
+    public void setResilienceAndMetrics(
+            @Autowired(required = false) CircuitBreakerRegistry circuitBreakerRegistry,
+            @Autowired(required = false) RetryRegistry retryRegistry,
+            @Autowired(required = false) TrackingMetrics trackingMetrics) {
+        this.circuitBreakerRegistry = circuitBreakerRegistry;
+        this.retryRegistry = retryRegistry;
+        if (trackingMetrics != null) {
+            this.trackingMetrics = trackingMetrics;
+        }
+    }
+
+    public void evict(UUID bookingId) {
+        if (bookingId == null) {
+            return;
+        }
+        cache.keySet().removeIf(key -> key.bookingId().equals(bookingId));
+        try {
+            redisTemplate.delete(ROUTE_PERSIST_PREFIX + bookingId + ROUTE_PERSIST_SUFFIX);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     public BookingRouteResponse getRoute(UUID bookingId, UUID callerUserId, boolean callerIsAdmin,
                                          RouteRefreshReason reason) {
         return getRoute(bookingId, callerUserId, callerIsAdmin, reason, false);
@@ -146,7 +172,7 @@ public class BookingRouteService {
         authorize(ctx, callerUserId, callerIsAdmin);
 
         if (ctx.status() == null || !TRAVEL_STAGES.contains(ctx.status())) {
-            cache.keySet().removeIf(key -> key.bookingId().equals(bookingId));
+            evict(bookingId);
             throw new RoutingException(Code.TRACKING_NOT_ACTIVE,
                     "Live route is only available while the partner is travelling (booking is "
                             + (ctx.status() == null ? "UNKNOWN" : ctx.status().name()) + ").");
@@ -173,12 +199,13 @@ public class BookingRouteService {
                     !Objects.equals(latest.destLat(), ctx.destLat()) || !Objects.equals(latest.destLng(), ctx.destLng())) {
                 throw new RoutingException(Code.WORKER_LOCATION_UNAVAILABLE, "Booking tracking changed.", 5);
             }
-            if (entry.error != null && !allowStale) throw entry.error;
+            if (entry.error != null && !allowStale) {
+                int remaining = (int) Math.max(1, (entry.errorUntilMs - clock.millis() + 999) / 1000);
+                throw new RoutingException(entry.error.getCode(), entry.error.getMessage(), remaining);
+            }
         }
         return toResponse(ctx, entry, entry.fromCache);
     }
-
-    // ───────────────────────── authorization ─────────────────────────
 
     private void authorize(RouteContext ctx, UUID callerUserId, boolean callerIsAdmin) {
         if (callerIsAdmin) {
@@ -193,8 +220,6 @@ public class BookingRouteService {
                     "You are not allowed to view this booking's route.");
         }
     }
-
-    // ───────────────────────── worker origin ─────────────────────────
 
     private record WorkerFix(double lat, double lng, long timestampMs) {
     }
@@ -225,13 +250,14 @@ public class BookingRouteService {
                 throw new RoutingException(Code.WORKER_LOCATION_UNAVAILABLE,
                         "Live tracking is not active for this booking.", 5);
             }
-            Double lat = number(n, "lat", "latitude");
-            Double lng = number(n, "lng", "longitude");
+            // Marker smoothing must not shift the route origin, snapshot or arrival geofence.
+            boolean measured = n.hasNonNull("rawLat") && n.hasNonNull("rawLng");
+            Double lat = measured ? number(n, "rawLat", "rawLat") : number(n, "lat", "latitude");
+            Double lng = measured ? number(n, "rawLng", "rawLng") : number(n, "lng", "longitude");
             if (!GeoMath.isUsableCoordinate(lat, lng)) {
                 throw new RoutingException(Code.WORKER_LOCATION_UNAVAILABLE,
                         "The partner's reported location is not valid yet.", 5);
             }
-            // Prefer the server receipt time (immune to device clock skew); fall back to the device timestamp.
             long ts = n.path("serverTimestamp").asLong(0L);
             if (ts <= 0) {
                 ts = n.path("timestamp").asLong(0L);
@@ -260,18 +286,15 @@ public class BookingRouteService {
         return v != null && v.isNumber() ? v.asDouble() : null;
     }
 
-    // ───────────────────────── cache / throttle / single-flight ─────────────────────────
-
-    /** Cache record. {@code fromCache} is only meaningful on the instance returned to a single caller. */
     private static final class CachedRoute {
-        final ComputedRoute route;          // null only for a negative entry
+        final ComputedRoute route;
         final double originLat;
         final double originLng;
         final long originRecordedAtMs;
         final double destLat;
         final double destLng;
         final long computedAtMs;
-        final RoutingException error;       // non-null => negative entry
+        final RoutingException error;
         final long errorUntilMs;
         boolean fromCache;
 
@@ -286,10 +309,6 @@ public class BookingRouteService {
             this.computedAtMs = computedAtMs;
             this.error = error;
             this.errorUntilMs = errorUntilMs;
-        }
-
-        long computedAtMs() {
-            return computedAtMs;
         }
 
         boolean sameDestination(double lat, double lng) {
@@ -308,10 +327,16 @@ public class BookingRouteService {
         UUID id = ctx.bookingId();
         CacheKey key = cacheKey(ctx);
         CachedRoute existing = cache.get(key);
+        if (existing == null && !reliableRoutes) {
+            existing = loadPersistedRouteFromRedis(id, ctx.destLat(), ctx.destLng());
+        }
+
         if (existing != null && existing.sameDestination(ctx.destLat(), ctx.destLng())) {
             if (existing.error != null && existing.errorUntilMs > now) {
+                if (existing.route != null && (!reliableRoutes || usableLastGood(existing, ctx, now))) {
+                    return existing.asCacheHit();
+                }
                 int remaining = (int) Math.max(1, (existing.errorUntilMs - now + 999) / 1000);
-                if (reliableRoutes && usableLastGood(existing, ctx, now)) return existing.asCacheHit();
                 throw new RoutingException(existing.error.getCode(), existing.error.getMessage(), remaining);
             }
             if (existing.error == null && existing.route != null && canReuse(existing, fix, reason, now)) {
@@ -319,7 +344,6 @@ public class BookingRouteService {
             }
         }
 
-        // Single-flight: concurrent callers for the same booking share one provider call.
         CompletableFuture<CachedRoute> mine = new CompletableFuture<>();
         CompletableFuture<CachedRoute> leader = inFlight.putIfAbsent(key, mine);
         if (leader != null) {
@@ -330,17 +354,17 @@ public class BookingRouteService {
             return result;
         }
         try {
-            ComputedRoute computed = routesClient.computeRoute(fix.lat(), fix.lng(), ctx.destLat(), ctx.destLng());
+            ComputedRoute computed = invokeProviderWithResilience(fix.lat(), fix.lng(), ctx.destLat(), ctx.destLng());
             CachedRoute fresh = new CachedRoute(computed, fix.lat(), fix.lng(), fix.timestampMs(),
                     ctx.destLat(), ctx.destLng(), clock.millis(), null, 0L);
             cache.put(key, fresh);
+            persistValidRouteToRedis(id, fresh);
             evictIfNeeded(now);
             mine.complete(fresh);
             if (osrmPilot != null) {
                 try {
                     osrmPilot.compareRoute(id, fix.lat(), fix.lng(), ctx.destLat(), ctx.destLng(), computed);
                 } catch (RuntimeException ignored) {
-                    // A shadow-pilot failure must never fail the authoritative Google route.
                 }
             }
             return fresh;
@@ -350,15 +374,22 @@ public class BookingRouteService {
                     : errorBackoffMs;
             backoff = Math.min(backoff, MAX_NEGATIVE_BACKOFF_MS);
             long retryAt = clock.millis() + backoff;
-            if (reliableRoutes && usableLastGood(existing, ctx, now) &&
-                    (e.getCode() == Code.ROUTING_PROVIDER_ERROR || e.getCode() == Code.ROUTING_TIMEOUT ||
-                            e.getCode() == Code.ROUTING_RATE_LIMITED || e.getCode() == Code.ROUTING_NOT_CONFIGURED)) {
+
+            boolean preserveEligible = isDegradableProviderError(e.getCode())
+                    && existing != null && existing.route != null
+                    && existing.sameDestination(ctx.destLat(), ctx.destLng())
+                    && (!reliableRoutes || usableLastGood(existing, ctx, now));
+            if (preserveEligible) {
+                trackingMetrics.recordRouteStaleFallback();
+                log.warn("Google Routes unavailable ({}) for booking {}; preserving last valid route and marking ETA stale/unavailable",
+                        e.getCode(), id);
                 CachedRoute retained = new CachedRoute(existing.route, existing.originLat, existing.originLng,
                         existing.originRecordedAtMs, existing.destLat, existing.destLng, existing.computedAtMs, e, retryAt);
                 cache.put(key, retained);
                 mine.complete(retained.asCacheHit());
                 return retained.asCacheHit();
             }
+
             cache.put(key, new CachedRoute(null, fix.lat(), fix.lng(), fix.timestampMs(),
                     ctx.destLat(), ctx.destLng(), clock.millis(), e, retryAt));
             mine.completeExceptionally(e);
@@ -368,6 +399,92 @@ public class BookingRouteService {
             throw e;
         } finally {
             inFlight.remove(key, mine);
+        }
+    }
+
+    private static boolean isDegradableProviderError(Code code) {
+        return code == Code.ROUTING_PROVIDER_ERROR
+                || code == Code.ROUTING_TIMEOUT
+                || code == Code.ROUTING_RATE_LIMITED
+                || code == Code.ROUTING_NOT_CONFIGURED;
+    }
+
+    private ComputedRoute invokeProviderWithResilience(double originLat, double originLng, double destLat, double destLng) {
+        Supplier<ComputedRoute> call = () -> routesClient.computeRoute(originLat, originLng, destLat, destLng);
+        if (retryRegistry != null) {
+            Retry retry = retryRegistry.retry(TrackingResilienceConfig.RETRY_GOOGLE_ROUTES);
+            call = Retry.decorateSupplier(retry, call);
+        }
+        if (circuitBreakerRegistry != null) {
+            CircuitBreaker cb = circuitBreakerRegistry.circuitBreaker(TrackingResilienceConfig.CB_GOOGLE_ROUTES);
+            call = CircuitBreaker.decorateSupplier(cb, call);
+        }
+        try {
+            return call.get();
+        } catch (CallNotPermittedException openEx) {
+            throw new RoutingException(Code.ROUTING_PROVIDER_ERROR,
+                    "The routing service is temporarily circuit-broken after repeated failures.", 20, openEx);
+        }
+    }
+
+    private void persistValidRouteToRedis(UUID bookingId, CachedRoute fresh) {
+        try {
+            Map<String, Object> snapshot = new LinkedHashMap<>();
+            snapshot.put("encodedPolyline", fresh.route.encodedPolyline());
+            snapshot.put("distanceMeters", fresh.route.distanceMeters());
+            snapshot.put("durationSeconds", fresh.route.durationSeconds());
+            snapshot.put("staticDurationSeconds", fresh.route.staticDurationSeconds());
+            snapshot.put("originLat", fresh.originLat);
+            snapshot.put("originLng", fresh.originLng);
+            snapshot.put("originRecordedAtMs", fresh.originRecordedAtMs);
+            snapshot.put("destLat", fresh.destLat);
+            snapshot.put("destLng", fresh.destLng);
+            snapshot.put("computedAtMs", fresh.computedAtMs);
+            redisTemplate.opsForValue().set(
+                    ROUTE_PERSIST_PREFIX + bookingId + ROUTE_PERSIST_SUFFIX,
+                    objectMapper.writeValueAsString(snapshot),
+                    PERSISTED_ROUTE_TTL);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private CachedRoute loadPersistedRouteFromRedis(UUID bookingId, double expectedDestLat, double expectedDestLng) {
+        try {
+            String raw = redisTemplate.opsForValue().get(ROUTE_PERSIST_PREFIX + bookingId + ROUTE_PERSIST_SUFFIX);
+            if (raw == null || raw.isBlank()) {
+                return null;
+            }
+            JsonNode n = objectMapper.readTree(raw);
+            String poly = n.path("encodedPolyline").asText("");
+            if (poly.isEmpty()) {
+                return null;
+            }
+            double dLat = n.path("destLat").asDouble(Double.NaN);
+            double dLng = n.path("destLng").asDouble(Double.NaN);
+            if (!Double.isFinite(dLat) || !Double.isFinite(dLng)
+                    || Math.abs(dLat - expectedDestLat) >= 1e-6
+                    || Math.abs(dLng - expectedDestLng) >= 1e-6) {
+                return null;
+            }
+            Long staticDur = n.hasNonNull("staticDurationSeconds") ? n.path("staticDurationSeconds").asLong() : null;
+            ComputedRoute route = new ComputedRoute(
+                    poly,
+                    n.path("distanceMeters").asLong(0L),
+                    n.path("durationSeconds").asLong(0L),
+                    staticDur,
+                    List.of());
+            return new CachedRoute(
+                    route,
+                    n.path("originLat").asDouble(),
+                    n.path("originLng").asDouble(),
+                    n.path("originRecordedAtMs").asLong(),
+                    dLat,
+                    dLng,
+                    n.path("computedAtMs").asLong(),
+                    null,
+                    0L);
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -415,10 +532,34 @@ public class BookingRouteService {
                 && (en.getValue().error == null || en.getValue().errorUntilMs < now));
     }
 
-    // ───────────────────────── response ─────────────────────────
-
     private BookingRouteResponse toResponse(RouteContext ctx, CachedRoute c, boolean cached) {
         ComputedRoute r = c.route;
+        int refreshSeconds = (int) Math.max(1, c.error == null
+                ? minIntervalMs / 1000
+                : (c.errorUntilMs - clock.millis() + 999) / 1000);
+        if (c.error != null) {
+            return new BookingRouteResponse(
+                    ctx.bookingId(),
+                    ctx.status().name(),
+                    true,
+                    PROVIDER,
+                    r.encodedPolyline(),
+                    "ENCODED_POLYLINE_1E5",
+                    r.distanceMeters(),
+                    r.durationSeconds(),
+                    r.staticDurationSeconds(),
+                    new GeoPoint(c.originLat, c.originLng, c.originRecordedAtMs),
+                    new GeoPoint(ctx.destLat(), ctx.destLng(), null),
+                    Instant.ofEpochMilli(c.computedAtMs),
+                    c.computedAtMs,
+                    true,
+                    refreshSeconds,
+                    r.steps(),
+                    true,
+                    false,
+                    true,
+                    "Google Routes is temporarily unavailable; preserving last valid route with stale/unavailable ETA.");
+        }
         return new BookingRouteResponse(
                 ctx.bookingId(),
                 ctx.status().name(),
@@ -434,8 +575,8 @@ public class BookingRouteService {
                 Instant.ofEpochMilli(c.computedAtMs),
                 c.computedAtMs,
                 cached,
-                (int) Math.max(1, c.error == null ? minIntervalMs / 1000 :
-                        (c.errorUntilMs - clock.millis() + 999) / 1000),
-                r.steps(), reliableRoutes ? c.error != null : null);
+                refreshSeconds,
+                r.steps(),
+                reliableRoutes ? Boolean.FALSE : null);
     }
 }

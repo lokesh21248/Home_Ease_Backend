@@ -3,6 +3,7 @@ package com.homeease.backend.service;
 import com.homeease.backend.model.entity.BookingEventOutbox;
 import com.homeease.backend.model.enums.OutboxStatus;
 import com.homeease.backend.repository.BookingEventOutboxRepository;
+import com.homeease.backend.tracking.RetryBackoffPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -37,13 +38,16 @@ public class BookingOutboxPoller {
     private int maxAttempts;
 
     @Value("${homeease.kafka.outbox.initial-backoff-seconds:2}")
-    private long initialBackoffSeconds;
+    private long initialBackoffSeconds = 2L;
 
-    @Value("${homeease.kafka.outbox.max-backoff-seconds:300}")
-    private long maxBackoffSeconds;
+    @Value("${homeease.kafka.outbox.max-backoff-seconds:30}")
+    private long maxBackoffSeconds = 30L;
+
+    @Value("${homeease.kafka.outbox.jitter-ratio:0.20}")
+    private double jitterRatio = 0.20;
 
     @Value("${homeease.kafka.outbox.publish-timeout-seconds:5}")
-    private long publishTimeoutSeconds;
+    private long publishTimeoutSeconds = 5L;
 
     /**
      * Injected by Spring only; stays null in hand-built instances (unit tests), which are treated as "configured".
@@ -133,10 +137,11 @@ public class BookingOutboxPoller {
                 logger.error("Outbox event {} (type={}, aggregateId={}) exceeded max attempts ({}/{}). Marked as FAILED to prevent head-of-line blocking. Error: {}",
                         outbox.getEventId(), outbox.getEventType(), outbox.getAggregateId(), newAttemptCount, maxAttempts, errorMsg);
             } else {
-                long delaySeconds = Math.min(maxBackoffSeconds, (long) (initialBackoffSeconds * Math.pow(2, newAttemptCount - 1)));
-                outbox.setNextAttemptAt(Instant.now().plusSeconds(delaySeconds));
-                logger.warn("Transient failure publishing outbox event {} (attempt {}/{}). Retrying in {}s. Error: {}",
-                        outbox.getEventId(), newAttemptCount, maxAttempts, delaySeconds, errorMsg);
+                long delayMillis = RetryBackoffPolicy.computeJitteredExponentialMillis(
+                        newAttemptCount, initialBackoffSeconds, maxBackoffSeconds, jitterRatio);
+                outbox.setNextAttemptAt(Instant.now().plusMillis(delayMillis));
+                logger.warn("Transient failure publishing outbox event {} (attempt {}/{}). Retrying in {}ms. Error: {}",
+                        outbox.getEventId(), newAttemptCount, maxAttempts, delayMillis, errorMsg);
             }
 
             outboxRepository.save(outbox);

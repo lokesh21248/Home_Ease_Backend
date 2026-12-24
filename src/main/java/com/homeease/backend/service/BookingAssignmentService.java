@@ -878,9 +878,24 @@ public class BookingAssignmentService {
             if (trackingService == null) {
                 throw new IllegalStateException("Tracking service is not available; travel cannot start.");
             }
+            BookingStage previousStage = booking.getStatus();
             if (newTransition) {
                 booking.setStatus(BookingStage.ON_THE_WAY);
                 booking = bookingRepository.save(booking);
+                if (domainEventService != null) {
+                    try {
+                        domainEventService.recordEvent(
+                                booking,
+                                BookingEventType.WORKER_ON_THE_WAY,
+                                previousStage,
+                                BookingStage.ON_THE_WAY,
+                                BookingActorType.WORKER,
+                                workerUserId);
+                    } catch (Exception e) {
+                        logger.warn("Domain event WORKER_ON_THE_WAY record skipped for booking {}: {}",
+                                bookingId, e.getMessage());
+                    }
+                }
             }
 
             // Propagate failures: @Transactional rolls back the booking state on failure.
@@ -969,10 +984,26 @@ public class BookingAssignmentService {
             throw new IllegalStateException("Cannot arrive for booking in status: " + booking.getStatus());
         }
 
+        BookingStage previousStage = booking.getStatus();
         Instant arrivedAt = Instant.now();
         booking.setStatus(BookingStage.ARRIVED);
         booking.setArrivedAt(arrivedAt);
         booking = bookingRepository.save(booking);
+
+        if (domainEventService != null) {
+            try {
+                domainEventService.recordEvent(
+                        booking,
+                        BookingEventType.WORKER_ARRIVED,
+                        previousStage,
+                        BookingStage.ARRIVED,
+                        BookingActorType.WORKER,
+                        workerUserId);
+            } catch (Exception e) {
+                logger.warn("Domain event WORKER_ARRIVED record skipped for booking {}: {}",
+                        bookingId, e.getMessage());
+            }
+        }
 
         // Issue 4-digit OTP to customer
         bookingOtpService.issueOtp(booking);
@@ -1905,11 +1936,21 @@ public class BookingAssignmentService {
         if (bookingId == null) {
             return;
         }
+        if (trackingService != null) {
+            try {
+                trackingService.resetForReassignment(bookingId);
+            } catch (Exception e) {
+                logger.warn("TrackingService resetForReassignment failed for booking {}: {}", bookingId, e.getMessage());
+            }
+        }
         try {
+            redisTemplate.delete("tracking:session:" + bookingId);
             redisTemplate.delete("tracking:assignment:" + bookingId);
             redisTemplate.delete("tracking:booking:" + bookingId);
             redisTemplate.delete("homeease:tracking:" + bookingId + ":location");
             redisTemplate.delete("homeease:tracking:" + bookingId + ":route");
+            redisTemplate.delete("tracking:seq:" + bookingId);
+            redisTemplate.delete("tracking:device:" + bookingId);
         } catch (Exception e) {
             logger.warn("Could not clear tracking cache on reassignment for booking {}: {}", bookingId, e.getMessage());
         }

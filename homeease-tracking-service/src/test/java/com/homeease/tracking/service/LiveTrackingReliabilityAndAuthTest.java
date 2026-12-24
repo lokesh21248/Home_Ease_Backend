@@ -330,6 +330,32 @@ class LiveTrackingReliabilityAndAuthTest {
     }
 
     @Test
+    void newAssignmentCanRestartDeviceSequenceWithoutInheritingPosition() {
+        ReflectionTestUtils.setField(service, "reliabilityEnabled", true);
+        String old = onTheWayAssignmentJson(WORKER_USER_ID, OTHER_WORKER_ID);
+        String current = onTheWayAssignmentJson(OTHER_WORKER_ID, WORKER_USER_ID);
+        when(valueOps.get("tracking:assignment:" + bookingId)).thenReturn(old);
+        when(valueOps.multiGet(anyCollection())).thenReturn(java.util.Arrays.asList(old, null));
+        when(redisTemplate.execute(eq(LiveTrackingService.FENCED_SAVE), anyList(), any(Object[].class)))
+                .thenReturn(1L);
+        var a = validPayload(System.currentTimeMillis() - 1_000);
+        a.setClientSequence(42L);
+        service.processLocationUpdate(bookingId, a, WORKER_USER_ID);
+        when(valueOps.get("tracking:assignment:" + bookingId)).thenReturn(current);
+        when(valueOps.multiGet(anyCollection())).thenReturn(java.util.Arrays.asList(current, null));
+        var b = validPayload(System.currentTimeMillis());
+        b.setClientSequence(1L);
+        b.setLat(17.52);
+        b.setRawLat(10.0);
+        b.setRawLng(11.0);
+        var saved = service.processLocationUpdate(bookingId, b, OTHER_WORKER_ID);
+        assertEquals(1L, saved.getClientSequence());
+        assertEquals(17.52, saved.getLat());
+        assertEquals(17.52, saved.getRawLat());
+        assertEquals(78.3489, saved.getRawLng());
+    }
+
+    @Test
     void strictAtomicWriteRejectsAssignmentRaceWithoutBroadcast() {
         ReflectionTestUtils.setField(service, "reliabilityEnabled", true);
         String assignment = onTheWayAssignmentJson(WORKER_USER_ID, OTHER_WORKER_ID);

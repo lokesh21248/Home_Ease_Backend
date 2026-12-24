@@ -504,6 +504,9 @@ public class GeoService {
 
         String googleKey = getEffectiveRoutesKey();
         if (googleKey.isBlank()) {
+            if (cached != null && Boolean.TRUE.equals(cached.data.get("found"))) {
+                return markCachedRouteStale(cached);
+            }
             logger.warn("Google Maps/Routes API key not configured for directions routing");
             return Collections.emptyMap();
         }
@@ -511,6 +514,9 @@ public class GeoService {
         // 1. Try modern Google Routes API v2
         Map<String, Object> routesV2 = getGoogleRoutesV2(startLat, startLng, destLat, destLng, googleKey);
         if (routesV2 != null && Boolean.TRUE.equals(routesV2.get("found"))) {
+            routesV2.put("stale", false);
+            routesV2.put("etaAvailable", true);
+            routesV2.put("etaStale", false);
             routeCache.put(cacheKey, new RouteCacheEntry(routesV2, 300_000L)); // 5 min TTL
             return routesV2;
         }
@@ -518,9 +524,28 @@ public class GeoService {
         // 2. Try legacy Google Directions API
         Map<String, Object> directions = getGoogleDirections(startLat, startLng, destLat, destLng, googleKey);
         if (directions != null && Boolean.TRUE.equals(directions.get("found"))) {
+            directions.put("stale", false);
+            directions.put("etaAvailable", true);
+            directions.put("etaStale", false);
             routeCache.put(cacheKey, new RouteCacheEntry(directions, 300_000L)); // 5 min TTL
+            return directions;
+        }
+
+        // 3. Google Routes unavailable -> preserve last valid route and mark ETA unavailable/stale
+        if (cached != null && Boolean.TRUE.equals(cached.data.get("found"))) {
+            return markCachedRouteStale(cached);
         }
         return directions;
+    }
+
+    private static Map<String, Object> markCachedRouteStale(RouteCacheEntry cached) {
+        Map<String, Object> preserved = new LinkedHashMap<>(cached.data);
+        preserved.put("cached", true);
+        preserved.put("stale", true);
+        preserved.put("etaAvailable", false);
+        preserved.put("etaStale", true);
+        preserved.put("staleNotice", "Google Routes temporarily unavailable; preserving last valid route with stale ETA");
+        return preserved;
     }
 
     private Map<String, Object> getGoogleRoutesV2(double startLat, double startLng, double destLat, double destLng, String key) {

@@ -26,7 +26,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,prometheus
+        include: health,info,prometheus,metrics
   endpoint:
     health:
       show-details: when-authorized
@@ -43,6 +43,30 @@ homeease:
   tracking:
     reliability:
       enabled: ${TRACKING_RELIABILITY_ENABLED:false}
+    websocket:
+      heartbeat-ms: ${TRACKING_WS_HEARTBEAT_MS:10000}
+    kalman:
+      enabled: ${TRACKING_KALMAN_ENABLED:true}
+    normal-upload-interval-ms: ${TRACKING_NORMAL_UPLOAD_MS:5000}
+    near-destination-upload-interval-ms: ${TRACKING_NEAR_DEST_UPLOAD_MS:3000}
+    nearby-radius-meters: ${TRACKING_NEARBY_RADIUS_METERS:500.0}
+    freshness-target-seconds: ${TRACKING_FRESHNESS_TARGET_SECONDS:10}
+    stale-warning-seconds: ${TRACKING_STALE_WARNING_SECONDS:30}
+    rest-fallback-poll-ms: ${TRACKING_REST_FALLBACK_POLL_MS:6000}
+    marker-animation-min-ms: ${TRACKING_MARKER_ANIMATION_MIN_MS:600}
+    marker-animation-max-ms: ${TRACKING_MARKER_ANIMATION_MAX_MS:1000}
+    watchdog:
+      enabled: ${TRACKING_WATCHDOG_ENABLED:true}
+      check-interval-ms: ${TRACKING_WATCHDOG_CHECK_INTERVAL_MS:3000}
+      missing-update-seconds: ${TRACKING_WATCHDOG_MISSING_UPDATE_SECONDS:9}
+    resilience:
+      routes:
+        failure-rate-threshold: ${TRACKING_ROUTES_CB_FAILURE_RATE:50}
+        open-wait-seconds: ${TRACKING_ROUTES_CB_OPEN_WAIT_SECONDS:20}
+        timeout-ms: ${TRACKING_ROUTES_TIMEOUT_MS:4500}
+      redis:
+        failure-rate-threshold: ${TRACKING_REDIS_CB_FAILURE_RATE:60}
+        open-wait-seconds: ${TRACKING_REDIS_CB_OPEN_WAIT_SECONDS:10}
     rate-limit:
       window-seconds: ${TRACKING_RATE_LIMIT_WINDOW:60}
       max-updates: ${TRACKING_RATE_LIMIT_MAX:30}
