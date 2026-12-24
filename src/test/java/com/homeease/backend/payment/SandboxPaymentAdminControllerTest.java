@@ -35,8 +35,7 @@ class SandboxPaymentAdminControllerTest {
     }
 
     @Test void createsOnlyFixedAmountAndDoesNotExposeClientSecret() throws Exception {
-        when(gateway.createUpi(fixture, BigDecimal.TEN, "pro_test"))
-                .thenReturn(response(payment("requires_payment_method", "merchant_test", 0)));
+        doReturn(response(payment("requires_payment_method", "merchant_test", 0))).when(gateway).createUpi(fixture, BigDecimal.TEN, "pro_test");
         var result = controller.create(fixture);
         assertThat(result.capturedVerified()).isFalse();
         assertThat(result.checkoutUrl()).startsWith("https://sandbox.hyperswitch.io/");
@@ -45,7 +44,7 @@ class SandboxPaymentAdminControllerTest {
     }
 
     @Test void pendingPaymentCannotRefund() throws Exception {
-        when(gateway.retrieve(fixture)).thenReturn(response(payment("processing", "merchant_test", 0)));
+        doReturn(response(payment("processing", "merchant_test", 0))).when(gateway).retrieve(fixture);
         assertThatThrownBy(() -> controller.refund(fixture))
                 .isInstanceOfSatisfying(ResponseStatusException.class,
                         e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.CONFLICT));
@@ -53,7 +52,7 @@ class SandboxPaymentAdminControllerTest {
     }
 
     @Test void wrongMerchantCannotRefund() throws Exception {
-        when(gateway.retrieve(fixture)).thenReturn(response(payment("succeeded", "wrong_merchant", 1000)));
+        doReturn(response(payment("succeeded", "wrong_merchant", 1000))).when(gateway).retrieve(fixture);
         assertThatThrownBy(() -> controller.refund(fixture))
                 .isInstanceOfSatisfying(ResponseStatusException.class,
                         e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY));
@@ -61,11 +60,11 @@ class SandboxPaymentAdminControllerTest {
     }
 
     @Test void verifiedCaptureCanRequestSyntheticRefundButPendingIsNotRefunded() throws Exception {
-        when(gateway.retrieve(fixture)).thenReturn(response(payment("succeeded", "merchant_test", 1000)));
+        doReturn(response(payment("succeeded", "merchant_test", 1000))).when(gateway).retrieve(fixture);
         String result = """
             {"refund_id":"%s","payment_id":"%s","profile_id":"pro_test","currency":"INR","amount":1000,"status":"pending"}
             """.formatted(HyperswitchSandboxClient.refundId(fixture), HyperswitchSandboxClient.paymentId(fixture));
-        when(gateway.refund(fixture, BigDecimal.TEN)).thenReturn(response(result));
+        doReturn(response(result)).when(gateway).refund(fixture, BigDecimal.TEN);
         var refund = controller.refund(fixture);
         assertThat(refund.refundedVerified()).isFalse();
         assertThat(refund.providerStatus()).isEqualTo("pending");
@@ -73,7 +72,7 @@ class SandboxPaymentAdminControllerTest {
     }
 
     @Test void malformedResponseIsBadGateway() throws Exception {
-        when(gateway.retrieve(fixture)).thenReturn(response("not-json"));
+        doReturn(response("not-json")).when(gateway).retrieve(fixture);
         assertThatThrownBy(() -> controller.retrieve(fixture))
                 .isInstanceOfSatisfying(ResponseStatusException.class,
                         e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY));
