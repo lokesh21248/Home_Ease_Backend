@@ -137,6 +137,28 @@ class WorkerWalletAndPreferencesTest {
         assertThat(resp.getStatus()).isEqualTo("INITIATED");
         assertThat(resp.getAvailableBalanceAfter()).isEqualByComparingTo("250.00");
         assertThat(resp.getBankAccountNo()).isEqualTo("••••5544");
+
+        WorkerPayoutBatch sameRequest = WorkerPayoutBatch.builder()
+                .batchId(UUID.randomUUID()).worker(verifiedWorker).amount(new BigDecimal("250.00"))
+                .status(PayoutStatus.INITIATED).bankAccountNo("998877665544").build();
+        when(payoutBatchRepo.findByIdempotencyKey("withdraw-1")).thenReturn(Optional.of(sameRequest));
+        assertThat(service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
+                .amount(new BigDecimal("250.00")).idempotencyKey("withdraw-1").build()).getStatus())
+                .isEqualTo("INITIATED");
+        assertThatThrownBy(() -> service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
+                .amount(new BigDecimal("251.00")).idempotencyKey("withdraw-1").build()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("conflicts");
+        when(payoutBatchRepo.findByIdempotencyKey("withdraw-1")).thenReturn(Optional.of(
+                WorkerPayoutBatch.builder().worker(Worker.builder().workerId(UUID.randomUUID()).build())
+                        .amount(new BigDecimal("250.00")).status(PayoutStatus.INITIATED).build()));
+        assertThatThrownBy(() -> service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
+                .amount(new BigDecimal("250.00")).idempotencyKey("withdraw-1").build()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("conflicts");
+        assertThatThrownBy(() -> service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
+                .amount(new BigDecimal("250.00")).idempotencyKey("x".repeat(129)).build()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("too long");
+        verify(ledgerService).recordWorkerPayout(verifiedWorker, new BigDecimal("250.00"), "withdraw-1");
+        org.mockito.Mockito.verifyNoMoreInteractions(ledgerService);
     }
 
     @Test

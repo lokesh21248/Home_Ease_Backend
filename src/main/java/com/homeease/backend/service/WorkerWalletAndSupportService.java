@@ -175,9 +175,18 @@ public class WorkerWalletAndSupportService {
                 ? req.getIdempotencyKey().trim()
                 : "worker-withdraw-" + worker.getWorkerId() + "-" + UUID.randomUUID();
 
+        if (idempotencyKey.length() > 128) {
+            throw new IllegalArgumentException("Withdrawal idempotency key is too long.");
+        }
         Optional<WorkerPayoutBatch> existing = payoutBatchRepository.findByIdempotencyKey(idempotencyKey);
         if (existing.isPresent()) {
             WorkerPayoutBatch batch = existing.get();
+            // A retry must identify the same worker and exact normalized amount.
+            // Do not expose another worker's payout or debit the ledger again.
+            if (batch.getWorker() == null || !worker.getWorkerId().equals(batch.getWorker().getWorkerId())
+                    || batch.getAmount() == null || amount.compareTo(batch.getAmount()) != 0) {
+                throw new IllegalArgumentException("Withdrawal idempotency key conflicts with an existing request.");
+            }
             BigDecimal currentBal = ledgerAccountRepository
                     .findByAccountTypeAndEntityId(LedgerAccountType.LIABILITY_WORKER_PAYABLE, worker.getWorkerId())
                     .map(LedgerAccount::getBalance)

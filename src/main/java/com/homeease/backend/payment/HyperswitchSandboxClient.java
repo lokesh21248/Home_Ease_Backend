@@ -15,7 +15,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Sandbox-only transport. Not a Spring bean, controller, or booking settlement service.
+ * Sandbox-only transport. Not a booking settlement service.
  * Only synthetic fixtures may be used. No production URL, redirects or automatic retry.
  */
 public final class HyperswitchSandboxClient {
@@ -56,6 +56,17 @@ public final class HyperswitchSandboxClient {
         return request("/payments", body);
     }
 
+    HttpRequest createUpiRequest(UUID fixture, BigDecimal rupees, String profileId) {
+        if (profileId == null || !profileId.matches("[A-Za-z0-9_-]{1,128}")) {
+            throw new IllegalArgumentException("Invalid sandbox business profile");
+        }
+        String body = "{\"payment_id\":\"" + paymentId(fixture)
+                + "\",\"currency\":\"INR\",\"amount\":" + paise(rupees)
+                + ",\"confirm\":false,\"capture_method\":\"automatic\",\"payment_link\":true"
+                + ",\"allowed_payment_method_types\":[\"upi_intent\"],\"profile_id\":\"" + profileId + "\"}";
+        return request("/payments", body);
+    }
+
     HttpRequest retrieveRequest(UUID fixture) {
         return request("/payments/" + paymentId(fixture) + "?force_sync=true", null);
     }
@@ -84,15 +95,25 @@ public final class HyperswitchSandboxClient {
         return send(createRequest(fixture, rupees));
     }
 
+    public HttpResponse<String> createUpi(UUID fixture, BigDecimal rupees, String profileId)
+            throws java.io.IOException, InterruptedException {
+        return send(createUpiRequest(fixture, rupees, profileId));
+    }
+
     public HttpResponse<String> retrieve(UUID fixture)
             throws java.io.IOException, InterruptedException {
         return send(retrieveRequest(fixture));
     }
 
-    // Package-private until a verified retrieval/ownership check and durable refund record exist.
+    // Package-private: only synthetic refund orchestration may invoke this after verified retrieval.
     HttpResponse<String> refund(UUID fixture, BigDecimal exactCapturedRupees)
             throws java.io.IOException, InterruptedException {
         return send(refundRequest(fixture, exactCapturedRupees));
+    }
+
+    HttpResponse<String> retrieveRefund(UUID fixture)
+            throws java.io.IOException, InterruptedException {
+        return send(request("/refunds/" + refundId(fixture), null));
     }
 
     private HttpResponse<String> send(HttpRequest request)
