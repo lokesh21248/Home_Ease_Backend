@@ -17,7 +17,7 @@ import java.net.http.HttpResponse;
 import java.util.UUID;
 
 /**
- * Synthetic admin-only smoke-test API. No repositories, booking, wallet, or ledger access.
+ * Synthetic admin-only smoke-test API. Only dedicated sandbox evidence storage; no booking, wallet or ledger access.
  * Requires an explicit sandbox profile AND enable flag; never points at the live API.
  */
 @RestController
@@ -26,23 +26,25 @@ import java.util.UUID;
 @ConditionalOnProperty(name = "homeease.payment-sandbox.enabled", havingValue = "true")
 @PreAuthorize("hasRole('ADMIN')")
 public class SandboxPaymentAdminController {
+    private final SandboxEvidenceStore store;
     private final HyperswitchSandboxClient gateway;
     private final ObjectMapper mapper;
     private final String merchant;
     private final String profile;
 
     @Autowired
-    public SandboxPaymentAdminController(ObjectMapper mapper,
+    public SandboxPaymentAdminController(SandboxEvidenceStore store, ObjectMapper mapper,
             @Value("${homeease.payment-sandbox.api-key:}") String apiKey,
             @Value("${homeease.payment-sandbox.merchant-id:}") String merchant,
             @Value("${homeease.payment-sandbox.profile-id:}") String profile) {
-        this(new HyperswitchSandboxClient(apiKey), mapper, merchant, profile);
+        this(store, new HyperswitchSandboxClient(apiKey), mapper, merchant, profile);
     }
 
-    SandboxPaymentAdminController(HyperswitchSandboxClient gateway, ObjectMapper mapper, String merchant, String profile) {
-        if (merchant == null || merchant.isBlank() || profile == null || !profile.matches("[A-Za-z0-9_-]{1,128}")) {
+    SandboxPaymentAdminController(SandboxEvidenceStore store, HyperswitchSandboxClient gateway, ObjectMapper mapper, String merchant, String profile) {
+        if (merchant == null || !merchant.matches("[A-Za-z0-9_-]{1,128}") || profile == null || !profile.matches("[A-Za-z0-9_-]{1,128}")) {
             throw new IllegalArgumentException("Sandbox merchant and profile required");
         }
+        this.store = store;
         this.gateway = gateway;
         this.mapper = mapper;
         this.merchant = merchant;
@@ -51,16 +53,21 @@ public class SandboxPaymentAdminController {
 
     @PostMapping("/fixtures/{fixtureId}")
     public SandboxPaymentEvidence.VerifiedPayment create(@PathVariable("fixtureId") UUID fixture) {
+        if (!store.register(fixture, merchant, profile)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Fixture belongs to another sandbox scope");
+        }
         return execute(() -> verify(fixture, gateway.createUpi(fixture, BigDecimal.TEN, profile)));
     }
 
     @GetMapping("/fixtures/{fixtureId}")
     public SandboxPaymentEvidence.VerifiedPayment retrieve(@PathVariable("fixtureId") UUID fixture) {
+        requireFixture(fixture);
         return execute(() -> verify(fixture, gateway.retrieve(fixture)));
     }
 
     @PostMapping("/fixtures/{fixtureId}/refund")
     public SandboxPaymentEvidence.VerifiedRefund refund(@PathVariable("fixtureId") UUID fixture) {
+        requireFixture(fixture);
         return execute(() -> {
             var verified = verify(fixture, gateway.retrieve(fixture));
             if (!verified.capturedVerified()) {
@@ -73,11 +80,42 @@ public class SandboxPaymentAdminController {
 
     @GetMapping("/fixtures/{fixtureId}/refund")
     public SandboxPaymentEvidence.VerifiedRefund retrieveRefund(@PathVariable("fixtureId") UUID fixture) {
+        requireFixture(fixture);
         return execute(() -> {
             // Always verify payment identity even when reading the refund.
             verify(fixture, gateway.retrieve(fixture));
             return verifyRefund(fixture, gateway.retrieveRefund(fixture));
         });
+    }
+
+    @GetMapping("/fixtures/{fixtureId}/history")
+    public SandboxEvidenceStore.History history(@PathVariable("fixtureId") UUID fixture) {
+        requireFixture(fixture);
+        return store.history(fixture, merchant, profile);
+    }
+
+    // Fetch current authoritative provider evidence, not the event body. Append an observation
+    // instead of mutating a status that could regress under concurrent or delayed callbacks.
+    @PostMapping("/fixtures/{fixtureId}/reconcile")
+    public SandboxPaymentEvidence.VerifiedPayment reconcile(@PathVariable("fixtureId") UUID fixture) {
+        var result = retrieve(fixture);
+        store.observe(fixture, merchant, profile, "payment_details", result.providerStatus(), result.capturedVerified());
+        // Reconciliation is status-only: do not propagate checkout links here.
+        return new SandboxPaymentEvidence.VerifiedPayment(result.paymentId(), result.providerStatus(),
+                result.capturedVerified(), null);
+    }
+
+    @PostMapping("/fixtures/{fixtureId}/refund/reconcile")
+    public SandboxPaymentEvidence.VerifiedRefund reconcileRefund(@PathVariable("fixtureId") UUID fixture) {
+        var result = retrieveRefund(fixture);
+        store.observe(fixture, merchant, profile, "refund_details", result.providerStatus(), result.refundedVerified());
+        return result;
+    }
+
+    private void requireFixture(UUID fixture) {
+        if (!store.registered(fixture, merchant, profile)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown sandbox fixture");
+        }
     }
 
     private SandboxPaymentEvidence.VerifiedPayment verify(UUID fixture, HttpResponse<String> response) throws IOException {
