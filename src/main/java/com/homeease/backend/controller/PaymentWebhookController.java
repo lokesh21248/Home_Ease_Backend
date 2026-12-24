@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.*;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Optional;
@@ -51,19 +52,18 @@ public class PaymentWebhookController {
             @RequestHeader(value = "X-Razorpay-Signature", required = false) String razorpaySignature,
             @RequestBody byte[] rawBody) {
 
-        // --- 1. Signature verification (skip only when secret is not yet configured) ---
-        if (webhookSecret != null && !webhookSecret.isBlank()) {
-            if (razorpaySignature == null || razorpaySignature.isBlank()) {
-                logger.warn("WEBHOOK_REJECTED: missing X-Razorpay-Signature header");
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Missing webhook signature");
-            }
-            if (!verifySignature(rawBody, razorpaySignature, webhookSecret)) {
-                logger.warn("WEBHOOK_REJECTED: signature mismatch");
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Invalid webhook signature");
-            }
-        } else {
-            logger.warn("WEBHOOK_SIGNATURE_SKIPPED: homeease.razorpay.webhook-secret is not configured — " +
-                        "set RAZORPAY_WEBHOOK_SECRET in /etc/homeease/app.env and restart");
+        // Fail closed: an unconfigured webhook must never accept payment events.
+        if (webhookSecret == null || webhookSecret.isBlank()) {
+            logger.warn("WEBHOOK_REJECTED: webhook secret is not configured");
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body("Webhook unavailable");
+        }
+        if (razorpaySignature == null || razorpaySignature.isBlank()) {
+            logger.warn("WEBHOOK_REJECTED: missing X-Razorpay-Signature header");
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Missing webhook signature");
+        }
+        if (!verifySignature(rawBody, razorpaySignature, webhookSecret)) {
+            logger.warn("WEBHOOK_REJECTED: signature mismatch");
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Invalid webhook signature");
         }
 
         // --- 2. Parse event ---
@@ -168,8 +168,7 @@ public class PaymentWebhookController {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
             byte[] computed = mac.doFinal(rawBody);
-            String computedHex = HexFormat.of().formatHex(computed);
-            return computedHex.equalsIgnoreCase(receivedSignature.trim());
+            return MessageDigest.isEqual(computed, HexFormat.of().parseHex(receivedSignature.trim()));
         } catch (Exception e) {
             logger.error("WEBHOOK_SIGNATURE_ERROR: {}", e.getMessage());
             return false;
