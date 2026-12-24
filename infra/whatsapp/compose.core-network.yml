@@ -1,0 +1,12 @@
+# Optional overlay when Core runs in Docker, not systemd.
+# HOME_EASE_CORE_NETWORK must be the actual existing network of the Core container.
+services:
+  evolution-api:
+    networks:
+      evolution-private: {}
+      core-network:
+        aliases: [homeease-evolution-api]
+networks:
+  core-network:
+    external: true
+    name: ${HOME_EASE_CORE_NETWORK:?set the existing Core Docker network}
