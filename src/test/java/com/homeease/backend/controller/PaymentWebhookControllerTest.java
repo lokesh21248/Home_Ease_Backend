@@ -50,6 +50,18 @@ class PaymentWebhookControllerTest {
     }
 
     @Test
+    @DisplayName("Unconfigured webhook fails closed without repository interaction")
+    void missingWebhookSecretReturns503() throws Exception {
+        ReflectionTestUtils.setField(controller, "webhookSecret", "");
+        byte[] body = "{\"event\":\"payment.captured\"}".getBytes(StandardCharsets.UTF_8);
+        assertThat(controller.handlePaymentWebhook(null, body).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(controller.handlePaymentWebhook(calculateSignature(body, TEST_SECRET), body).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        verifyNoInteractions(paymentRepository);
+    }
+
+    @Test
     @DisplayName("Webhook fails with 401 when signature header is missing")
     void missingSignatureHeaderReturns401() {
         byte[] body = "{\"event\":\"payment.captured\"}".getBytes(StandardCharsets.UTF_8);
