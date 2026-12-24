@@ -48,3 +48,32 @@ Actual merchant API compatibility, payment link routing to Android, real booking
 The standalone SandboxPaymentEvidenceCheck ran with 26 passing assertions under Java 21 source/target 17, without network access. SandboxPaymentAdminControllerTest exercises mocked provider create, retrieve and refund behavior in Maven CI. Full CI is required before review.
 
 Official API examples: https://api-reference.hyperswitch.io/v1/payments/payments--create ; https://api-reference.hyperswitch.io/v1/payments/payments--retrieve ; https://api-reference.hyperswitch.io/v1/refunds/refunds--create .
+
+## Phase 4: payment release lock and offline lifecycle regression
+
+Until a real merchant sandbox and physical-device verification are completed, the
+booking creation services (instant, scheduled and cart checkout) accept COD only.
+Guest checkout remains COD only. The separate admin synthetic fixture remains
+available only with its existing sandbox profile/flags. The legacy Razorpay
+webhook aliases are denied by Spring Security; only the exact sandbox callback
+POST is publicly reachable, and that handler still requires a valid signature.
+
+Worker withdrawals and admin batch payout submissions fail with HTTP 503 before
+any ledger debit, payout batch creation or synthetic success. Wallet history and
+COD flows remain available. Prior payout rows are not changed or certified by
+this lock: reconcile historical INITIATED/SUCCESS rows against actual bank
+evidence separately. Do not lift the lock via configuration; a reviewed change
+with verified payment and payout providers is required.
+
+A combined regression runs against embedded PostgreSQL V34 with a mocked
+provider: fixed INR 10 fixture creation, pending status, blocked premature refund,
+invalid and duplicate signed callbacks, fresh capture reconciliation, pending
+refund and successful refund reconciliation. This is offline integration
+coverage, not proof of provider sandbox or Android checkout compatibility.
+
+The live sandbox release gate requires dedicated test credentials configured
+outside Git, an isolated staging application/database and access to Android
+devices. Run the documented smoke test there, including real provider callbacks,
+and compare admin receipt and observation history. Do not use production
+credentials, merge for deployment, or enable real payments or withdrawals as a
+result of offline CI alone.

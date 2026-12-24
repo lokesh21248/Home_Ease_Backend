@@ -10,7 +10,6 @@ import com.homeease.backend.repository.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -81,8 +80,8 @@ public class WorkerWalletAndSupportService {
                 .orElse(BigDecimal.ZERO)
                 .setScale(2, RoundingMode.HALF_UP);
 
-        boolean payoutsEnabled = worker.getBankAccountNo() != null && !worker.getBankAccountNo().isBlank()
-                && worker.getBankIfsc() != null && !worker.getBankIfsc().isBlank();
+        // A bank account on file is not evidence of an integrated payout provider.
+        boolean payoutsEnabled = false;
 
         return WalletSummaryResponse.builder()
                 .workerId(worker.getWorkerId())
@@ -155,67 +154,9 @@ public class WorkerWalletAndSupportService {
         return items;
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public WalletWithdrawResponse requestWithdrawal(UUID userId, WalletWithdrawRequest req) {
-        Worker worker = resolveWorker(userId);
-        if (worker.getBankAccountNo() == null || worker.getBankAccountNo().isBlank()
-                || worker.getBankIfsc() == null || worker.getBankIfsc().isBlank()) {
-            throw new IllegalStateException("BANK_DETAILS_REQUIRED: Add your bank account and IFSC code before requesting a withdrawal.");
-        }
-
-        if (req == null || req.getAmount() == null) {
-            throw new IllegalArgumentException("Withdrawal amount is required.");
-        }
-        BigDecimal amount = req.getAmount().setScale(2, RoundingMode.HALF_UP);
-        if (amount.compareTo(MIN_WITHDRAWAL_AMOUNT) < 0) {
-            throw new IllegalArgumentException("Minimum withdrawal amount is Rs. " + MIN_WITHDRAWAL_AMOUNT);
-        }
-
-        String idempotencyKey = (req.getIdempotencyKey() != null && !req.getIdempotencyKey().isBlank())
-                ? req.getIdempotencyKey().trim()
-                : "worker-withdraw-" + worker.getWorkerId() + "-" + UUID.randomUUID();
-
-        if (idempotencyKey.length() > 128) {
-            throw new IllegalArgumentException("Withdrawal idempotency key is too long.");
-        }
-        Optional<WorkerPayoutBatch> existing = payoutBatchRepository.findByIdempotencyKey(idempotencyKey);
-        if (existing.isPresent()) {
-            WorkerPayoutBatch batch = existing.get();
-            // A retry must identify the same worker and exact normalized amount.
-            // Do not expose another worker's payout or debit the ledger again.
-            if (batch.getWorker() == null || !worker.getWorkerId().equals(batch.getWorker().getWorkerId())
-                    || batch.getAmount() == null || amount.compareTo(batch.getAmount()) != 0) {
-                throw new IllegalArgumentException("Withdrawal idempotency key conflicts with an existing request.");
-            }
-            BigDecimal currentBal = ledgerAccountRepository
-                    .findByAccountTypeAndEntityId(LedgerAccountType.LIABILITY_WORKER_PAYABLE, worker.getWorkerId())
-                    .map(LedgerAccount::getBalance)
-                    .orElse(BigDecimal.ZERO)
-                    .setScale(2, RoundingMode.HALF_UP);
-            return buildWithdrawResponse(batch, currentBal, "Withdrawal request already recorded.");
-        }
-
-        ledgerService.recordWorkerPayout(worker, amount, idempotencyKey);
-
-        WorkerPayoutBatch batch = payoutBatchRepository.save(WorkerPayoutBatch.builder()
-                .idempotencyKey(idempotencyKey)
-                .worker(worker)
-                .amount(amount)
-                .status(PayoutStatus.INITIATED)
-                .bankAccountNo(worker.getBankAccountNo())
-                .bankIfsc(worker.getBankIfsc())
-                .payoutMethod("IMPS")
-                .requestedByUserId(userId)
-                .build());
-
-        BigDecimal remainingBal = ledgerAccountRepository
-                .findByAccountTypeAndEntityId(LedgerAccountType.LIABILITY_WORKER_PAYABLE, worker.getWorkerId())
-                .map(LedgerAccount::getBalance)
-                .orElse(BigDecimal.ZERO)
-                .setScale(2, RoundingMode.HALF_UP);
-
-        logger.info("[Wallet] Worker {} initiated withdrawal batch {} for INR {}", worker.getWorkerId(), batch.getBatchId(), amount);
-        return buildWithdrawResponse(batch, remainingBal, "Withdrawal request submitted and queued for bank transfer.");
+        // Reject before resolving account data, debiting the ledger or writing a payout batch.
+        throw com.homeease.backend.payment.PaymentReleaseGuard.payoutsDisabled();
     }
 
     @Transactional(readOnly = true)

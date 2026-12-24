@@ -113,6 +113,7 @@ public class ScheduledBookingService {
 
     @Transactional
     public BookingResponse createScheduledBooking(UUID userId, ScheduledBookingRequest request, String idempotencyKey) {
+        com.homeease.backend.payment.PaymentReleaseGuard.requireCod(request.getPaymentMethod());
         logger.info("Creating Scheduled Booking for user {} on date {} slot {}",
                 userId, request.getScheduledDate(), request.getTimeSlot());
 

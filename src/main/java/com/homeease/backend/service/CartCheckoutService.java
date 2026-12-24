@@ -179,6 +179,7 @@ public class CartCheckoutService {
      */
     @Transactional(propagation = Propagation.SUPPORTS)
     public BookingResponse checkout(UUID userId, CheckoutFromCartRequest req) {
+        com.homeease.backend.payment.PaymentReleaseGuard.requireCod(req.getPaymentMethod());
         CheckoutResult result = inTransaction(false, () -> persistCheckout(userId, req));
         if (!result.dispatchNeeded()) {
             return result.response();

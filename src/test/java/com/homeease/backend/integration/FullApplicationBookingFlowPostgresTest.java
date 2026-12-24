@@ -204,7 +204,7 @@ class FullApplicationBookingFlowPostgresTest {
         InstantBookingRequest body = InstantBookingRequest.builder()
                 .serviceId(f.service().getServiceId())
                 .subServices(List.of(SubServiceRequestItem.builder().subServiceId(f.subService().getSubServiceId()).quantity(1).build()))
-                .userLat(CUSTOMER_LAT).userLng(CUSTOMER_LNG).paymentMethod(PaymentMode.UPI).pincode(PINCODE).build();
+                .userLat(CUSTOMER_LAT).userLng(CUSTOMER_LNG).paymentMethod(PaymentMode.COD).pincode(PINCODE).build();
         MockHttpServletRequestBuilder request = as(f.customer(), post("/api/v1/bookings/instant"))
                 .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(body));
         if (idempotencyKey != null) {
@@ -238,6 +238,32 @@ class FullApplicationBookingFlowPostgresTest {
     }
 
     // ---- the tests --------------------------------------------------------------------------------------------------
+
+    @Test
+    void livePaymentCreationAndLegacyCallbacksRemainUnavailable() throws Exception {
+        Fixture f = fixture("payment-lock");
+        String key = UUID.randomUUID().toString();
+        InstantBookingRequest body = InstantBookingRequest.builder()
+                .serviceId(f.service().getServiceId())
+                .subServices(List.of(SubServiceRequestItem.builder()
+                        .subServiceId(f.subService().getSubServiceId()).quantity(1).build()))
+                .userLat(CUSTOMER_LAT).userLng(CUSTOMER_LNG)
+                .paymentMethod(PaymentMode.UPI).pincode(PINCODE).build();
+        mockMvc.perform(as(f.customer(), post("/api/v1/bookings/instant"))
+                .header("X-Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(body))).andExpect(status().isServiceUnavailable());
+        assertThat(count("SELECT count(*) FROM bookings WHERE idempotency_key = ?", key)).isZero();
+
+        for (String path : List.of("/api/v1/payments/webhooks", "/api/payments/webhooks",
+                "/api/v1/payments/webhook", "/api/payments/webhook")) {
+            mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                    .andExpect(status().is4xxClientError());
+        }
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/wallet/withdraw"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"amount\":250,\"idempotencyKey\":\"payment-lock-test\"}"))
+                .andExpect(status().isServiceUnavailable());
+    }
 
     @Test
     @DisplayName("The whole application starts on the schema built by the real Flyway migrations, and every migration succeeded")

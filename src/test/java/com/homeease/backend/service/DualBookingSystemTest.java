@@ -328,7 +328,7 @@ public class DualBookingSystemTest {
                 .subServices(List.of(SubServiceRequestItem.builder().subServiceId(subServiceId).quantity(1).build()))
                 .userLat(17.4485)
                 .userLng(78.3748)
-                .paymentMethod(PaymentMode.UPI)
+                .paymentMethod(PaymentMode.COD)
                 .pincode("500072")
                 .build();
 

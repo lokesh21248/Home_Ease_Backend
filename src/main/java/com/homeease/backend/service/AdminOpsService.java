@@ -292,67 +292,9 @@ public class AdminOpsService {
         return result;
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public List<WorkerPayoutResponse> executeBatchPayouts(BatchPayoutRequest req) {
-        List<UUID> targetWorkerIds = req.getWorkerIds();
-        if (targetWorkerIds == null || targetWorkerIds.isEmpty()) {
-            targetWorkerIds = getPendingPayouts().stream().map(PendingPayoutWorker::getWorkerId).toList();
-        }
-
-        List<WorkerPayoutResponse> responses = new ArrayList<>();
-
-        for (UUID workerId : targetWorkerIds) {
-            Worker worker = workerRepository.findById(workerId).orElse(null);
-            if (worker == null) continue;
-
-            LedgerAccount payableAcc = ledgerService.getOrCreateAccount(LedgerAccountType.LIABILITY_WORKER_PAYABLE, workerId);
-            BigDecimal amount = payableAcc.getBalance();
-
-            if (amount.compareTo(BigDecimal.ZERO) <= 0) continue;
-
-            String payoutIdempotencyKey = req.getIdempotencyKey() + ":" + workerId;
-
-            try {
-                // Check if already paid
-                Optional<WorkerPayoutBatch> existing = payoutBatchRepository.findByIdempotencyKey(payoutIdempotencyKey);
-                if (existing.isPresent()) {
-                    responses.add(mapToPayoutResponse(existing.get()));
-                    continue;
-                }
-
-                // 1. Post double-entry debit to ledger
-                ledgerService.recordWorkerPayout(worker, amount, payoutIdempotencyKey);
-
-                // 2. Simulated / Razorpay Route Transfer
-                String rzpPayoutId = "pout_" + UUID.randomUUID().toString().replace("-", "").substring(0, 14);
-
-                WorkerPayoutBatch batch = payoutBatchRepository.save(WorkerPayoutBatch.builder()
-                        .idempotencyKey(payoutIdempotencyKey)
-                        .worker(worker)
-                        .amount(amount)
-                        .status(PayoutStatus.SUCCESS)
-                        .razorpayPayoutId(rzpPayoutId)
-                        .settledAt(Instant.now())
-                        .build());
-
-                responses.add(mapToPayoutResponse(batch));
-                logger.info("Successfully settled partner payout {} for worker {} (Amount: INR {})",
-                        rzpPayoutId, workerId, amount);
-
-            } catch (Exception e) {
-                logger.error("Failed payout for worker {}: {}", workerId, e.getMessage());
-                WorkerPayoutBatch failedBatch = payoutBatchRepository.save(WorkerPayoutBatch.builder()
-                        .idempotencyKey(payoutIdempotencyKey)
-                        .worker(worker)
-                        .amount(amount)
-                        .status(PayoutStatus.FAILED)
-                        .failureReason(e.getMessage())
-                        .build());
-                responses.add(mapToPayoutResponse(failedBatch));
-            }
-        }
-
-        return responses;
+        // A generated provider-looking ID is not a bank transfer. Never debit or mark success.
+        throw com.homeease.backend.payment.PaymentReleaseGuard.payoutsDisabled();
     }
 
     private ZoneConfigResponse mapToZoneConfigResponse(AssignmentWeightConfig c) {
