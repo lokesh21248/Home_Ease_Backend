@@ -1,0 +1,66 @@
+name: WhatsApp gateway EC2 capacity preflight
+on:
+  push:
+    branches: ['codex/whatsapp-ec2-preflight-20261224']
+    paths: ['.github/workflows/whatsapp-ec2-preflight.yml']
+permissions:
+  contents: read
+concurrency:
+  group: homeease-whatsapp-preflight
+  cancel-in-progress: false
+jobs:
+  inspect:
+    name: Inspect existing host (read only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check health, resource headroom, and network topology
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST || secrets.EC2_HOST }}
+          username: ${{ secrets.SSH_USERNAME || secrets.EC2_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY || secrets.EC2_SSH_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          command_timeout: 2m
+          script: |
+            set -eu
+            if docker info >/dev/null 2>&1; then
+              DOCKER=docker
+            elif sudo -n docker info >/dev/null 2>&1; then
+              DOCKER='sudo -n docker'
+            else
+              echo 'GATEWAY_PREFLIGHT=DOCKER_UNAVAILABLE'
+              exit 1
+            fi
+            mem_total=$(awk '/^MemTotal:/ { print int($2/1024) }' /proc/meminfo)
+            mem_available=$(awk '/^MemAvailable:/ { print int($2/1024) }' /proc/meminfo)
+            cpus=$(getconf _NPROCESSORS_ONLN)
+            docker_root=$($DOCKER info --format '{{.DockerRootDir}}')
+            disk_available=$(df -Pm "$docker_root" | awk 'NR==2 {print $4}')
+            printf 'HOST_MEMORY_MIB=%s\nAVAILABLE_MEMORY_MIB=%s\nCPU_COUNT=%s\nDOCKER_DISK_AVAILABLE_MIB=%s\n' "$mem_total" "$mem_available" "$cpus" "$disk_available"
+            if curl --fail --silent --max-time 5 http://127.0.0.1:8080/api/v1/health >/dev/null; then echo 'CORE_HEALTH=OK'; else echo 'CORE_HEALTH=FAILED'; exit 1; fi
+            if curl --fail --silent --max-time 5 http://127.0.0.1:8082/api/v1/health >/dev/null; then echo 'TRACKING_HEALTH=OK'; else echo 'TRACKING_HEALTH=FAILED'; exit 1; fi
+            if $DOCKER inspect -f '{{.State.Running}}' homeease-backend 2>/dev/null | grep -qx true; then
+              echo 'CORE_TOPOLOGY=DOCKER'
+              networks=$($DOCKER inspect --format '{{range $name, $value := .NetworkSettings.Networks}}{{println $name}}{{end}}' homeease-backend)
+              count=$(printf '%s\n' "$networks" | awk 'NF {n++} END {print n+0}')
+              printf 'CORE_NETWORK_COUNT=%s\n' "$count"
+            elif systemctl is-active --quiet homeease-core; then
+              echo 'CORE_TOPOLOGY=SYSTEMD'
+            else
+              echo 'CORE_TOPOLOGY=UNKNOWN'
+              exit 1
+            fi
+            count=$($DOCKER ps -a --filter label=com.docker.compose.project=homeease-whatsapp --format '{{.ID}}' | awk 'NF {n++} END {print n+0}')
+            printf 'EXISTING_WHATSAPP_CONTAINERS=%s\n' "$count"
+            if ss -ltn '( sport = :8085 )' | awk 'NR>1 {found=1} END {exit !found}'; then
+              echo 'PORT_8085=IN_USE'
+            else
+              echo 'PORT_8085=FREE'
+            fi
+            if [ "$mem_available" -ge 2304 ] && [ "$disk_available" -ge 8192 ] && [ "$cpus" -ge 2 ]; then
+              echo 'GATEWAY_CAPACITY=PASS'
+            else
+              echo 'GATEWAY_CAPACITY=INSUFFICIENT'
+            fi
+            echo 'PREFLIGHT_ONLY_NO_SERVER_CHANGES'
