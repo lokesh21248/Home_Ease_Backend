@@ -1,0 +1,80 @@
+# Render Free-tier test only. Never use for production mobile login.
+# Deploy this Blueprint from the dedicated test branch; no AWS changes.
+services:
+  - type: web
+    name: homeease-evolution-otp-test
+    runtime: image
+    image:
+      url: docker.io/evoapicloud/evolution-api:v2.3.8
+    region: singapore
+    plan: free
+    envVars:
+      - key: SERVER_TYPE
+        value: http
+      - key: SERVER_PORT
+        value: "8080"
+      - key: PORT
+        value: "8080"
+      - key: SERVER_URL
+        fromService:
+          name: homeease-evolution-otp-test
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: AUTHENTICATION_API_KEY
+        generateValue: true
+      - key: AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES
+        value: "false"
+      - key: DATABASE_PROVIDER
+        value: postgresql
+      - key: DATABASE_CONNECTION_URI
+        fromDatabase:
+          name: homeease-evolution-otp-test-db
+          property: connectionString
+      - key: DATABASE_CONNECTION_CLIENT_NAME
+        value: homeease_whatsapp_test
+      - key: DATABASE_SAVE_DATA_INSTANCE
+        value: "true"
+      - key: DATABASE_SAVE_DATA_NEW_MESSAGE
+        value: "false"
+      - key: DATABASE_SAVE_MESSAGE_UPDATE
+        value: "false"
+      - key: DATABASE_SAVE_DATA_CONTACTS
+        value: "false"
+      - key: DATABASE_SAVE_DATA_CHATS
+        value: "false"
+      - key: DATABASE_SAVE_DATA_LABELS
+        value: "false"
+      - key: DATABASE_SAVE_DATA_HISTORIC
+        value: "false"
+      - key: CACHE_REDIS_ENABLED
+        value: "true"
+      - key: CACHE_REDIS_URI
+        fromService:
+          name: homeease-evolution-otp-test-cache
+          type: keyvalue
+          property: connectionString
+      - key: CACHE_REDIS_PREFIX_KEY
+        value: homeease-evolution-test
+      - key: CACHE_REDIS_SAVE_INSTANCES
+        value: "false"
+      - key: CACHE_LOCAL_ENABLED
+        value: "false"
+      - key: LOG_LEVEL
+        value: ERROR,WARN
+      - key: WEBHOOK_GLOBAL_ENABLED
+        value: "false"
+      - key: DEL_INSTANCE
+        value: "false"
+  - type: keyvalue
+    name: homeease-evolution-otp-test-cache
+    region: singapore
+    plan: free
+    ipAllowList: []
+databases:
+  - name: homeease-evolution-otp-test-db
+    region: singapore
+    plan: free
+    postgresMajorVersion: "15"
+    databaseName: evolution
+    user: evolution
+    ipAllowList: []
