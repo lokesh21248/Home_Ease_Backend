@@ -82,8 +82,10 @@ public class SecurityConfig {
                     AntPathRequestMatcher.antMatcher("/worker/stream"),
                     AntPathRequestMatcher.antMatcher("/error")
                 ).permitAll()
-                // Payment webhooks
-                .requestMatchers("/api/v1/payments/webhooks/**", "/api/payments/webhooks/**", "/api/v1/payments/webhook/**", "/api/payments/webhook/**").permitAll()
+                // Only the isolated, signed sandbox webhook is public. The handler is also
+                // separately gated by sandbox profile and flags. Legacy live webhooks stay locked.
+                .requestMatchers(HttpMethod.POST, "/api/v1/payments/webhooks/hyperswitch-sandbox").permitAll()
+                .requestMatchers("/api/v1/payments/webhooks/**", "/api/payments/webhooks/**", "/api/v1/payments/webhook/**", "/api/payments/webhook/**").denyAll()
                 // Admin endpoints strictly restricted to ADMIN role
                 .requestMatchers("/api/v1/admin/**", "/api/admin/**").hasRole("ADMIN")
                 // Worker endpoints require authentication (WorkerService enforces worker profile existence & KYC)

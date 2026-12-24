@@ -1127,7 +1127,7 @@ class InstantBookingDispatchPostgresTest {
                 .userLng(MADHAPUR_LNG)
                 .address("Madhapur, Hyderabad")
                 .pincode(MADHAPUR_PINCODE)
-                .paymentMethod(PaymentMode.UPI)
+                .paymentMethod(PaymentMode.COD)
                 .idempotencyKey(UUID.randomUUID().toString())
                 .build());
 
@@ -1168,7 +1168,7 @@ class InstantBookingDispatchPostgresTest {
                 .subServices(List.of(SubServiceRequestItem.builder().subServiceId(subService.getSubServiceId()).quantity(1).build()))
                 .userLat(MADHAPUR_LAT)
                 .userLng(MADHAPUR_LNG)
-                .paymentMethod(PaymentMode.UPI)
+                .paymentMethod(PaymentMode.COD)
                 .pincode(MADHAPUR_PINCODE)
                 .build();
     }

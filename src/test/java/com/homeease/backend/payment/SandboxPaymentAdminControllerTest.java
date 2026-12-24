@@ -2,6 +2,7 @@ package com.homeease.backend.payment;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -15,8 +16,14 @@ import static org.mockito.Mockito.*;
 class SandboxPaymentAdminControllerTest {
     private final UUID fixture = UUID.fromString("12345678-1234-1234-1234-123456789abc");
     private final HyperswitchSandboxClient gateway = mock(HyperswitchSandboxClient.class);
+    private final SandboxEvidenceStore store = mock(SandboxEvidenceStore.class);
     private final SandboxPaymentAdminController controller = new SandboxPaymentAdminController(
-            gateway, new ObjectMapper(), "merchant_test", "pro_test");
+            store, gateway, new ObjectMapper(), "merchant_test", "pro_test");
+
+    @BeforeEach void registerFixture() {
+        when(store.register(fixture, "merchant_test", "pro_test")).thenReturn(true);
+        when(store.registered(fixture, "merchant_test", "pro_test")).thenReturn(true);
+    }
 
     @SuppressWarnings("unchecked")
     private HttpResponse<String> response(String body) {
@@ -76,6 +83,28 @@ class SandboxPaymentAdminControllerTest {
         assertThatThrownBy(() -> controller.retrieve(fixture))
                 .isInstanceOfSatisfying(ResponseStatusException.class,
                         e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY));
+    }
+
+    @Test void unknownFixtureCannotCallProvider() {
+        when(store.registered(fixture, "merchant_test", "pro_test")).thenReturn(false);
+        assertThatThrownBy(() -> controller.retrieve(fixture))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND));
+        verifyNoInteractions(gateway);
+    }
+
+    @Test void reconciliationRecordsVerifiedProviderEvidenceOnly() throws Exception {
+        doReturn(response(payment("succeeded", "merchant_test", 1000))).when(gateway).retrieve(fixture);
+        var result = controller.reconcile(fixture);
+        assertThat(result.capturedVerified()).isTrue();
+        assertThat(result.checkoutUrl()).isNull();
+        verify(store).observe(fixture, "merchant_test", "pro_test", "payment_details", "succeeded", true);
+    }
+
+    @Test void malformedReconciliationDoesNotPersistEvidence() throws Exception {
+        doReturn(response(payment("succeeded", "other", 1000))).when(gateway).retrieve(fixture);
+        assertThatThrownBy(() -> controller.reconcile(fixture)).isInstanceOf(ResponseStatusException.class);
+        verify(store, never()).observe(any(), anyString(), anyString(), anyString(), anyString(), anyBoolean());
     }
 
     @Test void offlineEvidenceChecks() throws Exception { SandboxPaymentEvidenceCheck.main(new String[0]); }

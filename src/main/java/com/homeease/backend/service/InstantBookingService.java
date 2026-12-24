@@ -141,6 +141,7 @@ public class InstantBookingService {
      * </ol>
      */
     public BookingResponse createInstantBooking(UUID userId, InstantBookingRequest request, String idempotencyKey) {
+        com.homeease.backend.payment.PaymentReleaseGuard.requireCod(request.getPaymentMethod());
         CreatedBooking created = inTransaction(false, () -> persistInstantBooking(userId, request, idempotencyKey));
         if (created.idempotentReplay()) {
             return created.response();

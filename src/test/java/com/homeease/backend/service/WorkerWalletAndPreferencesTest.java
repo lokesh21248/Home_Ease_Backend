@@ -83,82 +83,32 @@ class WorkerWalletAndPreferencesTest {
         assertThat(summary.getWithdrawnAmount()).isEqualByComparingTo("300.00");
         assertThat(summary.getTotalEarnings()).isEqualByComparingTo("1180.00");
         assertThat(summary.getCompletedBookingsCount()).isEqualTo(1);
-        assertThat(summary.getPayoutsEnabled()).isTrue();
+        assertThat(summary.getPayoutsEnabled()).isFalse();
         assertThat(summary.getBankAccountNo()).isEqualTo("••••9012");
     }
 
     @Test
-    void requestWithdrawal_requiresBankDetailsAndRecordsIdempotentInitiatedBatch() {
-        UUID userId = UUID.randomUUID();
-        UUID workerId = UUID.randomUUID();
-        Worker noBankWorker = Worker.builder().workerId(workerId).build();
-
+    void withdrawalReleaseLockRejectsBeforeAnyLedgerOrRepositoryAccess() {
         WorkerRepository workerRepo = mock(WorkerRepository.class);
         PaymentRepository paymentRepo = mock(PaymentRepository.class);
         BookingRepository bookingRepo = mock(BookingRepository.class);
         LedgerAccountRepository ledgerAccountRepo = mock(LedgerAccountRepository.class);
         WorkerPayoutBatchRepository payoutBatchRepo = mock(WorkerPayoutBatchRepository.class);
         LedgerService ledgerService = mock(LedgerService.class);
-        NotificationRepository notificationRepo = mock(NotificationRepository.class);
-        ReviewRepository reviewRepo = mock(ReviewRepository.class);
-        WorkerSupportTicketRepository supportRepo = mock(WorkerSupportTicketRepository.class);
-
         WorkerWalletAndSupportService service = new WorkerWalletAndSupportService(
                 workerRepo, paymentRepo, bookingRepo, ledgerAccountRepo,
-                payoutBatchRepo, ledgerService, notificationRepo, reviewRepo, supportRepo);
+                payoutBatchRepo, ledgerService, mock(NotificationRepository.class),
+                mock(ReviewRepository.class), mock(WorkerSupportTicketRepository.class));
 
-        when(workerRepo.findByUser_UserId(userId)).thenReturn(Optional.of(noBankWorker));
-        assertThatThrownBy(() -> service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
-                .amount(new BigDecimal("250.00")).idempotencyKey("k1").build()))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("BANK_DETAILS_REQUIRED");
-
-        Worker verifiedWorker = Worker.builder()
-                .workerId(workerId)
-                .bankAccountNo("998877665544")
-                .bankIfsc("SBIN0001122")
-                .build();
-        when(workerRepo.findByUser_UserId(userId)).thenReturn(Optional.of(verifiedWorker));
-        when(payoutBatchRepo.findByIdempotencyKey("withdraw-1")).thenReturn(Optional.empty());
-        when(payoutBatchRepo.save(any(WorkerPayoutBatch.class))).thenAnswer(inv -> {
-            WorkerPayoutBatch b = inv.getArgument(0);
-            b.setBatchId(UUID.randomUUID());
-            return b;
-        });
-        when(ledgerAccountRepo.findByAccountTypeAndEntityId(LedgerAccountType.LIABILITY_WORKER_PAYABLE, workerId))
-                .thenReturn(Optional.of(LedgerAccount.builder().balance(new BigDecimal("250.00")).build()));
-
-        WalletWithdrawResponse resp = service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
-                .amount(new BigDecimal("250.00"))
-                .idempotencyKey("withdraw-1")
-                .build());
-
-        verify(ledgerService).recordWorkerPayout(verifiedWorker, new BigDecimal("250.00"), "withdraw-1");
-        assertThat(resp.getStatus()).isEqualTo("INITIATED");
-        assertThat(resp.getAvailableBalanceAfter()).isEqualByComparingTo("250.00");
-        assertThat(resp.getBankAccountNo()).isEqualTo("••••5544");
-
-        WorkerPayoutBatch sameRequest = WorkerPayoutBatch.builder()
-                .batchId(UUID.randomUUID()).worker(verifiedWorker).amount(new BigDecimal("250.00"))
-                .status(PayoutStatus.INITIATED).bankAccountNo("998877665544").build();
-        when(payoutBatchRepo.findByIdempotencyKey("withdraw-1")).thenReturn(Optional.of(sameRequest));
-        assertThat(service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
-                .amount(new BigDecimal("250.00")).idempotencyKey("withdraw-1").build()).getStatus())
-                .isEqualTo("INITIATED");
-        assertThatThrownBy(() -> service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
-                .amount(new BigDecimal("251.00")).idempotencyKey("withdraw-1").build()))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("conflicts");
-        when(payoutBatchRepo.findByIdempotencyKey("withdraw-1")).thenReturn(Optional.of(
-                WorkerPayoutBatch.builder().worker(Worker.builder().workerId(UUID.randomUUID()).build())
-                        .amount(new BigDecimal("250.00")).status(PayoutStatus.INITIATED).build()));
-        assertThatThrownBy(() -> service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
-                .amount(new BigDecimal("250.00")).idempotencyKey("withdraw-1").build()))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("conflicts");
-        assertThatThrownBy(() -> service.requestWithdrawal(userId, WalletWithdrawRequest.builder()
-                .amount(new BigDecimal("250.00")).idempotencyKey("x".repeat(129)).build()))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("too long");
-        verify(ledgerService).recordWorkerPayout(verifiedWorker, new BigDecimal("250.00"), "withdraw-1");
-        org.mockito.Mockito.verifyNoMoreInteractions(ledgerService);
+        var req = WalletWithdrawRequest.builder()
+                .amount(new BigDecimal("250.00")).idempotencyKey("withdraw-1").build();
+        for (int retry = 0; retry < 2; retry++) {
+            assertThatThrownBy(() -> service.requestWithdrawal(UUID.randomUUID(), req))
+                    .isInstanceOfSatisfying(org.springframework.web.server.ResponseStatusException.class,
+                            e -> assertThat(e.getStatusCode()).isEqualTo(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE));
+        }
+        org.mockito.Mockito.verifyNoInteractions(workerRepo, paymentRepo, bookingRepo,
+                ledgerAccountRepo, payoutBatchRepo, ledgerService);
     }
 
     @Test

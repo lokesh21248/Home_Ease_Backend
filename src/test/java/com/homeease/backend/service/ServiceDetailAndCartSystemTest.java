@@ -265,7 +265,7 @@ public class ServiceDetailAndCartSystemTest {
                 .userLng(77.5946)
                 .address("123 Indiranagar, Bangalore")
                 .pincode("560038")
-                .paymentMethod(PaymentMode.UPI)
+                .paymentMethod(PaymentMode.COD)
                 .idempotencyKey(UUID.randomUUID().toString())
                 .build();
 
@@ -334,7 +334,7 @@ public class ServiceDetailAndCartSystemTest {
                 .userLng(77.5946)
                 .address("123 Indiranagar, Bangalore")
                 .pincode("560038")
-                .paymentMethod(PaymentMode.UPI)
+                .paymentMethod(PaymentMode.COD)
                 .quoteConfirmed(false)
                 .build();
 
@@ -347,7 +347,7 @@ public class ServiceDetailAndCartSystemTest {
                 .userLng(77.5946)
                 .address("123 Indiranagar, Bangalore")
                 .pincode("560038")
-                .paymentMethod(PaymentMode.UPI)
+                .paymentMethod(PaymentMode.COD)
                 .quoteConfirmed(true)
                 .confirmedQuoteAmount(new BigDecimal("200.00"))
                 .idempotencyKey(UUID.randomUUID().toString())

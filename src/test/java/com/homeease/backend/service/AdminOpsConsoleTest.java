@@ -94,6 +94,16 @@ class AdminOpsConsoleTest {
     }
 
     @Test
+    @DisplayName("Batch payout is blocked before ledger debit or synthetic success")
+    void testBatchPayoutReleaseLock() {
+        var request = BatchPayoutRequest.builder().idempotencyKey("disabled-test").build();
+        var error = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> adminOpsService.executeBatchPayouts(request));
+        assertEquals(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, error.getStatusCode());
+        verifyNoInteractions(workerRepository, ledgerAccountRepository, payoutBatchRepository, ledgerService);
+    }
+
+    @Test
     @DisplayName("Zone dispatch config updates dynamic radii, weights, and surge multiplier in DB (Rule #10)")
     void testZoneConfigUpdate() {
         UUID configId = UUID.randomUUID();

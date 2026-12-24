@@ -204,7 +204,7 @@ class FullApplicationBookingFlowPostgresTest {
         InstantBookingRequest body = InstantBookingRequest.builder()
                 .serviceId(f.service().getServiceId())
                 .subServices(List.of(SubServiceRequestItem.builder().subServiceId(f.subService().getSubServiceId()).quantity(1).build()))
-                .userLat(CUSTOMER_LAT).userLng(CUSTOMER_LNG).paymentMethod(PaymentMode.UPI).pincode(PINCODE).build();
+                .userLat(CUSTOMER_LAT).userLng(CUSTOMER_LNG).paymentMethod(PaymentMode.COD).pincode(PINCODE).build();
         MockHttpServletRequestBuilder request = as(f.customer(), post("/api/v1/bookings/instant"))
                 .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(body));
         if (idempotencyKey != null) {
@@ -238,6 +238,32 @@ class FullApplicationBookingFlowPostgresTest {
     }
 
     // ---- the tests --------------------------------------------------------------------------------------------------
+
+    @Test
+    void livePaymentCreationAndLegacyCallbacksRemainUnavailable() throws Exception {
+        Fixture f = fixture("payment-lock");
+        String key = UUID.randomUUID().toString();
+        InstantBookingRequest body = InstantBookingRequest.builder()
+                .serviceId(f.service().getServiceId())
+                .subServices(List.of(SubServiceRequestItem.builder()
+                        .subServiceId(f.subService().getSubServiceId()).quantity(1).build()))
+                .userLat(CUSTOMER_LAT).userLng(CUSTOMER_LNG)
+                .paymentMethod(PaymentMode.UPI).pincode(PINCODE).build();
+        mockMvc.perform(as(f.customer(), post("/api/v1/bookings/instant"))
+                .header("X-Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(body))).andExpect(status().isServiceUnavailable());
+        assertThat(count("SELECT count(*) FROM bookings WHERE idempotency_key = ?", key)).isZero();
+
+        for (String path : List.of("/api/v1/payments/webhooks", "/api/payments/webhooks",
+                "/api/v1/payments/webhook", "/api/payments/webhook")) {
+            mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                    .andExpect(status().is4xxClientError());
+        }
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/wallet/withdraw"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"amount\":250,\"idempotencyKey\":\"payment-lock-test\"}"))
+                .andExpect(status().isServiceUnavailable());
+    }
 
     @Test
     @DisplayName("The whole application starts on the schema built by the real Flyway migrations, and every migration succeeded")
@@ -408,16 +434,19 @@ class FullApplicationBookingFlowPostgresTest {
                 .content("{\"bankAccountNo\":\"998877665544\",\"bankIfsc\":\"HDFC0001234\"}"))
                 .andExpect(status().isOk());
 
-        double withdrawAmt = Math.min(100.0, avail);
-        JsonNode withdrawn = json(mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/wallet/withdraw"))
+        String withdrawalKey = "e2e-withdraw-" + bookingId;
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/wallet/withdraw"))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"amount\":" + withdrawAmt + ",\"idempotencyKey\":\"e2e-withdraw-" + bookingId + "\"}"))
-                .andExpect(status().isOk())).path("data");
-        assertThat(withdrawn.get("status").asText()).isEqualTo("INITIATED");
-        assertThat(withdrawn.get("availableBalanceAfter").asDouble()).isLessThan(avail);
+                .content("{\"amount\":100,\"idempotencyKey\":\"" + withdrawalKey + "\"}"))
+                .andExpect(status().isServiceUnavailable());
+        assertThat(count("SELECT count(*) FROM worker_payout_batches WHERE idempotency_key = ?", withdrawalKey)).isZero();
+
+        JsonNode walletAfter = json(mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/wallet"))).andExpect(status().isOk())).path("data");
+        assertThat(walletAfter.get("availableBalance").asDouble()).isEqualTo(avail);
+        assertThat(walletAfter.get("payoutsEnabled").asBoolean()).isFalse();
 
         JsonNode txs = json(mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/wallet/transactions"))).andExpect(status().isOk())).path("data");
-        assertThat(txs.size()).isGreaterThanOrEqualTo(2);
+        assertThat(txs.size()).isGreaterThanOrEqualTo(1);
 
         mockMvc.perform(as(f.workerUser(), org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/v1/workers/preferences"))
                 .contentType(MediaType.APPLICATION_JSON)
