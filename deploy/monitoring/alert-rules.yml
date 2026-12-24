@@ -1,0 +1,65 @@
+groups:
+  - name: homeease_live_tracking_alerts
+    rules:
+      - alert: HomeEaseCoreDown
+        expr: up{job="homeease-core"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "HomeEase Core (:8080) is unreachable"
+          description: "Core backend /actuator/prometheus has failed scrapes for > 1 minute."
+
+      - alert: HomeEaseTrackingServiceDown
+        expr: up{job="homeease-tracking"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "HomeEase Tracking Service (:8082) is unreachable"
+          description: "GPS ingestion microservice (:8082) has failed scrapes for > 1 minute."
+
+      - alert: HighGpsIngestLatencyP95
+        expr: histogram_quantile(0.95, sum(rate(homeease_tracking_gps_ingest_latency_seconds_bucket[5m])) by (le, service)) > 0.25
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPS ingest P95 latency exceeds 250ms"
+          description: "Check Redis command RTT and connection pool saturation."
+
+      - alert: TrackingRedisPersistenceErrors
+        expr: sum(rate(homeease_tracking_redis_errors_total[5m])) > 0.1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis persistence errors detected during live GPS tracking"
+          description: "Workers are receiving 503 Retry-After responses; inspect Redis health/memory immediately."
+
+      - alert: GoogleRoutesCircuitBreakerOpen
+        expr: resilience4j_circuitbreaker_state{name=~"googleRoutes.*",state="open"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Google Routes circuit breaker is OPEN"
+          description: "Core is serving preserved last-valid routes with stale/unavailable ETA."
+
+      - alert: HighStaleTrackingSessions
+        expr: homeease_tracking_stale_sessions > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated count of stale (>30s) live tracking sessions"
+          description: "More than 10 active travel sessions have not received a fresh GPS fix within 30 seconds."
+
+      - alert: JvmHeapSaturationWarning
+        expr: sum(jvm_memory_used_bytes{area="heap"}) by (service) / sum(jvm_memory_max_bytes{area="heap"}) by (service) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "JVM heap usage > 85% for 5 minutes"
+          description: "Inspect session cache bounds and container memory limits."

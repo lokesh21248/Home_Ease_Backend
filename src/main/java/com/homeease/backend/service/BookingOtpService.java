@@ -111,14 +111,27 @@ public class BookingOtpService {
         Optional<BookingOtp> existing = otpRepository.findFirstByBooking_BookingIdAndStatus(
                 booking.getBookingId(), OtpStatus.ACTIVE);
 
+        int carriedAttempts = 0;
         if (existing.isPresent()) {
             BookingOtp active = existing.get();
-            if (active.getResendCooldownUntil() != null && active.getResendCooldownUntil().isAfter(now)) {
+            boolean expired = active.getExpiresAt() != null && active.getExpiresAt().isBefore(now);
+            boolean cachedForCustomer = hasCachedCustomerPin(booking.getBookingId());
+            if (!expired && cachedForCustomer
+                    && active.getResendCooldownUntil() != null
+                    && active.getResendCooldownUntil().isAfter(now)) {
                 logger.info("OTP resend cooldown active for booking {}", booking.getBookingId());
                 return active;
             }
-            // Expire previous active OTP before reissuing
-            active.setStatus(OtpStatus.REVOKED);
+            if (!expired && active.getAttempts() != null && active.getAttempts() > 0) {
+                // Preserve already-spent wrong-PIN attempts when rotating inside a session (e.g. Redis cache recovery)
+                // so a Redis miss or eviction can never reset the brute-force attempt budget.
+                carriedAttempts = active.getAttempts();
+            }
+            // Close previous active OTP before reissuing (EXPIRED avoids tripping brute-force REVOKED lockout check)
+            active.setStatus(expired ? OtpStatus.EXPIRED : OtpStatus.REVOKED);
+            if (!expired && active.getMaxAttempts() != null && carriedAttempts >= active.getMaxAttempts()) {
+                return active;
+            }
             active.setUpdatedAt(now);
             otpRepository.save(active);
         }
@@ -138,7 +151,7 @@ public class BookingOtpService {
                 .phoneHash(phoneHash)
                 .expiresAt(now.plusSeconds(otpTtlSeconds))
                 .maxAttempts(maxAttempts)
-                .attempts(0)
+                .attempts(carriedAttempts)
                 .resendCooldownUntil(now.plusSeconds(resendCooldownSeconds))
                 .status(OtpStatus.ACTIVE)
                 .build();
@@ -169,15 +182,43 @@ public class BookingOtpService {
 
     /**
      * Retrieve the plaintext PIN for the authenticated customer.
-     * Returns null if expired, missing, or already verified.
+     * Returns null if expired, locked out, missing, or already verified.
      */
     public String getCustomerPin(Booking booking) {
         if (booking == null || redisTemplate == null) return null;
+        UUID bookingId = booking.getBookingId();
+        if (bookingId != null && otpRepository != null) {
+            if (lockedUntil(bookingId).isPresent()) {
+                evictCustomerPin(bookingId);
+                return null;
+            }
+            Optional<BookingOtp> activeOpt = otpRepository.findFirstByBooking_BookingIdAndStatus(bookingId, OtpStatus.ACTIVE);
+            if (activeOpt.isPresent()) {
+                BookingOtp active = activeOpt.get();
+                if (active.getExpiresAt() != null && active.getExpiresAt().isBefore(Instant.now())) {
+                    otpRepository.closeActive(active.getOtpId(), OtpStatus.EXPIRED, null);
+                    evictCustomerPin(bookingId);
+                    return null;
+                }
+            }
+        }
         try {
-            return redisTemplate.opsForValue().get(REDIS_CUSTOMER_PIN_PREFIX + booking.getBookingId());
+            return redisTemplate.opsForValue().get(REDIS_CUSTOMER_PIN_PREFIX + bookingId);
         } catch (Exception e) {
-            logger.warn("Failed to get customer PIN from Redis for booking {}: {}", booking.getBookingId(), e.getMessage());
+            logger.warn("Failed to get customer PIN from Redis for booking {}: {}", bookingId, e.getMessage());
             return null;
+        }
+    }
+
+    private boolean hasCachedCustomerPin(UUID bookingId) {
+        if (redisTemplate == null || bookingId == null) {
+            return true;
+        }
+        try {
+            String cached = redisTemplate.opsForValue().get(REDIS_CUSTOMER_PIN_PREFIX + bookingId);
+            return cached != null && !cached.isBlank();
+        } catch (Exception e) {
+            return false;
         }
     }
 
