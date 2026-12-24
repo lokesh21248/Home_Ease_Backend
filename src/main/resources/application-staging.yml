@@ -1,0 +1,37 @@
+# ==============================================================================
+# STAGING configuration  (activate with: --spring.profiles.active=staging)
+#
+# Enables Option-A tracking reliability flags in staging for full validation
+# before production flag promotion. Keeps Kafka disabled by default and uses
+# STOMP WebSocket + Redis Pub/Sub (no SSE).
+# ==============================================================================
+server:
+  port: ${SERVER_PORT:${PORT:8080}}
+
+homeease:
+  worker:
+    auto-verify: ${AUTO_VERIFY_WORKERS:false}
+  auth:
+    guest-booking-enabled: ${HOMEEASE_AUTH_GUEST_BOOKING_ENABLED:true}
+    guest-booking-allow-in-production: false
+  security:
+    strict-worker-topics: ${STRICT_WORKER_TOPICS:true}
+    strict-jwt-tracking: ${STRICT_JWT_TRACKING:true}
+  tracking:
+    reliability:
+      single-writer-enabled: ${TRACKING_SINGLE_WRITER_ENABLED:true}
+      routes-enabled: ${TRACKING_RELIABLE_ROUTES_ENABLED:true}
+      closure-enabled: ${TRACKING_CLOSURE_RECOVERY_ENABLED:true}
+    kalman:
+      enabled: ${TRACKING_KALMAN_ENABLED:true}
+    watchdog:
+      enabled: ${TRACKING_WATCHDOG_ENABLED:true}
+  kafka:
+    outbox:
+      enabled: ${KAFKA_OUTBOX_ENABLED:false}
+
+logging:
+  level:
+    root: INFO
+    com.homeease.backend: INFO
+    org.hibernate.SQL: WARN

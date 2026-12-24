@@ -437,6 +437,12 @@ public class BookingController {
             bookingOtpService.issueOtp(booking);
             pin = bookingOtpService.getCustomerPin(booking);
         }
+        if (pin == null || pin.isBlank()) {
+            throw new com.homeease.backend.exception.TrackingApiException(
+                    com.homeease.backend.exception.TrackingApiException.Code.TRACKING_PERSISTENCE_UNAVAILABLE,
+                    "Service Start PIN is temporarily unavailable while storage recovers. Please retry shortly.",
+                    2);
+        }
 
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("bookingId", bookingId.toString());

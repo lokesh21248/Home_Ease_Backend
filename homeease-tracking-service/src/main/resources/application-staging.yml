@@ -1,0 +1,29 @@
+# ==============================================================================
+# STAGING configuration  (activate with: --spring.profiles.active=staging)
+#
+# Enables atomic Redis Lua FENCED_SAVE, assignment-version fencing, Kalman
+# smoothing, and GPS watchdog in staging while keeping production defaults off.
+# ==============================================================================
+server:
+  port: ${PORT:${SERVER_PORT:8082}}
+
+management:
+  metrics:
+    tags:
+      application: homeease-tracking
+      environment: staging
+
+homeease:
+  tracking:
+    reliability:
+      enabled: ${TRACKING_RELIABILITY_ENABLED:true}
+    kalman:
+      enabled: ${TRACKING_KALMAN_ENABLED:true}
+    watchdog:
+      enabled: ${TRACKING_WATCHDOG_ENABLED:true}
+    require-assignment: ${TRACKING_REQUIRE_ASSIGNMENT:true}
+
+logging:
+  level:
+    root: INFO
+    com.homeease.tracking: INFO

@@ -1,13 +1,21 @@
 version: '3.8'
 
 services:
-  # In-memory Redis Cache for geolocation & live tracking
+  # In-memory Redis Cache for geolocation & live tracking (loopback-only; never exposed on 0.0.0.0)
   redis:
     image: redis:7-alpine
     container_name: homeease-redis
     restart: always
+    command: >
+      redis-server
+      --maxmemory 512mb
+      --maxmemory-policy volatile-lru
+      --appendonly yes
+      --tcp-keepalive 60
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    mem_limit: 640m
+    cpus: 0.5
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -24,6 +32,8 @@ services:
     restart: always
     ports:
       - "8080:8080"
+    mem_limit: 2048m
+    cpus: 1.5
     env_file:
       - .env
     environment:
@@ -35,6 +45,10 @@ services:
       - REDIS_URL=${REDIS_URL:-}
       - JVM_MAX_RAM_PERCENTAGE=${BACKEND_JVM_MAX_RAM_PERCENTAGE:-38.0}
       - JVM_MAX_METASPACE=${BACKEND_JVM_MAX_METASPACE:-192m}
+      - TRACKING_SINGLE_WRITER_ENABLED=${TRACKING_SINGLE_WRITER_ENABLED:-false}
+      - TRACKING_RELIABLE_ROUTES_ENABLED=${TRACKING_RELIABLE_ROUTES_ENABLED:-false}
+      - TRACKING_CLOSURE_RECOVERY_ENABLED=${TRACKING_CLOSURE_RECOVERY_ENABLED:-false}
+      - KAFKA_OUTBOX_ENABLED=${KAFKA_OUTBOX_ENABLED:-false}
     depends_on:
       redis:
         condition: service_healthy
@@ -51,7 +65,9 @@ services:
     container_name: homeease-dispatch
     restart: always
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
+    mem_limit: 512m
+    cpus: 0.5
     env_file:
       - .env
     environment:
@@ -78,6 +94,8 @@ services:
     restart: always
     ports:
       - "8082:8082"
+    mem_limit: 768m
+    cpus: 1.0
     env_file:
       - .env
     environment:
@@ -89,6 +107,7 @@ services:
       - REDIS_URL=${REDIS_URL:-}
       - JVM_MAX_RAM_PERCENTAGE=${TRACKING_JVM_MAX_RAM_PERCENTAGE:-20.0}
       - JVM_MAX_METASPACE=${TRACKING_JVM_MAX_METASPACE:-112m}
+      - TRACKING_RELIABILITY_ENABLED=${TRACKING_RELIABILITY_ENABLED:-false}
     depends_on:
       redis:
         condition: service_healthy
@@ -105,7 +124,9 @@ services:
     container_name: homeease-notification
     restart: always
     ports:
-      - "8083:8083"
+      - "127.0.0.1:8083:8083"
+    mem_limit: 512m
+    cpus: 0.5
     env_file:
       - .env
     environment:
