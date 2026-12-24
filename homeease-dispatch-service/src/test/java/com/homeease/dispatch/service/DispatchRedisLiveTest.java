@@ -63,6 +63,8 @@ class DispatchRedisLiveTest {
             try {
                 DispatchEngineService svc = new DispatchEngineService((RedisTemplate<String, String>) (RedisTemplate<?, ?>) t);
                 ReflectionTestUtils.setField(svc, "radiusMeters", 5000d);
+                // This test constructs the service outside Spring. Exercise both modes explicitly.
+                ReflectionTestUtils.setField(svc, "enforcePresence", true);
                 TriggerDispatchRequest request = TriggerDispatchRequest.builder()
                         .bookingId(UUID.randomUUID()).userLat(-79.9).userLng(0.1).build();
 
@@ -77,6 +79,10 @@ class DispatchRedisLiveTest {
                 DispatchResultResponse live = svc.triggerSpatialMatching(request);
                 System.out.println("[dispatch-live] member with heartbeat -> " + live.getStatus());
                 assertThat(live.getStatus()).isEqualTo("CANDIDATES_ALERTED");
+                t.delete(heartbeatKey);
+                assertThat(svc.triggerSpatialMatching(request).getStatus()).isEqualTo("WORKER_NOT_FOUND");
+                ReflectionTestUtils.setField(svc, "enforcePresence", false);
+                assertThat(svc.triggerSpatialMatching(request).getStatus()).isEqualTo("CANDIDATES_ALERTED");
             } finally {
                 t.opsForGeo().remove("active_workers_geo", workerId); // only our own member
                 t.delete(heartbeatKey);                               // only our own key

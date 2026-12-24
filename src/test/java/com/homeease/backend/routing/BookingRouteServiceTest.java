@@ -109,6 +109,16 @@ class BookingRouteServiceTest {
     // ───────────────────────── origin / destination integrity ─────────────────────────
 
     @Test
+    void displaySmoothingCannotMoveTheMeasuredRouteOrigin() {
+        String point = locationJson(17.47, 78.52, clock.millis(), true)
+                .replace("}", ",\"rawLat\":17.46,\"rawLng\":78.51}");
+        when(valueOps.get("tracking:booking:" + BOOKING)).thenReturn(point);
+        BookingRouteResponse response = asCustomer(RouteRefreshReason.INITIAL);
+        verify(provider).computeRoute(eq(17.46), eq(78.51), eq(DEST_LAT), eq(DEST_LNG));
+        assertThat(response.origin().lat()).isEqualTo(17.46);
+    }
+
+    @Test
     void routesFromWorkerGpsToThePersistedBookingAddressAndNothingElse() {
         BookingRouteResponse r = asCustomer(RouteRefreshReason.INITIAL);
 

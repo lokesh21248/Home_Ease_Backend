@@ -250,8 +250,10 @@ public class BookingRouteService {
                 throw new RoutingException(Code.WORKER_LOCATION_UNAVAILABLE,
                         "Live tracking is not active for this booking.", 5);
             }
-            Double lat = number(n, "lat", "latitude");
-            Double lng = number(n, "lng", "longitude");
+            // Marker smoothing must not shift the route origin, snapshot or arrival geofence.
+            boolean measured = n.hasNonNull("rawLat") && n.hasNonNull("rawLng");
+            Double lat = measured ? number(n, "rawLat", "rawLat") : number(n, "lat", "latitude");
+            Double lng = measured ? number(n, "rawLng", "rawLng") : number(n, "lng", "longitude");
             if (!GeoMath.isUsableCoordinate(lat, lng)) {
                 throw new RoutingException(Code.WORKER_LOCATION_UNAVAILABLE,
                         "The partner's reported location is not valid yet.", 5);

@@ -80,8 +80,10 @@ public class LatestFixReader {
         }
         try {
             JsonNode n = objectMapper.readTree(json);
-            Double lat = num(n, "lat", "latitude");
-            Double lng = num(n, "lng", "longitude");
+            // Marker smoothing must not shift the route origin, snapshot or arrival geofence.
+            boolean measured = n.hasNonNull("rawLat") && n.hasNonNull("rawLng");
+            Double lat = measured ? num(n, "rawLat", "rawLat") : num(n, "lat", "latitude");
+            Double lng = measured ? num(n, "rawLng", "rawLng") : num(n, "lng", "longitude");
             if (!GeoMath.isUsableCoordinate(lat, lng)) {
                 return Optional.empty();
             }

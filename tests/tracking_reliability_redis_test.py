@@ -74,6 +74,19 @@ class RedisTrackingTest(unittest.TestCase):
         self.assertGreater(self.command("TTL", self.keys[1]), 0)
         self.assertLessEqual(self.command("TTL", self.keys[2]), 120)
 
+    def test_concurrent_writers_cannot_overwrite_a_newer_client_sequence(self):
+        def frame(seq, ts, client, worker="w1", version="v1"):
+            data = json.loads(self.fix(seq, ts, worker, version))
+            return json.dumps(dict(data, clientSequence=client))
+        first = frame(1, 100, 42)
+        self.assertEqual(self.save(first, 1), 1)
+        self.assertEqual(self.save(frame(2, 120, 41), 2), -2)
+        self.assertEqual(self.save(frame(2, 140, 42), 2), -2)
+        self.assertEqual(self.command("GET", self.keys[1]), first)
+        new = self.assignment.replace("w1", "w2").replace("v1", "v2")
+        self.command("SET", self.keys[0], new)
+        self.assertEqual(self.save(frame(2, 150, 1, "w2", "v2"), 2, new), 1)
+
     def test_reassignment_rejects_inflight_old_worker_and_admits_new(self):
         self.assertEqual(self.save(self.fix(1, 100), 1), 1)
         new_assignment = self.assignment.replace("w1", "w2").replace("v1", "v2")

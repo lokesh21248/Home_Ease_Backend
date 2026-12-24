@@ -88,8 +88,11 @@ public class LiveTrackingService {
               local ok, old = pcall(cjson.decode, previous)
               local incoming = cjson.decode(ARGV[2])
               if ok and type(old) == 'table' and old.assignmentWorkerId == incoming.assignmentWorkerId and
-                 old.assignmentVersion == incoming.assignmentVersion and
-                 tonumber(old.timestamp or 0) >= tonumber(incoming.timestamp) then return -2 end
+                 old.assignmentVersion == incoming.assignmentVersion then
+                if tonumber(old.timestamp or 0) >= tonumber(incoming.timestamp) then return -2 end
+                if type(old.clientSequence) == 'number' and type(incoming.clientSequence) == 'number' and
+                   old.clientSequence >= incoming.clientSequence then return -2 end
+              end
             end
             redis.call('SET', KEYS[2], ARGV[2], 'EX', 7200)
             redis.call('SET', KEYS[3], ARGV[2], 'EX', 120)
@@ -325,6 +328,7 @@ public class LiveTrackingService {
                 }
                 return;
             } catch (TrackingAuthorizationUnavailableException | TrackingPersistenceUnavailableException e) {
+                if (cb != null) cb.releasePermission();
                 throw e;
             } catch (Exception e) {
                 lastError = e;
@@ -687,7 +691,13 @@ public class LiveTrackingService {
         }
 
         Long inboundClientSeq = extractInboundClientSequence(payload);
+        if (inboundClientSeq != null && (inboundClientSeq <= 0 || inboundClientSeq > 9007199254740991L)) {
+            throw new IllegalArgumentException("Invalid GPS client sequence");
+        }
         payload.setClientSequence(inboundClientSeq);
+        // Only server-validated input may supply raw coordinates for route and arrival calculations.
+        payload.setRawLat(null);
+        payload.setRawLng(null);
         payload.setBookingId(bookingId);
 
         long receiptMs = System.currentTimeMillis();
@@ -776,14 +786,19 @@ public class LiveTrackingService {
             long effectiveTimestamp = Math.min(clientTimestamp, now + 5000);
             payload.setTimestamp(effectiveTimestamp);
 
+            LocationPayload latestExisting = reliabilityEnabled
+                    ? readFencedSnapshot(bookingId, assignmentJson)
+                    : loadLatestLocationFromCacheOrRedis(bookingId);
+            LocationPayload local = activeLocationsMap.get(bookingId);
+            boolean resetFilter = reliabilityEnabled && (latestExisting == null || local == null
+                    || !Objects.equals(local.getAssignmentVersion(), payload.getAssignmentVersion())
+                    || !Objects.equals(local.getAssignmentWorkerId(), payload.getAssignmentWorkerId())
+                    || !Objects.equals(local.getSequenceNumber(), latestExisting.getSequenceNumber()));
             if (inboundClientSeq != null) {
-                Long prevClientSeq = lastClientSequences.get(bookingId);
-                LocationPayload existingForSeq = prevClientSeq == null
-                        ? (reliabilityEnabled ? readFencedSnapshot(bookingId, assignmentJson)
-                                : loadLatestLocationFromCacheOrRedis(bookingId))
-                        : null;
-                if (prevClientSeq == null && existingForSeq != null && existingForSeq.getClientSequence() != null) {
-                    prevClientSeq = existingForSeq.getClientSequence();
+                // A new assignment must never inherit the previous device's sequence floor.
+                Long prevClientSeq = reliabilityEnabled ? null : lastClientSequences.get(bookingId);
+                if (prevClientSeq == null && latestExisting != null) {
+                    prevClientSeq = latestExisting.getClientSequence();
                 }
                 if (prevClientSeq != null && inboundClientSeq <= prevClientSeq) {
                     trackingMetrics.recordRejected("client_sequence");
@@ -810,9 +825,6 @@ public class LiveTrackingService {
                 return cached != null ? cached : payload;
             }
 
-            LocationPayload latestExisting = reliabilityEnabled
-                    ? readFencedSnapshot(bookingId, assignmentJson)
-                    : loadLatestLocationFromCacheOrRedis(bookingId);
             double prevRawLat = latestExisting != null
                     ? (latestExisting.getRawLat() != null ? latestExisting.getRawLat() : latestExisting.getLat())
                     : rawLat;
@@ -867,15 +879,14 @@ public class LiveTrackingService {
             double finalLng = rawLng;
             double kalmanAdjustmentMeters = 0.0;
             if (kalmanEnabled) {
+                if (resetFilter) kalmanFilters.remove(bookingId);
                 GpsKalmanFilter filter = kalmanFilters.computeIfAbsent(bookingId, k -> new GpsKalmanFilter());
                 GpsKalmanFilter.FilteredFix smoothed = filter.filter(rawLat, rawLng, payload.getAccuracy(), effectiveTimestamp);
                 finalLat = smoothed.lat();
                 finalLng = smoothed.lng();
                 kalmanAdjustmentMeters = smoothed.adjustmentMeters();
-                if (kalmanAdjustmentMeters > 0.05) {
-                    payload.setRawLat(rawLat);
-                    payload.setRawLng(rawLng);
-                }
+                payload.setRawLat(rawLat);
+                payload.setRawLng(rawLng);
             }
             payload.setLat(finalLat);
             payload.setLng(finalLng);
@@ -889,7 +900,7 @@ public class LiveTrackingService {
             payload.setFresh(fixAgeMs <= freshnessTargetSeconds * 1000L);
             payload.setStale(fixAgeMs > staleWarningSeconds * 1000L);
             boolean nearDestination = assignmentInfo.customerLat() != null && assignmentInfo.customerLng() != null
-                    && (haversine(finalLat, finalLng, assignmentInfo.customerLat(), assignmentInfo.customerLng()) * 1000.0) <= nearbyRadiusMeters;
+                    && (haversine(rawLat, rawLng, assignmentInfo.customerLat(), assignmentInfo.customerLng()) * 1000.0) <= nearbyRadiusMeters;
             int uploadCadenceMs = nearDestination ? nearDestinationUploadIntervalMs : normalUploadIntervalMs;
             payload.setRecommendedUploadIntervalMs(uploadCadenceMs);
             payload.setRecommendedPollIntervalMs(restFallbackPollMs);
@@ -923,7 +934,13 @@ public class LiveTrackingService {
             }
 
             long persistStartMs = System.currentTimeMillis();
-            persistLatestLocationDurable(bookingId, seq, serializedPayload, assignmentJson);
+            try {
+                persistLatestLocationDurable(bookingId, seq, serializedPayload, assignmentJson);
+            } catch (RuntimeException failure) {
+                // An uncommitted or reassigned point must not affect the next displayed position.
+                kalmanFilters.remove(bookingId);
+                throw failure;
+            }
             long persistLatencyMs = System.currentTimeMillis() - persistStartMs;
 
             synchronized (deduplicationCache) {
