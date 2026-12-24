@@ -1,0 +1,140 @@
+name: Configure HomeEase WhatsApp OTP test
+# This branch-specific trigger requires an explicit activation-marker commit.
+# Merely adding the workflow or repository secrets cannot restart Core.
+on:
+  push:
+    branches: ['codex/evolution-aws-otp-setup']
+    paths: ['infra/whatsapp/enable-render-otp']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: homeease-core-whatsapp-otp-setup
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.ref == 'refs/heads/codex/evolution-aws-otp-setup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      OTP_API_KEY: ${{ secrets.EVOLUTION_API_KEY }}
+      OTP_ALLOWED_PHONES: ${{ secrets.EVOLUTION_TEST_ALLOWED_PHONES }}
+    steps:
+      - name: Validate secrets without printing values
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re
+          if not re.fullmatch(r'[A-Za-z0-9_+/\-=]{32,128}', os.environ.get('OTP_API_KEY', '')):
+              raise SystemExit('Missing or invalid EVOLUTION_API_KEY secret')
+          if not re.fullmatch(r'91[6-9][0-9]{9}(,91[6-9][0-9]{9}){0,9}', os.environ.get('OTP_ALLOWED_PHONES', '')):
+              raise SystemExit('Set EVOLUTION_TEST_ALLOWED_PHONES to 1-10 authorized Indian numbers, comma-separated, without + or spaces')
+          print('Secret format validation passed')
+          PY
+      - name: Verify gateway and enable Core-only admin OTP test
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST || secrets.EC2_HOST }}
+          username: ${{ secrets.SSH_USERNAME || secrets.EC2_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY || secrets.EC2_SSH_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          command_timeout: 8m
+          debug: false
+          envs: OTP_API_KEY,OTP_ALLOWED_PHONES
+          script: |
+            set -eu
+            set +x
+            if [ -d "$HOME/Home_Ease_Backend" ]; then
+              cd "$HOME/Home_Ease_Backend"
+            elif [ -d "$HOME/firstdoor" ]; then
+              cd "$HOME/firstdoor"
+            else
+              echo 'Cannot locate HomeEase Compose project'
+              exit 1
+            fi
+            [ -f docker-compose.yml ] && [ -f .env ] || exit 1
+            if docker info >/dev/null 2>&1; then
+              DOCKER=docker
+            elif sudo -n docker info >/dev/null 2>&1; then
+              DOCKER='sudo -n docker'
+            else
+              echo 'Docker unavailable'
+              exit 1
+            fi
+            core_ok() { curl -fsS --max-time 5 http://127.0.0.1:8080/api/v1/health >/dev/null; }
+            tracking_ok() { curl -fsS --max-time 5 http://127.0.0.1:8082/api/v1/health >/dev/null; }
+            wait_core() {
+              for i in $(seq 1 30); do
+                if core_ok && tracking_ok; then
+                  sleep 3
+                  if core_ok && tracking_ok; then return 0; fi
+                fi
+                sleep 5
+              done
+              return 1
+            }
+            core_ok && tracking_ok || { echo 'Existing services unhealthy; no changes made'; exit 1; }
+            $DOCKER inspect -f '{{.State.Running}}' homeease-backend | grep -qx true
+            # Verify the rotated key and connected sender before touching Core.
+            if ! printf 'apikey: %s\n' "$OTP_API_KEY" | curl -fsS --max-time 90 -H @- 'https://homeease-evolution-otp-test.onrender.com/instance/connectionState/homeease' | python3 -c 'import json,sys; r=json.load(sys.stdin); sys.exit(0 if r.get("instance",{}).get("state")=="open" else 1)'; then
+              echo 'Gateway is not connected or credentials are invalid. Core unchanged.'
+              exit 1
+            fi
+            echo 'GATEWAY_CONNECTED=YES'
+            # Keep credentials out of the shared production .env and repo.
+            umask 077
+            cfg="$HOME/.config/homeease/whatsapp-otp"
+            mkdir -p "$cfg"
+            chmod 700 "$cfg"
+            export OTP_CONFIG_DIR="$cfg"
+            python3 - <<'PY'
+            import os, pathlib, re, secrets, tempfile
+            cfg = pathlib.Path(os.environ['OTP_CONFIG_DIR'])
+            target = cfg / 'render-otp.env'
+            key = os.environ['OTP_API_KEY']
+            phones = os.environ['OTP_ALLOWED_PHONES']
+            if not re.fullmatch(r'[A-Za-z0-9_+/\-=]{32,128}', key):
+                raise SystemExit('Invalid gateway key')
+            if not re.fullmatch(r'91[6-9][0-9]{9}(,91[6-9][0-9]{9}){0,9}', phones):
+                raise SystemExit('Invalid test allowlist')
+            hmac = secrets.token_hex(32)
+            if target.is_file():
+                for line in target.read_text().splitlines():
+                    if line.startswith('EVOLUTION_OTP_HMAC_SECRET='):
+                        old = line.split('=', 1)[1]
+                        if re.fullmatch(r'[0-9a-f]{64}', old):
+                            hmac = old
+            entries = {
+                'EVOLUTION_TEST_ENABLED': 'true',
+                'EVOLUTION_API_URL': 'https://homeease-evolution-otp-test.onrender.com',
+                'EVOLUTION_INSTANCE_NAME': 'homeease',
+                'EVOLUTION_API_KEY': key,
+                'EVOLUTION_OTP_HMAC_SECRET': hmac,
+                'EVOLUTION_TEST_ALLOWED_PHONES': phones,
+            }
+            fd, tmp = tempfile.mkstemp(dir=cfg, prefix='.render-otp-')
+            with os.fdopen(fd, 'w') as f:
+                for k, v in entries.items():
+                    f.write(f'{k}={v}\n')
+            os.replace(tmp, target)
+            target.chmod(0o600)
+            overlay = cfg / 'compose.whatsapp-otp.yml'
+            import json
+            overlay.write_text('services:\n  backend:\n    env_file:\n      - ' + json.dumps(str(target)) + '\n')
+            overlay.chmod(0o600)
+            PY
+            unset OTP_API_KEY OTP_ALLOWED_PHONES
+            overlay="$cfg/compose.whatsapp-otp.yml"
+            $DOCKER compose -f docker-compose.yml -f "$overlay" config --quiet
+            echo 'Recreating only Core; brief API interruption expected.'
+            if $DOCKER compose -f docker-compose.yml -f "$overlay" up -d --no-deps --no-build --force-recreate backend && wait_core &&
+              $DOCKER exec homeease-backend sh -c '[ "$EVOLUTION_TEST_ENABLED" = true ] && [ "$EVOLUTION_INSTANCE_NAME" = homeease ] && [ -n "$EVOLUTION_API_KEY" ] && [ -n "$EVOLUTION_OTP_HMAC_SECRET" ] && [ -n "$EVOLUTION_TEST_ALLOWED_PHONES" ]'; then
+              echo 'CORE_HEALTH=OK TRACKING_HEALTH=OK OTP_CONFIG=ACTIVE'
+            else
+              echo 'Core OTP setup failed. Restoring normal Compose configuration.'
+              $DOCKER compose -f docker-compose.yml up -d --no-deps --no-build --force-recreate backend || true
+              wait_core || { echo 'ROLLBACK_HEALTH=FAILED; investigate immediately'; exit 1; }
+              echo 'ROLLBACK_HEALTH=OK; OTP not enabled by this workflow'
+              exit 1
+            fi
+            echo 'Admin-only test configured; no OTP was sent.'
