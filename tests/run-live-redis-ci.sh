@@ -16,6 +16,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' \
   -keyout "$work/server.key" -out "$work/server.crt" 2>/dev/null
 cp "$JAVA_HOME/lib/security/cacerts" "$work/trust"
+chmod u+w "$work/trust"
 keytool -importcert -noprompt -alias homeease-test-redis -file "$work/server.crt" \
   -keystore "$work/trust" -storepass changeit
 password=$(openssl rand -hex 24)
