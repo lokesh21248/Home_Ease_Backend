@@ -434,16 +434,19 @@ class FullApplicationBookingFlowPostgresTest {
                 .content("{\"bankAccountNo\":\"998877665544\",\"bankIfsc\":\"HDFC0001234\"}"))
                 .andExpect(status().isOk());
 
-        double withdrawAmt = Math.min(100.0, avail);
-        JsonNode withdrawn = json(mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/wallet/withdraw"))
+        String withdrawalKey = "e2e-withdraw-" + bookingId;
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/wallet/withdraw"))
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"amount\":" + withdrawAmt + ",\"idempotencyKey\":\"e2e-withdraw-" + bookingId + "\"}"))
-                .andExpect(status().isOk())).path("data");
-        assertThat(withdrawn.get("status").asText()).isEqualTo("INITIATED");
-        assertThat(withdrawn.get("availableBalanceAfter").asDouble()).isLessThan(avail);
+                .content("{\"amount\":100,\"idempotencyKey\":\"" + withdrawalKey + "\"}"))
+                .andExpect(status().isServiceUnavailable());
+        assertThat(count("SELECT count(*) FROM worker_payout_batches WHERE idempotency_key = ?", withdrawalKey)).isZero();
+
+        JsonNode walletAfter = json(mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/wallet"))).andExpect(status().isOk())).path("data");
+        assertThat(walletAfter.get("availableBalance").asDouble()).isEqualTo(avail);
+        assertThat(walletAfter.get("payoutsEnabled").asBoolean()).isFalse();
 
         JsonNode txs = json(mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/wallet/transactions"))).andExpect(status().isOk())).path("data");
-        assertThat(txs.size()).isGreaterThanOrEqualTo(2);
+        assertThat(txs.size()).isGreaterThanOrEqualTo(1);
 
         mockMvc.perform(as(f.workerUser(), org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/v1/workers/preferences"))
                 .contentType(MediaType.APPLICATION_JSON)
