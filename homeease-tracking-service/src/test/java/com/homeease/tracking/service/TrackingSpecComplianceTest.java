@@ -267,4 +267,27 @@ class TrackingSpecComplianceTest {
         service.handleControlSignal("{\"bookingId\":\"" + bookingId + "\",\"action\":\"REASSIGNED\"}");
         assertNull(service.getLatestLocation(bookingId), "Reassignment control signal must evict previous worker L1 state");
     }
+
+    @Test
+    void geoSignalQueueDeduplicatesRepeatedWorkerBurstsWithoutDrops() {
+        long baseTs = System.currentTimeMillis() - 25_000L;
+        for (int round = 1; round <= 6; round++) {
+            for (int w = 0; w < 1000; w++) {
+                String bookingId = "BK-BURST-" + w;
+                String workerId = "W-BURST-" + w;
+                LocationPayload fix = LocationPayload.builder()
+                        .bookingId(bookingId)
+                        .lat(17.4400 + (w % 40) * 0.001 + round * 0.0001)
+                        .lng(78.3700 + (w / 40) * 0.001 + round * 0.0001)
+                        .accuracy(5.0)
+                        .speed(5.0)
+                        .clientSequence((long) round)
+                        .timestamp(baseTs + round * 3_000L)
+                        .build();
+                service.processLocationUpdate(bookingId, fix, workerId);
+            }
+        }
+        assertEquals(0L, service.getDroppedEventsCount(),
+                "Coalesced GEO queue must deduplicate worker keys so 1,000-worker bursts never overflow");
+    }
 }
