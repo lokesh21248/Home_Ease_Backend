@@ -1064,13 +1064,18 @@ public class LiveTrackingService {
             }
 
             long broadcastLatencyMs = System.currentTimeMillis() - broadcastStartMs;
+            // This measures broker enqueue latency, not end-device delivery/acknowledgement latency.
+            trackingMetrics.recordWebSocketPublish(broadcastLatencyMs);
             long e2eLatencyMs = System.currentTimeMillis() - receiptMs;
             logger.debug(
                     "[TRACKING_DIAG] stage=PERSIST_AND_BROADCAST bookingId={} seq={} persistMs={} broadcastMs={} e2eMs={}",
                     bookingId, seq, persistLatencyMs, broadcastLatencyMs, e2eLatencyMs);
         } catch (Exception e) {
+            trackingMetrics.recordWebSocketPublishFailure();
             logger.warn("[TRACKING_DIAG] stage=STOMP_BROADCAST_WARN bookingId={} seq={} error={}",
                     bookingId, seq, e.getMessage());
+        } finally {
+            trackingMetrics.recordWebSocketPublish(System.currentTimeMillis() - broadcastStartMs);
         }
     }
 
