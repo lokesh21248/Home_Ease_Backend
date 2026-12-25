@@ -21,6 +21,8 @@ public class TrackingMetrics {
     private final MeterRegistry registry;
     private final Timer ingestLatencyTimer;
     private final Timer redisPersistTimer;
+    private final Timer websocketPublishTimer;
+    private final Counter websocketPublishFailureCounter;
     private final Counter acceptedUpdatesCounter;
     private final Counter freshnessBreachCounter;
     private final Counter watchdogMissingUpdateCounter;
@@ -39,6 +41,12 @@ public class TrackingMetrics {
                     .register(registry);
             this.redisPersistTimer = Timer.builder("homeease.tracking.redis.persist.latency")
                     .description("Durable Redis GPS snapshot persistence latency")
+                    .register(registry);
+            this.websocketPublishTimer = Timer.builder("homeease.tracking.websocket.publish.latency")
+                    .description("Time spent enqueueing a tracking frame to local STOMP broker destinations")
+                    .register(registry);
+            this.websocketPublishFailureCounter = Counter.builder("homeease.tracking.websocket.publish.failures")
+                    .description("Tracking frame publish attempts that failed before broker enqueue completed")
                     .register(registry);
             this.acceptedUpdatesCounter = Counter.builder("homeease.tracking.updates.accepted")
                     .description("Total accepted live GPS updates")
@@ -68,6 +76,8 @@ public class TrackingMetrics {
         } else {
             this.ingestLatencyTimer = null;
             this.redisPersistTimer = null;
+            this.websocketPublishTimer = null;
+            this.websocketPublishFailureCounter = null;
             this.acceptedUpdatesCounter = null;
             this.freshnessBreachCounter = null;
             this.watchdogMissingUpdateCounter = null;
@@ -124,6 +134,18 @@ public class TrackingMetrics {
                 .tag("reason", reason != null ? reason : "unknown")
                 .register(registry)
                 .increment();
+    }
+
+    public void recordWebSocketPublish(long durationMs) {
+        if (websocketPublishTimer != null) {
+            websocketPublishTimer.record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    public void recordWebSocketPublishFailure() {
+        if (websocketPublishFailureCounter != null) {
+            websocketPublishFailureCounter.increment();
+        }
     }
 
     public void recordRedisFailure() {
