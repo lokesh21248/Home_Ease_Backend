@@ -97,6 +97,11 @@ public class LiveTrackingService {
             redis.call('SET', KEYS[2], ARGV[2], 'EX', 7200)
             redis.call('SET', KEYS[3], ARGV[2], 'EX', 120)
             redis.call('SET', KEYS[4], ARGV[3], 'EX', 7200)
+            -- Keep a bounded, booking-scoped audit trail separate from active_workers_geo.
+            -- The score is the server-validated client timestamp; member includes sequence to remain unique.
+            redis.call('ZADD', KEYS[5], tonumber(cjson.decode(ARGV[2]).timestamp), ARGV[3] .. ':' .. ARGV[2])
+            redis.call('ZREMRANGEBYRANK', KEYS[5], 0, -21)
+            redis.call('EXPIRE', KEYS[5], 7200)
             return 1
             """, Long.class);
 
@@ -305,7 +310,8 @@ public class LiveTrackingService {
             try {
                 if (reliabilityEnabled) {
                     Long result = redisTemplate.execute(FENCED_SAVE,
-                            List.of("tracking:assignment:" + bookingId, trackingKey, sharedLocationKey, seqKey),
+                            List.of("tracking:assignment:" + bookingId, trackingKey, sharedLocationKey, seqKey,
+                                    "tracking:history:" + bookingId),
                             assignmentJson, serializedJson, String.valueOf(seq));
                     if (Long.valueOf(-1).equals(result)) {
                         throw new TrackingAuthorizationUnavailableException("Assignment changed; retry authorization", null);
@@ -324,6 +330,18 @@ public class LiveTrackingService {
                 redisTemplate.opsForValue().set(trackingKey, serializedJson, TRACKING_TTL);
                 redisTemplate.opsForValue().set(sharedLocationKey, serializedJson, Duration.ofSeconds(120));
                 redisTemplate.opsForValue().set(seqKey, String.valueOf(seq), TRACKING_TTL);
+                // Best-effort bounded history; latest-location persistence remains authoritative.
+                try {
+                    String historyKey = "tracking:history:" + bookingId;
+                    redisTemplate.opsForZSet().add(historyKey,
+                            seq + ":" + serializedJson,
+                            payloadTimestampFromJson(serializedJson));
+                    redisTemplate.opsForZSet().removeRange(historyKey, 0, -21);
+                    redisTemplate.expire(historyKey, TRACKING_TTL);
+                } catch (Exception historyError) {
+                    logger.warn("[TRACKING_DIAG] stage=HISTORY_PERSIST_WARN bookingId={} seq={} error={}",
+                            bookingId, seq, historyError.getMessage());
+                }
                 if (cb != null) {
                     cb.onSuccess(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
                 }
@@ -356,6 +374,15 @@ public class LiveTrackingService {
         }
         throw new TrackingPersistenceUnavailableException(
                 "Unable to durably persist GPS location in Redis for booking " + bookingId, lastError);
+    }
+
+    private double payloadTimestampFromJson(String serializedJson) {
+        try {
+            JsonNode node = objectMapper.readTree(serializedJson);
+            return node.path("timestamp").asDouble(System.currentTimeMillis());
+        } catch (Exception ignored) {
+            return System.currentTimeMillis();
+        }
     }
 
     private void enqueueCoalescedGeoWrite(String bookingId, String effectiveWorkerId, LocationPayload payload) {

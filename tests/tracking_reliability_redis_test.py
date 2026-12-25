@@ -24,7 +24,7 @@ class RedisTrackingTest(unittest.TestCase):
         self.sock = socket.create_connection(("127.0.0.1", 6379), timeout=3)
         self.reader = self.sock.makefile("rb")
         ident = str(uuid.uuid4())
-        self.keys = [p + ident for p in ("test:assign:", "test:fix:", "test:shared:", "test:seq:", "test:session:")]
+        self.keys = [p + ident for p in ("test:assign:", "test:fix:", "test:shared:", "test:seq:", "test:session:", "test:history:")]
         self.assignment = json.dumps({"workerId": "w1", "trackingActive": True, "status": "ON_THE_WAY", "updatedAt": "v1"})
         self.command("SET", self.keys[0], self.assignment)
 
@@ -57,7 +57,7 @@ class RedisTrackingTest(unittest.TestCase):
         return json.dumps({"assignmentWorkerId": worker, "assignmentVersion": version, "timestamp": ts, "sequenceNumber": seq})
 
     def save(self, data, seq, assignment=None):
-        return self.command("EVAL", SAVE, 4, *self.keys[:4], assignment or self.assignment, data, seq)
+        return self.command("EVAL", SAVE, 5, *self.keys[:4], self.keys[5], assignment or self.assignment, data, seq)
 
     def test_atomic_save_retry_and_reject_duplicate_stale_revision(self):
         first = self.fix(1, 100)
@@ -65,12 +65,14 @@ class RedisTrackingTest(unittest.TestCase):
         self.assertEqual(self.command("GET", self.keys[1]), first)
         self.assertEqual(self.command("GET", self.keys[2]), first)
         self.assertEqual(self.command("GET", self.keys[3]), "1")
+        self.assertEqual(self.command("ZCARD", self.keys[5]), 1)
         self.assertEqual(self.save(first, 1), 1)  # timeout after successful commit
         self.assertEqual(self.save(self.fix(2, 100), 2), -2)
         self.assertEqual(self.save(self.fix(1, 200), 1), -2)
         self.assertEqual(self.command("GET", self.keys[1]), first)
         self.assertEqual(self.command("GET", self.keys[2]), first)
         self.assertEqual(self.command("GET", self.keys[3]), "1")
+        self.assertEqual(self.command("ZCARD", self.keys[5]), 1)
         self.assertGreater(self.command("TTL", self.keys[1]), 0)
         self.assertLessEqual(self.command("TTL", self.keys[2]), 120)
 
