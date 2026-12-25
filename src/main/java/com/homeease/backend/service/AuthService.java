@@ -240,7 +240,13 @@ public class AuthService {
             }
         }
 
-        // 2. Query DB to determine if worker already exists
+        return completeVerifiedPhone(phone);
+    }
+
+    /** Only call after a trusted OTP provider has consumed an approved challenge. */
+    @Transactional
+    public AuthTokenResponse completeVerifiedPhone(String verifiedPhone) {
+        String phone = otpPhone(verifiedPhone);
         Optional<User> existingUserOpt = findUserByPhoneFlexible(phone);
 
         if (existingUserOpt.isEmpty()) {
@@ -269,6 +275,7 @@ public class AuthService {
 
         // EXISTING USER (Already in DB):
         User user = existingUserOpt.get();
+        if (user.getRole() == UserRole.ADMIN) throw new SecurityException("Account cannot use mobile OTP.");
         String token = jwtService.generateToken(user);
 
         boolean isRegistered = user.getFullName() != null && !user.getFullName().trim().isEmpty();
@@ -310,53 +317,35 @@ public class AuthService {
      */
     @Transactional
     public User registerUser(RegisterUserRequest request, String authHeader) {
-        String phone = normalizePhone(request.getPhoneNumber());
-
-        // --- Security: prevent ADMIN role self-assignment ---
-        UserRole requestedRole = request.getRole() != null ? request.getRole() : UserRole.WORKER;
-        UserRole targetRole;
-        if (requestedRole == UserRole.ADMIN) {
-            logger.warn("SECURITY: Attempt to self-assign ADMIN role rejected for phone {}", phone);
-            targetRole = UserRole.CUSTOMER;
-        } else {
-            targetRole = requestedRole;
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            throw new SecurityException("Verified phone session required.");
         }
-
-        User user = null;
-
-        // 1. Resolve identity strictly from JWT (most trusted source)
-        if (authHeader != null && !authHeader.isBlank()) {
-            UUID extracted = jwtService.extractUserId(authHeader);
-            if (extracted != null) {
-                user = userRepository.findById(extracted).orElse(null);
-            }
+        var claims = jwtService.validateAndExtractClaims(authHeader);
+        UUID verifiedUserId = jwtService.extractUserId(authHeader);
+        if (claims == null || verifiedUserId == null || claims.get(JwtService.BOOKING_SCOPE_CLAIM) != null
+                || (request.getUserId() != null && !verifiedUserId.equals(request.getUserId()))) {
+            throw new SecurityException("Verified phone session required.");
         }
-
-        // 2. Fallback to phone number lookup (new user registration flow)
-        if (user == null && phone != null && !phone.isBlank()) {
-            user = findUserByPhoneFlexible(phone).orElse(null);
+        User user = userRepository.findById(verifiedUserId)
+                .orElseThrow(() -> new SecurityException("Verified phone session required."));
+        String verifiedPhone = normalizePhone(user.getPhoneNumber());
+        if (!verifiedPhone.matches("\\+91[6-9][0-9]{9}") || user.getRole() == UserRole.ADMIN
+                || (request.getPhoneNumber() != null && !request.getPhoneNumber().isBlank()
+                    && !verifiedPhone.equals(normalizePhone(request.getPhoneNumber())))) {
+            throw new SecurityException("Verified phone session required.");
         }
-
-        if (user == null) {
-            user = User.builder()
-                    .phoneNumber(phone)
-                    .fullName(request.getFullName().trim())
-                    .email(request.getEmail() != null ? request.getEmail().trim() : null)
-                    .role(targetRole)
-                    .build();
-        } else {
-            user.setFullName(request.getFullName().trim());
-            if (request.getEmail() != null && !request.getEmail().isBlank()) {
-                user.setEmail(request.getEmail().trim());
-            }
-            // Prevent ADMIN role demotion — only allow CUSTOMER <-> WORKER changes
-            if (user.getRole() != UserRole.ADMIN) {
-                user.setRole(targetRole);
-            }
-            if (phone != null && !phone.isBlank() && (user.getPhoneNumber() == null || user.getPhoneNumber().isBlank())) {
-                user.setPhoneNumber(phone);
-            }
+        UserRole targetRole = request.getRole() != null ? request.getRole() : UserRole.WORKER;
+        if (targetRole != UserRole.CUSTOMER && targetRole != UserRole.WORKER) {
+            throw new SecurityException("Invalid mobile account role.");
         }
+        if (user.getRole() == UserRole.WORKER && targetRole != UserRole.WORKER) {
+            throw new SecurityException("Existing worker role cannot be changed by registration.");
+        }
+        user.setFullName(request.getFullName().trim());
+        if (request.getEmail() != null && !request.getEmail().isBlank()) {
+            user.setEmail(request.getEmail().trim());
+        }
+        user.setRole(targetRole);
 
         user = userRepository.save(user);
 
