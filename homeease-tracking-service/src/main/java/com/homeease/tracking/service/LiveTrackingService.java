@@ -195,6 +195,7 @@ public class LiveTrackingService {
     private final ConcurrentMap<String, Object> bookingLocks = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, GeoWriteTask> pendingGeoWrites = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Long> lastPersistedGeoSeq = new ConcurrentHashMap<>();
+    private final Set<String> queuedGeoKeys = ConcurrentHashMap.newKeySet();
     private final BlockingQueue<String> geoSignalQueue = new ArrayBlockingQueue<>(5000);
     private final PriorityQueue<GeoRetryTask> geoRetryQueue = new PriorityQueue<>();
     private final AtomicLong droppedEventsCount = new AtomicLong(0L);
@@ -378,7 +379,8 @@ public class LiveTrackingService {
             return candidate.createdAtMs() >= existing.createdAtMs() ? candidate : existing;
         });
 
-        if (activeTask == candidate && !geoSignalQueue.offer(key)) {
+        if (activeTask == candidate && queuedGeoKeys.add(key) && !geoSignalQueue.offer(key)) {
+            queuedGeoKeys.remove(key);
             droppedEventsCount.incrementAndGet();
             logger.warn("[TRACKING_DIAG] stage=GEO_BACKPRESSURE bookingId={} note=latest_fix_coalesced", bookingId);
         }
@@ -391,6 +393,7 @@ public class LiveTrackingService {
 
                 String key = geoSignalQueue.poll(200, TimeUnit.MILLISECONDS);
                 if (key != null) {
+                    queuedGeoKeys.remove(key);
                     GeoWriteTask task = pendingGeoWrites.remove(key);
                     if (task != null && !persistGeoOnly(task)) {
                         scheduleGeoRetry(task, 1);
