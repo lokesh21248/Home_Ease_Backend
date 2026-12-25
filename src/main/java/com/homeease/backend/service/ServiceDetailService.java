@@ -283,21 +283,10 @@ public class ServiceDetailService {
                 .build();
 
         List<String> includedTasks = resolutionService.parseStringListJson(service.getIncludedTasksJson());
-        if (includedTasks.isEmpty() && !features.isEmpty()) {
-            includedTasks = features.stream()
-                    .filter(f -> Boolean.TRUE.equals(f.getIsIncluded()))
-                    .map(FeatureDto::getTitle)
-                    .filter(Objects::nonNull)
-                    .toList();
-        }
         List<String> excludedTasks = resolutionService.parseStringListJson(service.getExcludedTasksJson());
-        if (excludedTasks.isEmpty() && !features.isEmpty()) {
-            excludedTasks = features.stream()
-                    .filter(f -> !Boolean.TRUE.equals(f.getIsIncluded()))
-                    .map(FeatureDto::getTitle)
-                    .filter(Objects::nonNull)
-                    .toList();
-        }
+        String resolvedBannerImage = (service.getBannerImage() != null && !service.getBannerImage().isBlank())
+                ? service.getBannerImage().trim()
+                : service.getImageUrl();
         List<String> eligibleSkills = resolutionService.parseStringListJson(service.getEligibleSkillsJson());
         List<String> availablePincodes = serviceAvailablePincodeRepository != null
                 ? serviceAvailablePincodeRepository.findByService_ServiceIdAndIsActiveTrueOrderByPincodeAsc(serviceId)
@@ -321,8 +310,8 @@ public class ServiceDetailService {
                 .shortDescription(service.getSubtitle())
                 .description(service.getDescription())
                 .imageUrl(service.getImageUrl())
-                .bannerImage(service.getBannerImage() != null ? service.getBannerImage() : service.getImageUrl())
-                .bannerImageUrl(service.getBannerImage() != null ? service.getBannerImage() : service.getImageUrl())
+                .bannerImage(resolvedBannerImage)
+                .bannerImageUrl(resolvedBannerImage)
                 .rating(service.getRating() != null ? service.getRating() : new BigDecimal("4.8"))
                 .totalReviews(service.getTotalReviews() != null ? service.getTotalReviews() : 0)
                 .basePrice(effectiveBasePrice)
