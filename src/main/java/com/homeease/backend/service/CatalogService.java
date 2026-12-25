@@ -1559,7 +1559,9 @@ public class CatalogService {
                 .shortDescription(service.getSubtitle())
                 .description(service.getDescription())
                 .imageUrl(service.getImageUrl())
-                .bannerImageUrl(service.getBannerImage() != null ? service.getBannerImage() : service.getImageUrl())
+                .bannerImageUrl((service.getBannerImage() != null && !service.getBannerImage().isBlank())
+                        ? service.getBannerImage().trim()
+                        : service.getImageUrl())
                 .basePrice(basePrice)
                 .startingPrice(service.getStartingPrice() != null ? service.getStartingPrice() : basePrice)
                 .mrp(service.getMrp())
@@ -1650,11 +1652,6 @@ public class CatalogService {
 
         List<String> included = resolutionService.parseStringListJson(service.getIncludedTasksJson());
         List<String> excluded = resolutionService.parseStringListJson(service.getExcludedTasksJson());
-        if (included.isEmpty() && excluded.isEmpty() && featureRepository != null) {
-            List<ServiceFeature> feats = featureRepository.findByService_ServiceIdOrderByDisplayOrderAsc(service.getServiceId());
-            included = feats.stream().filter(f -> Boolean.TRUE.equals(f.getIsIncluded())).map(ServiceFeature::getTitle).toList();
-            excluded = feats.stream().filter(f -> !Boolean.TRUE.equals(f.getIsIncluded())).map(ServiceFeature::getTitle).toList();
-        }
 
         PayoutSplit split = resolvePayoutAndCommission(basePrice, service.getWorkerPayout());
         List<String> bookingTypes = resolutionService.parseBookingTypes(service.getBookingTypes());
