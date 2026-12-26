@@ -866,21 +866,9 @@ public class WorkerAvailabilityService {
                 })
                 .toList();
 
-        String cleanPin = pincode != null ? pincode.replaceAll("\\D", "") : "";
-        if (cleanPin.length() != 6) {
-            return raw;
-        }
-        return raw.stream()
-                .filter(w -> {
-                    if (w.getWorkingPincodes() == null || w.getWorkingPincodes().isBlank()) {
-                        return true;
-                    }
-                    return Arrays.stream(w.getWorkingPincodes().split("[,;|\\s]+"))
-                            .map(s -> s.replaceAll("\\D", ""))
-                            .filter(s -> !s.isBlank())
-                            .anyMatch(cleanPin::equals);
-                })
-                .toList();
+        // Worker-side pincodes are optional preferences; do not exclude otherwise eligible
+        // nearby partners from scheduled slot availability based on configured workingPincodes.
+        return raw;
     }
 
     private LocalTime parseTime(String str, LocalTime defaultTime) {

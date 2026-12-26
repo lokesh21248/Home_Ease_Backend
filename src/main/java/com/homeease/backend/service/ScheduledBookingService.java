@@ -465,31 +465,51 @@ public class ScheduledBookingService {
             if (!availabilityService.isWorkerAvailableForWindow(w.getWorkerId(), start, end)) {
                 continue;
             }
-            if (w.getWorkingPincodes() != null && !w.getWorkingPincodes().isBlank()) {
-                if (cleanPin.length() == 6) {
-                    List<String> pins = Arrays.stream(w.getWorkingPincodes().split("[,;|\\s]+"))
-                            .map(s -> s.replaceAll("\\D", ""))
-                            .filter(s -> !s.isBlank())
-                            .toList();
-                    if (pins.contains(cleanPin)) {
-                        exactPincodeMatches.add(w);
-                    }
-                }
-            } else if (userLat != null && userLng != null && w.getCurrentLat() != null && w.getCurrentLng() != null) {
+            boolean hasCoords = userLat != null && userLng != null
+                    && w.getCurrentLat() != null && w.getCurrentLng() != null;
+            boolean exactPin = false;
+            if (cleanPin.length() == 6 && w.getWorkingPincodes() != null && !w.getWorkingPincodes().isBlank()) {
+                List<String> pins = Arrays.stream(w.getWorkingPincodes().split("[,;|\\s]+"))
+                        .map(s -> s.replaceAll("\\D", ""))
+                        .filter(s -> !s.isBlank())
+                        .toList();
+                exactPin = pins.contains(cleanPin);
+            }
+            if (hasCoords) {
                 double dist = BookingAssignmentService.calculateHaversineDistance(
                         userLat, userLng, w.getCurrentLat(), w.getCurrentLng());
                 if (dist <= 20_000.0) {
-                    unconstrainedNearbyMatches.add(w);
+                    if (exactPin) {
+                        exactPincodeMatches.add(w);
+                    } else {
+                        unconstrainedNearbyMatches.add(w);
+                    }
                 }
+            } else if (exactPin) {
+                exactPincodeMatches.add(w);
             } else {
                 unconstrainedNearbyMatches.add(w);
             }
         }
 
-        if (!exactPincodeMatches.isEmpty()) {
-            return exactPincodeMatches.get(0);
+        List<Worker> combined = new ArrayList<>();
+        combined.addAll(exactPincodeMatches);
+        combined.addAll(unconstrainedNearbyMatches);
+        if (combined.isEmpty()) {
+            return null;
         }
-        return unconstrainedNearbyMatches.isEmpty() ? null : unconstrainedNearbyMatches.get(0);
+        if (userLat != null && userLng != null) {
+            combined.sort((a, b) -> {
+                double distA = (a.getCurrentLat() != null && a.getCurrentLng() != null)
+                        ? BookingAssignmentService.calculateHaversineDistance(userLat, userLng, a.getCurrentLat(), a.getCurrentLng())
+                        : Double.MAX_VALUE;
+                double distB = (b.getCurrentLat() != null && b.getCurrentLng() != null)
+                        ? BookingAssignmentService.calculateHaversineDistance(userLat, userLng, b.getCurrentLat(), b.getCurrentLng())
+                        : Double.MAX_VALUE;
+                return Double.compare(distA, distB);
+            });
+        }
+        return combined.get(0);
     }
 
     private boolean isWorkerEligibilityAllowed(UUID workerId, UUID serviceId, ServiceEntity service) {

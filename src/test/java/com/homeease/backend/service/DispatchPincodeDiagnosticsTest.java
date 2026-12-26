@@ -129,7 +129,9 @@ class DispatchPincodeDiagnosticsTest {
         ArgumentCaptor<DispatchAuditLog> auditCaptor = ArgumentCaptor.forClass(DispatchAuditLog.class);
         verify(auditLogRepository).save(auditCaptor.capture());
         DispatchAuditLog savedAudit = auditCaptor.getValue();
-        assertThat(savedAudit.getEligibleWorkersCount()).isEqualTo(1);
+        assertThat(savedAudit.getEligibleWorkersCount())
+                .as("both nearby eligible workers (same and cross-pincode within radius) are eligible")
+                .isEqualTo(2);
         assertThat(savedAudit.getSelectedWorkerId()).isEqualTo(localWorker.getWorkerId());
         assertThat(savedAudit.getAssignmentStatus()).isEqualTo("SEARCHING");
     }

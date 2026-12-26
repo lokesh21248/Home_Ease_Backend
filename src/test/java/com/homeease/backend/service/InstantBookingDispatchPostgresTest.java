@@ -1092,9 +1092,9 @@ class InstantBookingDispatchPostgresTest {
                     .worker(sameVertical).subService(otherSubService).build());
             assertThat(reason(sameVertical)).as("qualifies through the service vertical").isNull();
 
-            // pincode: works only in another pincode
+            // cross-pincode: worker physically at Hitec City with another preferred pincode is eligible
             Worker elsewhere = newOnlineWorker("works in Secunderabad", HITEC_CITY_LAT, HITEC_CITY_LNG, "500003");
-            assertThat(reason(elsewhere)).isEqualTo("PINCODE_NOT_SERVICED");
+            assertThat(reason(elsewhere)).as("cross-pincode worker nearby is eligible").isNull();
 
             // busy: already has an accepted job in progress
             Worker busy = newOnlineWorker("busy", HITEC_CITY_LAT, HITEC_CITY_LNG, MADHAPUR_PINCODE);

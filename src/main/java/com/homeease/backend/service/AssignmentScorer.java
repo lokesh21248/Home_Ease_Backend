@@ -130,18 +130,8 @@ public class AssignmentScorer {
             return "GENDER_PREFERENCE_MISMATCH";
         }
 
-        if (booking.getServicePincode() != null && !booking.getServicePincode().isBlank()
-                && worker.getWorkingPincodes() != null && !worker.getWorkingPincodes().isBlank()) {
-            String cleanPin = booking.getServicePincode().replaceAll("\\D", "");
-            if (cleanPin.length() == 6) {
-                boolean pinAllowed = Arrays.stream(worker.getWorkingPincodes().split("[,;|\\s]+"))
-                        .map(s -> s.replaceAll("\\D", ""))
-                        .anyMatch(cleanPin::equals);
-                if (!pinAllowed) {
-                    return "PINCODE_NOT_SERVICED";
-                }
-            }
-        }
+        // Working pincodes are optional preferences only; cross-pincode eligibility is
+        // governed by distance, skills, gender preference, and active-job conflict checks.
 
         // 6. Active job conflict filter (for instant: any active stage; for slot:
         // overlapping scheduled time)
