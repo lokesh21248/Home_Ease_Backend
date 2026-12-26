@@ -269,6 +269,11 @@ public class WorkerService {
                 } catch (Exception e) {
                     logger.warn("[WorkerService] Failed to register presence for worker {} on ONLINE toggle: {}",
                             worker.getWorkerId(), e.getClass().getSimpleName());
+                    if (presenceService.isEnforced()) {
+                        throw new com.homeease.backend.exception.TrackingApiException(
+                                com.homeease.backend.exception.TrackingApiException.Code.TRACKING_PERSISTENCE_UNAVAILABLE,
+                                "Unable to sync your live availability with dispatch right now. Please try going online again.");
+                    }
                 }
             } else {
                 logger.warn("[WorkerService] Worker {} is ONLINE but sent no fresh GPS fix. It becomes discoverable on its first valid location ping.",
@@ -376,14 +381,20 @@ public class WorkerService {
 
         Map<String, Object> presence = new LinkedHashMap<>();
         boolean heartbeatAlive = false;
+        boolean presenceChecked = false;
         try {
             heartbeatAlive = presenceService.isAlive(worker.getWorkerId());
+            presenceChecked = true;
             presence.put("checked", true);
             presence.put("alive", heartbeatAlive);
             Long ttl = presenceService.heartbeatRemainingSeconds(worker.getWorkerId());
             if (ttl != null) presence.put("ttlSeconds", ttl);
+            if (online && !heartbeatAlive) {
+                presence.put("reasonCode", "REDIS_PRESENCE_MISSING");
+            }
         } catch (Exception redisUnavailable) {
             presence.put("checked", false);
+            presence.put("reasonCode", "REDIS_PRESENCE_UNAVAILABLE");
             logger.warn("Presence check unavailable for worker {}: {}", worker.getWorkerId(), redisUnavailable.getClass().getSimpleName());
         }
 
@@ -394,10 +405,10 @@ public class WorkerService {
             state = eligibility.eligible() ? "OFFLINE" : "INELIGIBLE";
         } else if (!eligibility.eligible()) {
             state = "INELIGIBLE";
-        } else if (!presenceService.isEnforced() || heartbeatAlive) {
-            state = "ONLINE_READY";
+        } else if (presenceService.isEnforced()) {
+            state = (presenceChecked && heartbeatAlive) ? "ONLINE_READY" : "ONLINE_NOT_READY";
         } else {
-            state = "ONLINE_NOT_READY";
+            state = "ONLINE_READY";
         }
         out.put("state", state);
         out.put("online", online);
