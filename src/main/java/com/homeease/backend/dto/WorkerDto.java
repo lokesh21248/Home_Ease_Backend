@@ -406,6 +406,7 @@ public class WorkerDto {
         private Boolean requireStartPin;
         private java.time.Instant scheduledAt;
         private java.time.Instant scheduledEndAt;
+        private java.time.Instant expiresAt;
         private Integer estimatedArrivalMinutes;
         private java.time.Instant createdAt;
     }
