@@ -230,12 +230,14 @@ public class BookingController {
 
         boolean serviceable = true;
         String failureMsg = null;
+        String reasonCode = null;
         String cleanPin = request.getPincode() != null ? request.getPincode().replaceAll("\\D", "") : "";
         if (serviceAreaService != null && cleanPin.length() == 6) {
             try {
                 serviceAreaService.assertServiceable(cleanPin);
             } catch (Exception ex) {
                 serviceable = false;
+                reasonCode = "PINCODE_UNSERVICEABLE";
                 failureMsg = ex.getMessage();
             }
         }
@@ -294,6 +296,7 @@ public class BookingController {
                         ? matched.getAvailableWorkersCount() : 0;
                 workerAvailable = availableWorkersCount > 0;
                 if (!Boolean.TRUE.equals(slotAvailable) && failureMsg == null) {
+                    reasonCode = availableWorkersCount == 0 ? "NO_ELIGIBLE_WORKERS_FOR_SLOT" : "SLOT_UNAVAILABLE";
                     failureMsg = matched != null && matched.getReason() != null
                             ? matched.getReason()
                             : "Selected time slot is no longer available for " + resolvedDur + " minutes.";
@@ -306,20 +309,31 @@ public class BookingController {
                         .orElse(0);
                 slotAvailable = availableWorkersCount > 0;
                 workerAvailable = availableWorkersCount > 0;
+                if (!Boolean.TRUE.equals(slotAvailable) && failureMsg == null) {
+                    reasonCode = "NO_ELIGIBLE_WORKERS_FOR_SLOT";
+                    failureMsg = "No verified partners are available for any slot on the selected date.";
+                }
             }
         } else if (serviceable && !isScheduled && request.getUserLat() != null && request.getUserLng() != null) {
-            List<NearbyWorkerDto> nearby = assignmentService.findNearbyAvailableWorkers(
-                    request.getServiceId(), request.getSubServiceId(), request.getUserLat(), request.getUserLng(), null);
-            availableWorkersCount = nearby != null ? nearby.size() : 0;
-            workerAvailable = availableWorkersCount > 0;
+            BookingAssignmentService.InstantAvailabilityResult availability = assignmentService.evaluateInstantAvailability(
+                    request.getServiceId(),
+                    request.getSubServiceId(),
+                    request.getUserLat(),
+                    request.getUserLng(),
+                    cleanPin.length() == 6 ? cleanPin : null,
+                    resolvedDur);
+            availableWorkersCount = availability.availableWorkersCount();
+            workerAvailable = availability.available();
             if (!workerAvailable && failureMsg == null) {
-                failureMsg = "No verified partners are currently free for " + resolvedDur + " minutes nearby.";
+                reasonCode = availability.reasonCode();
+                failureMsg = availability.message();
             }
         }
 
         boolean valid = serviceable && !priceChanged && workerAvailable && (!isScheduled || Boolean.TRUE.equals(slotAvailable));
         return ResponseEntity.ok(ValidateBookingResponse.builder()
                 .valid(valid)
+                .reasonCode(valid ? null : reasonCode)
                 .message(failureMsg != null ? failureMsg : (priceChanged ? "Service pricing was updated. Review updated price." : "OK"))
                 .pricingVersion(svc.getPricingVersion() != null ? svc.getPricingVersion() : 1)
                 .priceChanged(priceChanged)

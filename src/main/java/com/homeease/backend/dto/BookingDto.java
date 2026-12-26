@@ -447,6 +447,7 @@ public class BookingDto {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class ValidateBookingResponse {
         private boolean valid;
+        private String reasonCode;
         private String message;
         private Integer pricingVersion;
         private boolean priceChanged;
