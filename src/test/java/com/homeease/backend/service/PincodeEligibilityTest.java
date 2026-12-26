@@ -63,12 +63,12 @@ class PincodeEligibilityTest {
     }
 
     @Test
-    void worker_not_serving_the_booking_pincode_is_excluded_even_when_alive() {
-        Worker w = worker("560001,560002");
+    void worker_with_different_working_pincode_is_eligible_when_alive_and_within_distance_rules() {
+        Worker w = worker("500072"); // Kukatpally worker serving KPHB booking 500085
         when(presence.isDispatchable(w)).thenReturn(true);
         Map<String, String> reasons = new LinkedHashMap<>();
-        assertThat(svc.isCandidateEligible(w, null, null, "110001", reasons)).isFalse();
-        assertThat(reasons).containsEntry(w.getWorkerId().toString(), "PINCODE_NOT_SERVICED");
+        assertThat(svc.isCandidateEligible(w, null, null, "500085", reasons)).isTrue();
+        assertThat(reasons).doesNotContainValue("PINCODE_NOT_SERVICED");
     }
 
     @Test
