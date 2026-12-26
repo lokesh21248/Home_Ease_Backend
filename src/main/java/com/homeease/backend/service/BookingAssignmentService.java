@@ -687,7 +687,7 @@ public class BookingAssignmentService {
             // worker's app may call GET /workers/me/requests the instant the push arrives,
             // and a rolled-back offer
             // must never have been announced.
-            queueWorkerJobAlert(worker, booking);
+            queueWorkerJobAlert(worker, booking, expiresAt);
         }
 
         logger.info("Dispatched booking {} to {} candidate workers (batch {})",
@@ -833,6 +833,7 @@ public class BookingAssignmentService {
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
 
         Worker worker = workerRepository.findByUser_UserId(workerUserId)
+                .or(() -> workerRepository.findById(workerUserId))
                 .orElseThrow(() -> new ResourceNotFoundException("Worker profile not found: " + workerUserId));
 
         assignmentRepository.findByBooking_BookingIdAndWorker_WorkerId(bookingId, worker.getWorkerId())
@@ -1633,14 +1634,18 @@ public class BookingAssignmentService {
                 .findByWorker_WorkerIdAndStatus(worker.getWorkerId(), AssignmentStatus.PENDING);
 
         List<WorkerBookingRequestResponse> requests = new ArrayList<>();
+        Set<UUID> seenBookingIds = new HashSet<>();
         Instant now = Instant.now();
 
         for (BookingAssignment assignment : pending) {
-            if (assignment.getExpiresAt().isBefore(now)) {
+            if (assignment.getExpiresAt() != null && assignment.getExpiresAt().isBefore(now)) {
                 continue;
             }
 
             Booking booking = assignment.getBooking();
+            if (booking != null && booking.getBookingId() != null && !seenBookingIds.add(booking.getBookingId())) {
+                continue;
+            }
             if (booking != null && (booking.getStatus() == BookingStage.SEARCHING ||
                     booking.getStatus() == BookingStage.REQUESTED ||
                     booking.getStatus() == BookingStage.PENDING)) {
@@ -1688,6 +1693,7 @@ public class BookingAssignmentService {
                         .requireStartPin(svc != null ? svc.getRequireStartPin() : null)
                         .scheduledAt(booking.getScheduledAt())
                         .scheduledEndAt(booking.getScheduledEndAt())
+                        .expiresAt(assignment.getExpiresAt())
                         .estimatedArrivalMinutes(booking.getEstimatedArrivalMinutes())
                         .createdAt(booking.getCreatedAt())
                         .build());
@@ -1712,6 +1718,10 @@ public class BookingAssignmentService {
      * transaction has committed.
      */
     private void queueWorkerJobAlert(Worker worker, Booking booking) {
+        queueWorkerJobAlert(worker, booking, null);
+    }
+
+    private void queueWorkerJobAlert(Worker worker, Booking booking, Instant expiresAt) {
         String serviceName = booking.getService() != null ? booking.getService().getName() : "Home Service";
         String customerName = booking.getRecipientName() != null && !booking.getRecipientName().isBlank()
                 ? booking.getRecipientName()
@@ -1765,6 +1775,9 @@ public class BookingAssignmentService {
         payload.put("userLat", booking.getUserLat());
         payload.put("userLng", booking.getUserLng());
         payload.put("status", booking.getStatus() != null ? booking.getStatus().name() : "SEARCHING");
+        if (expiresAt != null) {
+            payload.put("expiresAt", expiresAt.toString());
+        }
         payload.put("createdAt",
                 booking.getCreatedAt() != null ? booking.getCreatedAt().toString() : Instant.now().toString());
 
@@ -1783,7 +1796,7 @@ public class BookingAssignmentService {
         try {
             messagingTemplate.convertAndSend("/topic/worker/" + alert.workerId() + "/requests", alert.payload());
             messagingTemplate.convertAndSend("/topic/worker/" + alert.workerId() + "/stream", alert.payload());
-            if (alert.workerUserId() != null) {
+            if (alert.workerUserId() != null && !alert.workerUserId().equals(alert.workerId())) {
                 messagingTemplate.convertAndSend("/topic/worker/" + alert.workerUserId() + "/requests",
                         alert.payload());
                 messagingTemplate.convertAndSend("/topic/worker/" + alert.workerUserId() + "/stream", alert.payload());
