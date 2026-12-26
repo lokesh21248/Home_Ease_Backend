@@ -454,11 +454,13 @@ public class BookingAssignmentService {
     public void dispatchInstantBooking(Booking booking, UUID targetSubServiceId) {
         if (booking == null)
             return;
+        String corrId = UUID.randomUUID().toString();
         UUID serviceId = booking.getService() != null ? booking.getService().getServiceId() : null;
         String servicePincode = booking.getServicePincode();
 
-        logger.info("[WORKER_SEARCH_STARTED] bookingId={}, pincode={}, serviceId={}, subServiceId={}",
-                booking.getBookingId(), servicePincode, serviceId, targetSubServiceId);
+        logger.info("[WORKER_SEARCH_STARTED] corrId={}, bookingId={}, pincode={}, serviceId={}, subServiceId={}, customerLat={}, customerLng={}",
+                corrId, booking.getBookingId(), servicePincode, serviceId, targetSubServiceId,
+                booking.getUserLat(), booking.getUserLng());
 
         List<Worker> eligibleCandidates = new ArrayList<>();
         Map<String, String> rejectionReasons = new LinkedHashMap<>();
@@ -492,8 +494,8 @@ public class BookingAssignmentService {
                     booking, serviceId, targetSubServiceId, servicePincode, alreadyOffered, false,
                     eligibleCandidates, fallbackReasons);
             if (!eligibleCandidates.isEmpty()) {
-                logger.info("[ONLINE_OVERRIDE_HOURS] bookingId={} matched {} explicitly-online workers outside schedule hours",
-                        booking.getBookingId(), eligibleCandidates.size());
+                logger.info("[ONLINE_OVERRIDE_HOURS] corrId={}, bookingId={} matched {} explicitly-online workers outside schedule hours",
+                        corrId, booking.getBookingId(), eligibleCandidates.size());
             }
         }
 
@@ -505,11 +507,12 @@ public class BookingAssignmentService {
             return clash;
         });
 
-        logger.info("PARTNER_MATCHING: bookingId={}, pincode={}, eligiblePartnerCount={}",
-                booking.getBookingId(), servicePincode, eligibleCandidates.size());
+        logger.info("PARTNER_MATCHING: corrId={}, bookingId={}, pincode={}, eligiblePartnerCount={}",
+                corrId, booking.getBookingId(), servicePincode, eligibleCandidates.size());
 
         for (Worker worker : eligibleCandidates) {
-            logger.info("[WORKER_SELECTED] bookingId={}, workerId={}", booking.getBookingId(), worker.getWorkerId());
+            logger.info("[WORKER_SELECTED] corrId={}, bookingId={}, workerId={}, isOnline={}, isVerified={}",
+                    corrId, booking.getBookingId(), worker.getWorkerId(), worker.getIsOnline(), worker.getIsVerified());
         }
 
         // Nobody NEW to ask, but an earlier offer is still alive (a retry of a booking
@@ -521,8 +524,8 @@ public class BookingAssignmentService {
         // offer sweeper moves the booking on when those offers expire.
         if (eligibleCandidates.isEmpty() && hasLiveOffer(booking.getBookingId())) {
             logger.info(
-                    "[DISPATCH_SKIPPED] bookingId={} reason=LIVE_OFFER_OUTSTANDING nobody new to offer, keeping SEARCHING",
-                    booking.getBookingId());
+                    "[DISPATCH_SKIPPED] corrId={}, bookingId={} reason=LIVE_OFFER_OUTSTANDING nobody new to offer, keeping SEARCHING",
+                    corrId, booking.getBookingId());
             if (booking.getStatus() != BookingStage.SEARCHING) {
                 booking.setStatus(BookingStage.SEARCHING);
                 bookingRepository.save(booking);
@@ -530,25 +533,11 @@ public class BookingAssignmentService {
             return;
         }
 
-        // If still empty, inspect any pincode-configured workers (including
+        // If still empty, inspect any pincode-configured or service-linked workers (including
         // offline/unverified) so audit logs explain why none matched
-        if (eligibleCandidates.isEmpty() && servicePincode != null && !servicePincode.isBlank()) {
-            String cleanPin = servicePincode.replaceAll("\\D", "");
-            if (cleanPin.length() == 6) {
-                try {
-                    List<Worker> pinConfigured = workerRepository.findByWorkingPincodesContaining(cleanPin);
-                    if (pinConfigured != null) {
-                        for (Worker w : pinConfigured) {
-                            if (w != null && w.getWorkerId() != null && !alreadyOffered.contains(w.getWorkerId())
-                                    && !rejectionReasons.containsKey(w.getWorkerId().toString())
-                                    && matchesWorkingPincode(w, cleanPin)) {
-                                isCandidateEligible(w, serviceId, targetSubServiceId, cleanPin, rejectionReasons);
-                            }
-                        }
-                    }
-                } catch (Exception ignored) {
-                }
-            }
+        if (eligibleCandidates.isEmpty()) {
+            inspectUnmatchedWorkersForDiagnostics(serviceId, targetSubServiceId, servicePincode, alreadyOffered,
+                    rejectionReasons);
         }
 
         // Record Dispatch Audit Log
@@ -565,45 +554,195 @@ public class BookingAssignmentService {
                 eligibleCandidates.isEmpty() ? "WORKER_NOT_FOUND" : "SEARCHING");
 
         if (eligibleCandidates.isEmpty()) {
-            String primaryReason = "NO_WORKER_IN_PINCODE";
-            if (rejectionReasons.containsValue("WORKER_BUSY"))
-                primaryReason = "WORKER_ALREADY_BUSY";
-            else if (rejectionReasons.containsValue("WORKER_ON_LEAVE"))
-                primaryReason = "WORKER_ON_LEAVE";
-            else if (rejectionReasons.containsValue("OUTSIDE_WORKING_HOURS"))
-                primaryReason = "OUTSIDE_WORKING_HOURS";
-            else if (rejectionReasons.containsValue("WORKER_OFFLINE"))
-                primaryReason = "WORKER_OFFLINE";
-            else if (rejectionReasons.containsValue("WORKER_NOT_APPROVED"))
-                primaryReason = "WORKER_NOT_APPROVED";
-            else if (rejectionReasons.containsValue("WORKER_NOT_AVAILABLE"))
-                primaryReason = "WORKER_NOT_AVAILABLE";
-            else if (rejectionReasons.containsValue("HEARTBEAT_EXPIRED"))
-                primaryReason = "WORKER_HEARTBEAT_EXPIRED";
-            else if (rejectionReasons.containsValue("LOCATION_MISSING"))
-                primaryReason = "LOCATION_MISSING";
-            else if (rejectionReasons.containsValue("LOCATION_STALE"))
-                primaryReason = "LOCATION_STALE";
-            else if (rejectionReasons.containsValue("SERVICE_NOT_SUPPORTED"))
-                primaryReason = "SERVICE_NOT_SUPPORTED";
-            else if (rejectionReasons.containsValue("PINCODE_NOT_SERVICED"))
-                primaryReason = "PINCODE_NOT_SERVICED";
-            else if (rejectionReasons.containsValue("OUTSIDE_RADIUS"))
-                primaryReason = "OUTSIDE_ALLOWED_DISTANCE";
+            String primaryReason = resolvePrimaryRejectionReason(rejectionReasons);
 
-            logger.warn("[WORKER_ELIGIBILITY] bookingId={}, eligible=false, reason={}",
-                    booking.getBookingId(), primaryReason);
-            logger.warn("No eligible workers found in any radius tier for booking {} (reason: {})",
-                    booking.getBookingId(), primaryReason);
+            logger.warn("[WORKER_ELIGIBILITY] corrId={}, bookingId={}, eligible=false, reason={}, excludedCount={}, rejectionDetails={}",
+                    corrId, booking.getBookingId(), primaryReason, rejectionReasons.size(), rejectionReasons);
+            logger.warn("No eligible workers found in any radius tier for booking {} (corrId={}, reason: {})",
+                    booking.getBookingId(), corrId, primaryReason);
             booking.setStatus(BookingStage.WORKER_NOT_FOUND);
             bookingRepository.save(booking);
 
-            notifyCustomerWorkerNotFound(booking);
+            notifyCustomerWorkerNotFound(booking, primaryReason);
             return;
         }
 
         // Dispatch to first batch of size dispatchBatchSize
         dispatchToBatch(booking, eligibleCandidates, 1);
+    }
+
+    public record InstantAvailabilityResult(
+            boolean available,
+            int availableWorkersCount,
+            String reasonCode,
+            String message,
+            double searchedRadiusMeters,
+            Map<String, String> rejectionReasons) {
+    }
+
+    public static String resolvePrimaryRejectionReason(Map<String, String> rejectionReasons) {
+        if (rejectionReasons == null || rejectionReasons.isEmpty()) {
+            return "NO_WORKER_IN_PINCODE";
+        }
+        if (rejectionReasons.containsValue("WORKER_BUSY"))
+            return "WORKER_ALREADY_BUSY";
+        if (rejectionReasons.containsValue("WORKER_ON_LEAVE"))
+            return "WORKER_ON_LEAVE";
+        if (rejectionReasons.containsValue("OUTSIDE_WORKING_HOURS"))
+            return "OUTSIDE_WORKING_HOURS";
+        if (rejectionReasons.containsValue("WORKER_OFFLINE"))
+            return "WORKER_OFFLINE";
+        if (rejectionReasons.containsValue("WORKER_NOT_APPROVED"))
+            return "WORKER_NOT_APPROVED";
+        if (rejectionReasons.values().stream().anyMatch(v -> v != null && v.startsWith("SERVICE_APPROVAL_")))
+            return "SERVICE_APPROVAL_REQUIRED";
+        if (rejectionReasons.containsValue("WORKER_NOT_AVAILABLE"))
+            return "WORKER_NOT_AVAILABLE";
+        if (rejectionReasons.containsValue("HEARTBEAT_EXPIRED"))
+            return "WORKER_HEARTBEAT_EXPIRED";
+        if (rejectionReasons.containsValue("LOCATION_MISSING"))
+            return "LOCATION_MISSING";
+        if (rejectionReasons.containsValue("LOCATION_STALE"))
+            return "LOCATION_STALE";
+        if (rejectionReasons.containsValue("SERVICE_NOT_SUPPORTED"))
+            return "SERVICE_NOT_SUPPORTED";
+        if (rejectionReasons.containsValue("GENDER_PREFERENCE_MISMATCH"))
+            return "GENDER_PREFERENCE_MISMATCH";
+        if (rejectionReasons.containsValue("PINCODE_NOT_SERVICED"))
+            return "PINCODE_NOT_SERVICED";
+        if (rejectionReasons.containsValue("OUTSIDE_RADIUS"))
+            return "OUTSIDE_ALLOWED_DISTANCE";
+        return "NO_WORKER_IN_PINCODE";
+    }
+
+    public static String describeRejectionReason(String reasonCode, int durationMinutes, String pincode) {
+        String pinLabel = (pincode != null && !pincode.isBlank()) ? " in pincode " + pincode : " nearby";
+        if (reasonCode == null) {
+            return "No verified partners are currently available" + pinLabel + " for " + durationMinutes + " minutes.";
+        }
+        return switch (reasonCode) {
+            case "WORKER_ALREADY_BUSY" ->
+                    "All verified partners" + pinLabel + " are currently busy on active jobs. Try a later slot or try again shortly.";
+            case "WORKER_OFFLINE" ->
+                    "Verified partners" + pinLabel + " are currently offline. You can schedule a later time slot instead.";
+            case "WORKER_NOT_APPROVED" ->
+                    "No KYC-verified partners are available" + pinLabel + " yet. Please try scheduling for later.";
+            case "SERVICE_APPROVAL_REQUIRED" ->
+                    "No approved partners are assigned to this service" + pinLabel + " yet.";
+            case "WORKER_ON_LEAVE" ->
+                    "Assigned partners" + pinLabel + " are on leave today. Please select another date.";
+            case "OUTSIDE_WORKING_HOURS" ->
+                    "Partners" + pinLabel + " are currently outside working hours. Please schedule a time slot.";
+            case "WORKER_HEARTBEAT_EXPIRED" ->
+                    "Nearby partners" + pinLabel + " appear unreachable right now (connection timed out). Please retry in a moment or schedule a slot.";
+            case "LOCATION_MISSING", "LOCATION_STALE" ->
+                    "Nearby partners" + pinLabel + " do not have an active GPS location right now. Please try scheduling for later.";
+            case "SERVICE_NOT_SUPPORTED" ->
+                    "No online partners" + pinLabel + " currently offer this service for " + durationMinutes + " minutes.";
+            case "GENDER_PREFERENCE_MISMATCH" ->
+                    "No matching partners for this service's preference are currently available" + pinLabel + ".";
+            case "PINCODE_NOT_SERVICED" ->
+                    "No online partners currently serve" + pinLabel + ". Try scheduling or choosing another address.";
+            case "OUTSIDE_ALLOWED_DISTANCE" ->
+                    "No verified partners are within the dispatch radius" + pinLabel + " right now. Try scheduling for later.";
+            case "WORKER_NOT_AVAILABLE" ->
+                    "Partners" + pinLabel + " are temporarily unavailable right now. Please retry shortly.";
+            default ->
+                    "No verified partners are registered and online" + pinLabel + " for " + durationMinutes + " minutes right now.";
+        };
+    }
+
+    /**
+     * Evaluates instant booking availability using the exact same pincode-first, radius-tier expansion,
+     * online-override-hours, and diagnostic exclusion rules as real dispatch.
+     */
+    @Transactional(readOnly = true)
+    public InstantAvailabilityResult evaluateInstantAvailability(
+            UUID serviceId, UUID subServiceId, double userLat, double userLng,
+            String servicePincode, int durationMinutes) {
+        String corrId = UUID.randomUUID().toString();
+        String cleanPin = servicePincode != null ? servicePincode.replaceAll("\\D", "") : "";
+        String effectivePin = cleanPin.length() == 6 ? cleanPin : null;
+        Map<String, String> rejectionReasons = new LinkedHashMap<>();
+        List<Worker> eligible = new ArrayList<>();
+        double searchedRadius = radiusMeters;
+
+        Booking probe = Booking.builder()
+                .userLat(userLat)
+                .userLng(userLng)
+                .servicePincode(effectivePin)
+                .build();
+
+        searchedRadius = findMatchingCandidates(
+                probe, serviceId, subServiceId, effectivePin, Collections.emptySet(), true,
+                eligible, rejectionReasons);
+
+        if (eligible.isEmpty() && rejectionReasons.containsValue("OUTSIDE_WORKING_HOURS")) {
+            Map<String, String> fallbackReasons = new LinkedHashMap<>();
+            searchedRadius = findMatchingCandidates(
+                    probe, serviceId, subServiceId, effectivePin, Collections.emptySet(), false,
+                    eligible, fallbackReasons);
+            if (!eligible.isEmpty()) {
+                logger.info("[INSTANT_VALIDATION_ONLINE_OVERRIDE] corrId={}, serviceId={}, pincode={}, matched={}",
+                        corrId, serviceId, effectivePin, eligible.size());
+            }
+        }
+
+        if (eligible.isEmpty()) {
+            inspectUnmatchedWorkersForDiagnostics(serviceId, subServiceId, effectivePin, Collections.emptySet(),
+                    rejectionReasons);
+            String reasonCode = resolvePrimaryRejectionReason(rejectionReasons);
+            String msg = describeRejectionReason(reasonCode, Math.max(1, durationMinutes), effectivePin);
+            logger.warn("[INSTANT_VALIDATION_UNAVAILABLE] corrId={}, serviceId={}, pincode={}, lat={}, lng={}, durationMins={}, searchedRadiusM={}, reasonCode={}, excludedCount={}, details={}",
+                    corrId, serviceId, effectivePin, userLat, userLng, durationMinutes, Math.round(searchedRadius),
+                    reasonCode, rejectionReasons.size(), rejectionReasons);
+            return new InstantAvailabilityResult(false, 0, reasonCode, msg, searchedRadius, rejectionReasons);
+        }
+
+        logger.info("[INSTANT_VALIDATION_AVAILABLE] corrId={}, serviceId={}, pincode={}, lat={}, lng={}, durationMins={}, searchedRadiusM={}, eligibleCount={}",
+                corrId, serviceId, effectivePin, userLat, userLng, durationMinutes, Math.round(searchedRadius), eligible.size());
+        return new InstantAvailabilityResult(true, eligible.size(), "OK", "OK", searchedRadius, rejectionReasons);
+    }
+
+    private void inspectUnmatchedWorkersForDiagnostics(
+            UUID serviceId, UUID subServiceId, String servicePincode, Set<UUID> alreadyOffered,
+            Map<String, String> rejectionReasons) {
+        String cleanPin = servicePincode != null ? servicePincode.replaceAll("\\D", "") : "";
+        String effectivePin = cleanPin.length() == 6 ? cleanPin : null;
+        Set<UUID> inspected = new HashSet<>();
+        if (effectivePin != null) {
+            try {
+                List<Worker> pinConfigured = workerRepository.findByWorkingPincodesContaining(effectivePin);
+                if (pinConfigured != null) {
+                    for (Worker w : pinConfigured) {
+                        if (w != null && w.getWorkerId() != null
+                                && !alreadyOffered.contains(w.getWorkerId())
+                                && inspected.add(w.getWorkerId())
+                                && !rejectionReasons.containsKey(w.getWorkerId().toString())
+                                && matchesWorkingPincode(w, effectivePin)) {
+                            isCandidateEligibleInternal(w, serviceId, subServiceId, effectivePin, true, rejectionReasons);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (serviceId != null) {
+            try {
+                List<Worker> svcLinked = workerRepository.findVerifiedActiveWorkersForService(serviceId, Instant.now());
+                if (svcLinked != null) {
+                    for (Worker w : svcLinked) {
+                        if (w != null && w.getWorkerId() != null
+                                && !alreadyOffered.contains(w.getWorkerId())
+                                && inspected.add(w.getWorkerId())
+                                && !rejectionReasons.containsKey(w.getWorkerId().toString())) {
+                            isCandidateEligibleInternal(w, serviceId, subServiceId, effectivePin, true, rejectionReasons);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     /** Whether this partner (by user or worker id) has been offered the booking. */
@@ -681,6 +820,8 @@ public class BookingAssignmentService {
 
             assignmentRepository.save(assignment);
             batchCount++;
+            logger.info("[ASSIGNMENT_CREATED] bookingId={}, workerId={}, attemptNo={}, status=PENDING, expiresAt={}",
+                    booking.getBookingId(), worker.getWorkerId(), attemptNo, expiresAt);
 
             // Alert the worker via WebSocket & FCM, but only AFTER this transaction has
             // committed the offer: the
@@ -1804,7 +1945,8 @@ public class BookingAssignmentService {
             recordNotificationDelivery(booking, null, worker, DeliveryChannel.WS,
                     "/topic/worker/" + alert.workerId() + "/requests", DeliveryStatus.SENT);
         } catch (Exception e) {
-            logger.debug("WebSocket alert dispatch failed: {}", e.getMessage());
+            logger.warn("[WORKER_NOTIFICATION_FAILED] bookingId={}, workerId={}, channel=WS, error={}",
+                    alert.bookingId(), alert.workerId(), e.getClass().getSimpleName());
         }
 
         // 2. FCM Push Notification
@@ -1816,7 +1958,8 @@ public class BookingAssignmentService {
                         "A customer requested " + alert.serviceName() + " near your location. Tap to accept!");
                 recordNotificationDelivery(booking, null, worker, DeliveryChannel.FCM, "FCM_PUSH", DeliveryStatus.SENT);
             } catch (Exception e) {
-                logger.debug("FCM alert dispatch failed: {}", e.getMessage());
+                logger.warn("[WORKER_NOTIFICATION_FAILED] bookingId={}, workerId={}, channel=FCM, error={}",
+                        alert.bookingId(), alert.workerId(), e.getClass().getSimpleName());
             }
         }
     }
@@ -1873,6 +2016,10 @@ public class BookingAssignmentService {
      * outcome has been committed.
      */
     private void notifyCustomerWorkerNotFound(Booking booking) {
+        notifyCustomerWorkerNotFound(booking, null);
+    }
+
+    private void notifyCustomerWorkerNotFound(Booking booking, String reasonCode) {
         if (booking.getUser() == null)
             return;
         UUID customerId = booking.getUser().getUserId();
@@ -1884,6 +2031,9 @@ public class BookingAssignmentService {
                 payload.put("type", "WORKER_NOT_FOUND");
                 payload.put("bookingId", bookingId.toString());
                 payload.put("status", "WORKER_NOT_FOUND");
+                if (reasonCode != null && !reasonCode.isBlank()) {
+                    payload.put("reasonCode", reasonCode);
+                }
                 payload.put("message", "No partner is currently available in your area. Please try again shortly.");
 
                 messagingTemplate.convertAndSend("/topic/booking/" + bookingId, payload);
