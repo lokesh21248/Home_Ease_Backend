@@ -52,6 +52,13 @@ public class WorkerService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private WorkerPayoutBatchRepository payoutBatchRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private FraudDetectionService fraudDetectionService;
+
+    public void setFraudDetectionService(FraudDetectionService fraudDetectionService) {
+        this.fraudDetectionService = fraudDetectionService;
+    }
+
     @Value("${homeease.worker.auto-verify:false}")
     private boolean autoVerifyWorker;
 
@@ -61,6 +68,10 @@ public class WorkerService {
     /** How recent a stored location must be to count as "valid GPS" when no fresh fix accompanies the request. */
     @Value("${homeease.worker.eligibility.location-max-age-seconds:120}")
     private long locationMaxAgeSeconds = 120;
+
+    /** Maximum GPS age accepted by instant-booking dispatch before classifying coordinates as LOCATION_STALE. */
+    @Value("${homeease.dispatch.location-max-age-minutes:30}")
+    private long dispatchLocationMaxAgeMinutes = 30L;
 
     public WorkerService(WorkerRepository workerRepository,
                          UserRepository userRepository,
@@ -262,6 +273,10 @@ public class WorkerService {
             boolean legacyStoredFix = !presenceService.isEnforced()
                     && WorkerPresenceService.isUsableCoordinate(worker.getCurrentLat(), worker.getCurrentLng());
             if (freshFix || legacyStoredFix) {
+                if (freshFix && fraudDetectionService != null) {
+                    fraudDetectionService.seedConfirmedLocation(
+                            worker.getWorkerId(), worker.getCurrentLat(), worker.getCurrentLng(), System.currentTimeMillis());
+                }
                 try {
                     presenceService.registerPresence(worker.getWorkerId(),
                             worker.getCurrentLat(), worker.getCurrentLng(), resolvePresenceZone(worker), "ALIVE");
@@ -399,7 +414,16 @@ public class WorkerService {
         }
 
         // OFFLINE: not receiving. INELIGIBLE: wants to work but something is missing. ONLINE_NOT_READY: eligible and
-        // online but no live heartbeat yet (location pings have not arrived). ONLINE_READY: dispatchable now.
+        // online but no live heartbeat or dispatch-fresh GPS fix yet. ONLINE_READY: dispatchable now.
+        Instant now = Instant.now();
+        boolean hasUsableLoc = WorkerPresenceService.isUsableCoordinate(worker.getCurrentLat(), worker.getCurrentLng());
+        boolean dispatchLocationFresh = hasUsableLoc
+                && (worker.getLastLocationUpdatedAt() == null
+                    || worker.getLastLocationUpdatedAt().isAfter(now.minusSeconds(Math.max(60L, dispatchLocationMaxAgeMinutes * 60L))));
+        if (online && !heartbeatAlive && !dispatchLocationFresh) {
+            presence.put("reasonCode", "LOCATION_STALE");
+        }
+
         String state;
         if (!online) {
             state = eligibility.eligible() ? "OFFLINE" : "INELIGIBLE";
@@ -408,7 +432,7 @@ public class WorkerService {
         } else if (presenceService.isEnforced()) {
             state = (presenceChecked && heartbeatAlive) ? "ONLINE_READY" : "ONLINE_NOT_READY";
         } else {
-            state = "ONLINE_READY";
+            state = ((presenceChecked && heartbeatAlive) || dispatchLocationFresh) ? "ONLINE_READY" : "ONLINE_NOT_READY";
         }
         out.put("state", state);
         out.put("online", online);
@@ -849,6 +873,11 @@ public class WorkerService {
     // Deliberately NOT @Transactional (see WorkerStreamService.recordWorkerPing): the Redis presence call below must not
     // run while a database connection is held. The read and the save are each their own short repository transaction.
     public void updateLiveLocation(UUID userId, Double lat, Double lng) {
+        if (!WorkerPresenceService.isUsableCoordinate(lat, lng)) {
+            throw new com.homeease.backend.exception.BadRequestException(
+                    "Valid non-zero GPS coordinates within [-90..90, -180..180] are required.");
+        }
+
         Worker worker = workerRepository.findByUser_UserId(userId)
                 .or(() -> workerRepository.findById(userId))
                 .orElseThrow(() -> new ResourceNotFoundException("Worker profile not found for user ID: " + userId));
@@ -859,14 +888,23 @@ public class WorkerService {
 
         workerRepository.save(worker);
 
+        if (fraudDetectionService != null && worker.getWorkerId() != null) {
+            fraudDetectionService.seedConfirmedLocation(worker.getWorkerId(), lat, lng, System.currentTimeMillis());
+        }
+
         // Every accepted location update refreshes the heartbeat (and GEO position), but only for a worker who
         // is explicitly online and verified; an offline worker's stray update must not make it discoverable.
         boolean online = Boolean.TRUE.equals(worker.getIsOnline()) && Boolean.TRUE.equals(worker.getIsVerified());
-        if (online && WorkerPresenceService.isUsableCoordinate(lat, lng)) {
+        if (online) {
             try {
                 presenceService.registerPresence(worker.getWorkerId(), lat, lng, resolvePresenceZone(worker), "ALIVE");
             } catch (Exception e) {
                 logger.warn("[WorkerService] Presence refresh failed for worker {}: {}", worker.getWorkerId(), e.getClass().getSimpleName());
+                if (presenceService.isEnforced()) {
+                    throw new com.homeease.backend.exception.TrackingApiException(
+                            com.homeease.backend.exception.TrackingApiException.Code.TRACKING_PERSISTENCE_UNAVAILABLE,
+                            "Unable to sync your live location with dispatch right now. Please retry.");
+                }
             }
         } else if (!presenceService.isEnforced()) {
             try { // legacy behaviour (WORKER_PRESENCE_ENFORCE=false)

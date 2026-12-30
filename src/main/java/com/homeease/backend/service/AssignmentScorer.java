@@ -89,6 +89,10 @@ public class AssignmentScorer {
                 (worker.getCurrentLat() == 0.0 && worker.getCurrentLng() == 0.0)) {
             return "LOCATION_INVALID";
         }
+        if (worker.getLastLocationUpdatedAt() != null
+                && worker.getLastLocationUpdatedAt().isBefore(Instant.now().minus(30, java.time.temporal.ChronoUnit.MINUTES))) {
+            return "LOCATION_STALE";
+        }
 
         // 5. V29 Service Qualification, Approval Status, Gender Preference & Pincode filter
         ServiceEntity targetService = booking.getService();

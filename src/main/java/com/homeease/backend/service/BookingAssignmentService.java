@@ -66,6 +66,21 @@ public class BookingAssignmentService {
     // Radius expansion tiers (meters): 5km → 10km → 15km → 20km (Task 4)
     private static final double[] RADIUS_EXPANSION_TIERS = { 5000.0, 10000.0, 15000.0, 20000.0 };
 
+    @Value("${homeease.dispatch.location-max-age-minutes:30}")
+    private long locationMaxAgeMinutes = 30L;
+
+    @Value("${homeease.dispatch.same-pincode-location-max-age-minutes:1440}")
+    private long samePincodeLocationMaxAgeMinutes = 1440L;
+
+    public void setLocationMaxAgeMinutes(long locationMaxAgeMinutes) {
+        this.locationMaxAgeMinutes = locationMaxAgeMinutes;
+    }
+
+    private double maxConfiguredDispatchRadiusMeters() {
+        double maxTier = RADIUS_EXPANSION_TIERS[RADIUS_EXPANSION_TIERS.length - 1];
+        return Math.max(radiusMeters, maxTier);
+    }
+
     @Value("${homeease.dispatch.batch-size:5}")
     private int dispatchBatchSize = 5;
 
@@ -389,18 +404,52 @@ public class BookingAssignmentService {
         // are not skipped.
         // -------------------------------------------------------------
         if (servicePincode != null && !servicePincode.isBlank()) {
-            boolean hasBookingCoords = booking.getUserLat() != null && booking.getUserLng() != null;
+            boolean hasBookingCoords = booking.getUserLat() != null && booking.getUserLng() != null
+                    && !booking.getUserLat().isNaN() && !booking.getUserLng().isNaN();
+            double maxSamePincodeRadius = maxConfiguredDispatchRadiusMeters();
             List<Worker> onlineWorkers = workerRepository.findByIsOnlineTrueAndIsVerifiedTrue();
             List<Worker> initialMatches = onlineWorkers.stream()
-                    .filter(w -> matchesWorkingPincode(w, servicePincode)
-                            || (hasBookingCoords
-                                && w.getCurrentLat() != null && w.getCurrentLng() != null
-                                && distanceFromBooking(booking, w) <= radiusMeters))
+                    .filter(w -> {
+                        boolean pinMatch = matchesWorkingPincode(w, servicePincode);
+                        boolean hasWorkerCoords = WorkerPresenceService.isUsableCoordinate(w.getCurrentLat(), w.getCurrentLng());
+                        if (hasBookingCoords && hasWorkerCoords) {
+                            double dist = distanceFromBooking(booking, w);
+                            if (dist <= radiusMeters) {
+                                return true;
+                            }
+                            if (pinMatch) {
+                                if (dist <= maxSamePincodeRadius) {
+                                    return true;
+                                }
+                                // Same-pincode preference never bypasses the maximum configured dispatch radius;
+                                // verify eligibility first so stale/expired GPS is reported accurately instead of OUTSIDE_RADIUS.
+                                String wKey = w.getWorkerId() != null ? w.getWorkerId().toString() : "unknown";
+                                boolean otherEligible = isCandidateEligibleInternal(
+                                        w, serviceId, targetSubServiceId, servicePincode, enforceWorkingHours, rejectionReasons);
+                                if (otherEligible && rejectionReasons != null) {
+                                    rejectionReasons.put(wKey, "OUTSIDE_RADIUS");
+                                }
+                                logWorkerDispatchDiagnostics(booking.getBookingId(), w, serviceId, targetSubServiceId,
+                                        servicePincode, dist, maxSamePincodeRadius, false,
+                                        rejectionReasons != null ? rejectionReasons.getOrDefault(wKey, "OUTSIDE_RADIUS") : "OUTSIDE_RADIUS");
+                                return false;
+                            }
+                            return false;
+                        }
+                        return pinMatch;
+                    })
                     .filter(w -> !alreadyOffered.contains(w.getWorkerId()))
                     .filter(w -> {
                         boolean eligible = isCandidateEligibleInternal(w, serviceId, targetSubServiceId,
                                 servicePincode, enforceWorkingHours, rejectionReasons);
-                        double dist = distanceFromBooking(booking, w);
+                        double dist = hasBookingCoords && WorkerPresenceService.isUsableCoordinate(w.getCurrentLat(), w.getCurrentLng())
+                                ? distanceFromBooking(booking, w)
+                                : 0.0;
+                        String reason = eligible
+                                ? "OK"
+                                : (rejectionReasons != null
+                                        ? rejectionReasons.getOrDefault(String.valueOf(w.getWorkerId()), "UNKNOWN")
+                                        : "UNKNOWN");
 
                         logger.info("[WORKER_PINCODE_MATCH] bookingId={}, workerId={}, workingPincodes={}",
                                 booking.getBookingId(), w.getWorkerId(), w.getWorkingPincodes());
@@ -411,8 +460,9 @@ public class BookingAssignmentService {
                         logger.info("[WORKER_GEO_DISTANCE] bookingId={}, workerId={}, distanceMeters={}",
                                 booking.getBookingId(), w.getWorkerId(), Math.round(dist));
                         logger.info("[WORKER_ELIGIBILITY] bookingId={}, workerId={}, eligible={}, reason={}",
-                                booking.getBookingId(), w.getWorkerId(), eligible,
-                                eligible ? "OK" : rejectionReasons.getOrDefault(w.getWorkerId().toString(), "UNKNOWN"));
+                                booking.getBookingId(), w.getWorkerId(), eligible, reason);
+                        logWorkerDispatchDiagnostics(booking.getBookingId(), w, serviceId, targetSubServiceId,
+                                servicePincode, dist, maxSamePincodeRadius, eligible, reason);
                         return eligible;
                     })
                     .sorted(Comparator.comparingDouble(w -> distanceFromBooking(booking, w)))
@@ -420,7 +470,10 @@ public class BookingAssignmentService {
 
             if (!initialMatches.isEmpty()) {
                 outCandidates.addAll(initialMatches);
-                usedRadius = radiusMeters;
+                double maxMatchedDist = hasBookingCoords
+                        ? initialMatches.stream().mapToDouble(w -> distanceFromBooking(booking, w)).max().orElse(radiusMeters)
+                        : radiusMeters;
+                usedRadius = Math.max(radiusMeters, maxMatchedDist);
                 logger.info("Found {} eligible workers (distance/pincode) for booking {} (enforceHours={})",
                         outCandidates.size(), booking.getBookingId(), enforceWorkingHours);
                 return usedRadius;
@@ -678,8 +731,10 @@ public class BookingAssignmentService {
                     "Partners" + pinLabel + " are currently outside working hours. Please schedule a time slot.";
             case "WORKER_HEARTBEAT_EXPIRED" ->
                     "Nearby partners" + pinLabel + " appear unreachable right now (connection timed out). Please retry in a moment or schedule a slot.";
-            case "LOCATION_MISSING", "LOCATION_STALE" ->
-                    "Nearby partners" + pinLabel + " do not have an active GPS location right now. Please try scheduling for later.";
+            case "LOCATION_MISSING" ->
+                    "Online partners" + pinLabel + " have not shared a valid GPS location yet. Please retry in a moment or schedule a slot.";
+            case "LOCATION_STALE" ->
+                    "Nearby partners" + pinLabel + " do not have an active GPS location right now. Please retry shortly or schedule for later.";
             case "SERVICE_NOT_SUPPORTED" ->
                     "No online partners" + pinLabel + " currently offer this service for " + durationMinutes + " minutes.";
             case "GENDER_PREFERENCE_MISMATCH" ->
@@ -1417,61 +1472,91 @@ public class BookingAssignmentService {
             return Collections.emptyList();
         }
 
-        // 1. Redis GEO radius query — query active_workers_geo, fallback to
-        // geo:workers:global
+        // 1. Redis GEO radius query — query active_workers_geo, then zone & global sets if needed
+        Set<UUID> evaluatedRedisWorkerIds = new HashSet<>();
+        Map<UUID, Point> redisLivePoints = new HashMap<>();
         try {
             double radiusKm = effectiveRadius / 1000.0;
             Circle searchArea = new Circle(new Point(userLng, userLat), new Distance(radiusKm, Metrics.KILOMETERS));
-            GeoResults<RedisGeoCommands.GeoLocation<String>> results = redisTemplate.opsForGeo()
-                    .radius("active_workers_geo", searchArea);
-            if (results == null || results.getContent().isEmpty()) {
-                results = redisTemplate.opsForGeo().radius("geo:workers:global", searchArea);
-            }
-            if (results != null && !results.getContent().isEmpty()) {
-                for (var res : results.getContent()) {
-                    try {
-                        UUID candidateId = UUID.fromString(res.getContent().getName());
-                        Worker worker = workerRepository.findById(candidateId)
-                                .or(() -> workerRepository.findByUser_UserId(candidateId))
-                                .orElse(null);
-                        if (worker != null) {
-                            String workerKey = worker.getWorkerId() != null ? worker.getWorkerId().toString()
-                                    : candidateId.toString();
-                            Map<String, String> targetReasons = (rejectionReasons != null
-                                    && rejectionReasons.containsKey(workerKey))
-                                            ? null
-                                            : rejectionReasons;
-                            if (isCandidateEligibleInternal(worker, serviceId, subServiceId, servicePincode,
-                                    enforceWorkingHours, targetReasons)
-                                    && workerIds.add(worker.getWorkerId())) {
-                                candidates.add(worker);
-                            }
-                        } else {
-                            if (rejectionReasons != null) {
-                                rejectionReasons.putIfAbsent(candidateId.toString(), "WORKER_NOT_AVAILABLE");
-                            }
+            GeoOperationsWrapper geoResults = queryRedisGeoCandidates(searchArea, servicePincode);
+            for (RedisGeoCommands.GeoLocation<String> geoLoc : geoResults.locations()) {
+                try {
+                    UUID candidateId = UUID.fromString(geoLoc.getName());
+                    Worker worker = workerRepository.findById(candidateId)
+                            .or(() -> workerRepository.findByUser_UserId(candidateId))
+                            .orElse(null);
+                    if (worker != null) {
+                        UUID canonicalId = worker.getWorkerId() != null ? worker.getWorkerId() : candidateId;
+                        evaluatedRedisWorkerIds.add(canonicalId);
+                        Point pt = geoLoc.getPoint();
+                        if (pt != null && WorkerPresenceService.isUsableCoordinate(pt.getY(), pt.getX())) {
+                            redisLivePoints.put(canonicalId, pt);
+                            hydrateMissingCoordinatesFromRedis(worker, pt);
                         }
-                    } catch (Exception ignored) {
+                        String workerKey = canonicalId.toString();
+                        String prevReason = rejectionReasons != null ? rejectionReasons.get(workerKey) : null;
+                        Map<String, String> targetReasons = (rejectionReasons != null
+                                && prevReason != null
+                                && !"OUTSIDE_RADIUS".equals(prevReason))
+                                        ? null
+                                        : rejectionReasons;
+                        boolean eligible = isCandidateEligibleInternal(worker, serviceId, subServiceId, servicePincode,
+                                enforceWorkingHours, targetReasons);
+                        double dist = WorkerPresenceService.isUsableCoordinate(worker.getCurrentLat(), worker.getCurrentLng())
+                                ? calculateHaversineDistance(userLat, userLng, worker.getCurrentLat(), worker.getCurrentLng())
+                                : 0.0;
+                        logWorkerDispatchDiagnostics(null, worker, serviceId, subServiceId, servicePincode,
+                                dist, effectiveRadius, eligible,
+                                eligible ? "OK" : (rejectionReasons != null ? rejectionReasons.getOrDefault(workerKey, "EXCLUDED") : "EXCLUDED"));
+                        if (eligible && workerIds.add(canonicalId)) {
+                            candidates.add(worker);
+                        }
+                    } else if (rejectionReasons != null) {
+                        rejectionReasons.putIfAbsent(candidateId.toString(), "WORKER_NOT_AVAILABLE");
                     }
+                } catch (Exception ignored) {
                 }
             }
         } catch (Exception e) {
-            logger.warn("Redis GEO lookup fallback to PostGIS query: {}", e.getMessage());
+            logger.warn("Redis GEO lookup fallback to DB query: {}", e.getMessage());
         }
 
-        // 2. Query active verified online workers
-        if (candidates.isEmpty()) {
-            List<Worker> onlineWorkers = workerRepository.findByIsOnlineTrueAndIsVerifiedTrue().stream()
+        // 2. Merge active verified online workers from PostgreSQL so any online worker not yet
+        // present in Redis GEO (or during temporary Redis unavailability) is still evaluated and ranked.
+        List<Worker> dbOnlineWorkers = workerRepository.findByIsOnlineTrueAndIsVerifiedTrue();
+        if (dbOnlineWorkers != null && !dbOnlineWorkers.isEmpty()) {
+            List<Worker> matchedDbWorkers = dbOnlineWorkers.stream()
+                    .filter(w -> w != null && (w.getWorkerId() == null || !evaluatedRedisWorkerIds.contains(w.getWorkerId())))
                     .filter(w -> {
                         String wkKey = w.getWorkerId() != null ? w.getWorkerId().toString() : "unknown";
-                        if (w.getCurrentLat() == null || w.getCurrentLng() == null) {
-                            if (rejectionReasons != null)
-                                rejectionReasons.putIfAbsent(wkKey, "LOCATION_MISSING");
-                            return false;
-                        }
                         if (w.getBlockedUntil() != null && w.getBlockedUntil().isAfter(Instant.now())) {
                             if (rejectionReasons != null)
                                 rejectionReasons.putIfAbsent(wkKey, "WORKER_BLOCKED");
+                            logWorkerDispatchDiagnostics(null, w, serviceId, subServiceId, servicePincode,
+                                    -1.0, effectiveRadius, false, "WORKER_BLOCKED");
+                            return false;
+                        }
+                        if (!WorkerPresenceService.isUsableCoordinate(w.getCurrentLat(), w.getCurrentLng())) {
+                            if (rejectionReasons != null)
+                                rejectionReasons.putIfAbsent(wkKey, "LOCATION_MISSING");
+                            logWorkerDispatchDiagnostics(null, w, serviceId, subServiceId, servicePincode,
+                                    -1.0, effectiveRadius, false, "LOCATION_MISSING");
+                            return false;
+                        }
+                        // Check live presence and GPS freshness BEFORE distance so days-old stale coordinates
+                        // never report a misleading OUTSIDE_RADIUS ("No Partners Nearby") verdict.
+                        if (presenceService != null && !presenceService.isDispatchable(w)) {
+                            if (rejectionReasons != null)
+                                rejectionReasons.put(wkKey, "HEARTBEAT_EXPIRED");
+                            logWorkerDispatchDiagnostics(null, w, serviceId, subServiceId, servicePincode,
+                                    -1.0, effectiveRadius, false, "HEARTBEAT_EXPIRED");
+                            return false;
+                        }
+                        if (isWorkerLocationStale(w, servicePincode)) {
+                            if (rejectionReasons != null)
+                                rejectionReasons.put(wkKey, "LOCATION_STALE");
+                            logWorkerDispatchDiagnostics(null, w, serviceId, subServiceId, servicePincode,
+                                    -1.0, effectiveRadius, false, "LOCATION_STALE");
                             return false;
                         }
                         double dist = calculateHaversineDistance(userLat, userLng, w.getCurrentLat(),
@@ -1479,6 +1564,8 @@ public class BookingAssignmentService {
                         if (dist > effectiveRadius) {
                             if (rejectionReasons != null)
                                 rejectionReasons.putIfAbsent(wkKey, "OUTSIDE_RADIUS");
+                            logWorkerDispatchDiagnostics(null, w, serviceId, subServiceId, servicePincode,
+                                    dist, effectiveRadius, false, "OUTSIDE_RADIUS");
                             return false;
                         }
                         // Allow a wider radius tier that now reaches this worker to replace an earlier
@@ -1489,25 +1576,152 @@ public class BookingAssignmentService {
                                 && !"OUTSIDE_RADIUS".equals(previousReason))
                                         ? null
                                         : rejectionReasons;
-                        return isCandidateEligibleInternal(w, serviceId, subServiceId, servicePincode,
+                        boolean eligible = isCandidateEligibleInternal(w, serviceId, subServiceId, servicePincode,
                                 enforceWorkingHours, targetReasons);
+                        logWorkerDispatchDiagnostics(null, w, serviceId, subServiceId, servicePincode,
+                                dist, effectiveRadius, eligible,
+                                eligible ? "OK" : (rejectionReasons != null ? rejectionReasons.getOrDefault(wkKey, "EXCLUDED") : "EXCLUDED"));
+                        return eligible;
                     })
                     .sorted(Comparator.comparingDouble(
                             w -> calculateHaversineDistance(userLat, userLng, w.getCurrentLat(), w.getCurrentLng())))
                     .toList();
-            for (Worker w : onlineWorkers) {
+            for (Worker w : matchedDbWorkers) {
                 if (workerIds.add(w.getWorkerId())) {
                     candidates.add(w);
                 }
             }
         }
 
-        // Sort candidates by proximity to customer
-        candidates.sort(Comparator.comparingDouble(w -> calculateHaversineDistance(userLat, userLng,
-                w.getCurrentLat() != null ? w.getCurrentLat() : userLat,
-                w.getCurrentLng() != null ? w.getCurrentLng() : userLng)));
+        // Sort candidates by proximity to customer (prefer live Redis GEO point when available)
+        candidates.sort(Comparator.comparingDouble(w -> {
+            Point redisPt = w.getWorkerId() != null ? redisLivePoints.get(w.getWorkerId()) : null;
+            double wLat = redisPt != null ? redisPt.getY() : (w.getCurrentLat() != null ? w.getCurrentLat() : userLat);
+            double wLng = redisPt != null ? redisPt.getX() : (w.getCurrentLng() != null ? w.getCurrentLng() : userLng);
+            return calculateHaversineDistance(userLat, userLng, wLat, wLng);
+        }));
 
         return candidates;
+    }
+
+    private record GeoOperationsWrapper(List<RedisGeoCommands.GeoLocation<String>> locations) {
+    }
+
+    private GeoOperationsWrapper queryRedisGeoCandidates(Circle searchArea, String servicePincode) {
+        if (redisTemplate == null) {
+            return new GeoOperationsWrapper(Collections.emptyList());
+        }
+        var geoOps = redisTemplate.opsForGeo();
+        if (geoOps == null) {
+            return new GeoOperationsWrapper(Collections.emptyList());
+        }
+        List<RedisGeoCommands.GeoLocation<String>> collected = new ArrayList<>();
+        Set<String> seenNames = new HashSet<>();
+
+        GeoResults<RedisGeoCommands.GeoLocation<String>> primary = geoOps.radius("active_workers_geo", searchArea);
+        appendGeoLocations(primary, seenNames, collected);
+
+        String cleanPin = servicePincode != null ? servicePincode.replaceAll("\\D", "") : "";
+        if (cleanPin.length() == 6) {
+            GeoResults<RedisGeoCommands.GeoLocation<String>> zoned = geoOps.radius("geo:workers:" + cleanPin, searchArea);
+            appendGeoLocations(zoned, seenNames, collected);
+        }
+
+        if (collected.isEmpty()) {
+            GeoResults<RedisGeoCommands.GeoLocation<String>> global = geoOps.radius("geo:workers:global", searchArea);
+            appendGeoLocations(global, seenNames, collected);
+        }
+        return new GeoOperationsWrapper(collected);
+    }
+
+    private static void appendGeoLocations(
+            GeoResults<RedisGeoCommands.GeoLocation<String>> results,
+            Set<String> seenNames,
+            List<RedisGeoCommands.GeoLocation<String>> out) {
+        if (results == null || results.getContent() == null) {
+            return;
+        }
+        for (var entry : results.getContent()) {
+            if (entry != null && entry.getContent() != null && entry.getContent().getName() != null
+                    && seenNames.add(entry.getContent().getName())) {
+                out.add(entry.getContent());
+            }
+        }
+    }
+
+    private void hydrateMissingCoordinatesFromRedis(Worker worker, Point redisPoint) {
+        if (worker == null || redisPoint == null) {
+            return;
+        }
+        if (!WorkerPresenceService.isUsableCoordinate(worker.getCurrentLat(), worker.getCurrentLng())) {
+            worker.setCurrentLat(redisPoint.getY());
+            worker.setCurrentLng(redisPoint.getX());
+            if (worker.getLastLocationUpdatedAt() == null) {
+                worker.setLastLocationUpdatedAt(Instant.now());
+            }
+        }
+    }
+
+    private boolean isWorkerLocationStale(Worker worker, String servicePincode) {
+        if (worker == null || worker.getLastLocationUpdatedAt() == null) {
+            return false;
+        }
+        boolean samePincode = matchesWorkingPincode(worker, servicePincode);
+        long thresholdMinutes = samePincode
+                ? Math.max(1L, samePincodeLocationMaxAgeMinutes)
+                : Math.max(1L, locationMaxAgeMinutes);
+        return worker.getLastLocationUpdatedAt().isBefore(Instant.now().minus(thresholdMinutes, ChronoUnit.MINUTES));
+    }
+
+    private void logWorkerDispatchDiagnostics(
+            UUID bookingId,
+            Worker worker,
+            UUID serviceId,
+            UUID targetSubServiceId,
+            String servicePincode,
+            double distanceMeters,
+            double radiusLimitMeters,
+            boolean dispatchEligible,
+            String reason) {
+        if (worker == null) {
+            return;
+        }
+        try {
+            boolean online = Boolean.TRUE.equals(worker.getIsOnline());
+            boolean verified = Boolean.TRUE.equals(worker.getIsVerified());
+            boolean gpsValid = WorkerPresenceService.isUsableCoordinate(worker.getCurrentLat(), worker.getCurrentLng())
+                    && !isWorkerLocationStale(worker, servicePincode);
+            boolean withinRadius = distanceMeters >= 0.0 && distanceMeters <= radiusLimitMeters;
+            boolean pincodeMatch = (servicePincode == null || servicePincode.isBlank())
+                    || (worker.getWorkingPincodes() == null || worker.getWorkingPincodes().isBlank())
+                    || matchesWorkingPincode(worker, servicePincode);
+            boolean serviceMatch = !"SERVICE_NOT_SUPPORTED".equals(reason)
+                    && (reason == null || !reason.startsWith("SERVICE_APPROVAL_"))
+                    && !"GENDER_PREFERENCE_MISMATCH".equals(reason);
+            boolean available = online
+                    && !"WORKER_BUSY".equals(reason)
+                    && !"WORKER_BLOCKED".equals(reason)
+                    && !"WORKER_NOT_AVAILABLE".equals(reason)
+                    && !"WORKER_ON_LEAVE".equals(reason)
+                    && !"OUTSIDE_WORKING_HOURS".equals(reason)
+                    && !"HEARTBEAT_EXPIRED".equals(reason);
+
+            logger.info(
+                    "[WORKER_DISPATCH_DIAG] bookingId={} WORKER_ID={} ONLINE={} VERIFIED={} AVAILABLE={} SERVICE_MATCH={} PINCODE_MATCH={} GPS_VALID={} WITHIN_RADIUS={} DISPATCH_ELIGIBLE={} DISTANCE_M={} REASON={}",
+                    bookingId,
+                    worker.getWorkerId(),
+                    online,
+                    verified,
+                    available,
+                    serviceMatch,
+                    pincodeMatch,
+                    gpsValid,
+                    withinRadius,
+                    dispatchEligible,
+                    distanceMeters >= 0 ? Math.round(distanceMeters) : -1,
+                    reason);
+        } catch (Exception ignored) {
+        }
     }
 
     public boolean isCandidateEligible(Worker worker, UUID targetSubServiceId) {
@@ -1640,14 +1854,10 @@ public class BookingAssignmentService {
                 rejectionReasons.put(wId, "LOCATION_MISSING");
             return false;
         }
-        if (worker.getLastLocationUpdatedAt() != null) {
-            boolean samePincode = matchesWorkingPincode(worker, servicePincode);
-            long thresholdMinutes = samePincode ? 1440 : 30; // 24 hours if online partner in same pincode
-            if (worker.getLastLocationUpdatedAt().isBefore(Instant.now().minus(thresholdMinutes, ChronoUnit.MINUTES))) {
-                if (rejectionReasons != null)
-                    rejectionReasons.put(wId, "LOCATION_STALE");
-                return false;
-            }
+        if (isWorkerLocationStale(worker, servicePincode)) {
+            if (rejectionReasons != null)
+                rejectionReasons.put(wId, "LOCATION_STALE");
+            return false;
         }
 
         // 6. V29 Worker-Service Eligibility, Approval Status, Gender Preference & Legacy Link check
