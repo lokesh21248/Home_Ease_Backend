@@ -1111,7 +1111,10 @@ public class TrackingService {
             trackingMetrics.recordRedisFailure();
             logger.warn("Error saving tracking session for booking {}: {}", session.getBookingId(), e.getMessage());
             if (session.getStatus() == TrackingSessionStatus.ACTIVE) {
-                throw new IllegalStateException("Could not activate the tracking session in Redis.", e);
+                throw new TrackingApiException(
+                        TrackingApiException.Code.TRACKING_PERSISTENCE_UNAVAILABLE,
+                        "Could not activate the tracking session in Redis.",
+                        3);
             }
         }
     }
@@ -1178,7 +1181,10 @@ public class TrackingService {
             trackingMetrics.recordRedisFailure();
             logger.warn("Could not update tracking assignment for booking {}: {}", bookingId, e.getMessage());
             if ("ON_THE_WAY".equals(status)) {
-                throw new IllegalStateException("Could not activate tracking assignment in Redis.", e);
+                throw new TrackingApiException(
+                        TrackingApiException.Code.TRACKING_PERSISTENCE_UNAVAILABLE,
+                        "Could not activate tracking assignment in Redis.",
+                        3);
             }
         }
     }

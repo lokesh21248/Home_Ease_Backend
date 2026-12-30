@@ -61,6 +61,9 @@ class AdminOpsConsoleTest {
     private SimpMessagingTemplate messagingTemplate;
 
     @Mock
+    private BookingAssignmentService bookingAssignmentService;
+
+    @Mock
     private EntityManager entityManager;
 
     @Mock
@@ -87,6 +90,7 @@ class AdminOpsConsoleTest {
                 objectMapper
         );
         ReflectionTestUtils.setField(adminOpsService, "entityManager", entityManager);
+        ReflectionTestUtils.setField(adminOpsService, "bookingAssignmentService", bookingAssignmentService);
 
         lenient().when(entityManager.createNativeQuery(anyString())).thenReturn(nativeQuery);
         lenient().when(nativeQuery.setParameter(anyString(), any())).thenReturn(nativeQuery);
@@ -161,6 +165,7 @@ class AdminOpsConsoleTest {
         assertEquals(targetWorkerId, result.get("assignedWorkerId"));
 
         verify(bookingRepository).save(booking);
+        verify(bookingAssignmentService).clearTrackingStateForReassignment(bookingId);
         verify(triggerLogRepository).save(any(ReassignmentTriggerLog.class));
         verify(bookingEventRepository).save(any(BookingEvent.class));
         verify(messagingTemplate, atLeastOnce()).convertAndSend(anyString(), any(Object.class));

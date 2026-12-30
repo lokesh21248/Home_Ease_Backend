@@ -144,4 +144,33 @@ class TrackingStompSecurityInterceptorTest {
 
         subscribe(session, c, "/topic/worker/" + WORKER + "/requests"); // worker job offers keep working
     }
+
+    @Test
+    void verifiedParticipantCanSubscribeToCanonicalBookingAliasAndDirectTopicSendIsBlocked() {
+        Map<String, Object> session = new HashMap<>();
+        StompHeaderAccessor c = connect(session, "Authorization", TestJwt.bearer(CUSTOMER, "CUSTOMER"));
+
+        subscribe(session, c, "/topic/tracking/booking/" + BOOKING);
+
+        assertThatThrownBy(() -> send(session, c, "/topic/tracking/" + BOOKING))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> send(session, c, "/topic/worker/" + WORKER + "/requests"))
+                .isInstanceOf(SecurityException.class);
+
+        Map<String, Object> headerOnlySession = new HashMap<>();
+        StompHeaderAccessor headerOnly = connect(headerOnlySession, "X-User-Id", WORKER);
+        assertThatThrownBy(() -> send(headerOnlySession, headerOnly, "/app/gps"))
+                .isInstanceOf(AuthenticationRequiredException.class);
+
+        send(session, c, "/app/ping");
+    }
+
+    private void send(Map<String, Object> session, StompHeaderAccessor connected, String destination) {
+        StompHeaderAccessor acc = StompHeaderAccessor.create(StompCommand.SEND);
+        acc.setSessionAttributes(session);
+        acc.setDestination(destination);
+        acc.setUser(connected.getUser());
+        acc.setLeaveMutable(true);
+        interceptor.preSend(MessageBuilder.createMessage(new byte[0], acc.getMessageHeaders()), null);
+    }
 }

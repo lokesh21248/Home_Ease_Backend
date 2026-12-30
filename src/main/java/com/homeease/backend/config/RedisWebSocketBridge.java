@@ -134,7 +134,9 @@ public class RedisWebSocketBridge {
             // The persisted sequence is authoritative; a missed publication is recovered by REST.
             String orderKey = bookingId;
             JsonNode ts = payloadNode.path("timestamp");
-            if (fencedRelay && payloadNode.path("lat").isNumber() && payloadNode.path("lng").isNumber()
+            String statusText = payloadNode.path("status").asText("");
+            boolean isStatusAlert = "STALE_WARNING".equalsIgnoreCase(statusText) || "STALE".equalsIgnoreCase(statusText);
+            if (fencedRelay && !isStatusAlert && payloadNode.path("lat").isNumber() && payloadNode.path("lng").isNumber()
                     && payloadNode.path("trackingActive").asBoolean(true)) {
                 List<String> state = redis.opsForValue().multiGet(List.of(
                         "tracking:assignment:" + bookingId, "tracking:booking:" + bookingId));
@@ -158,15 +160,13 @@ public class RedisWebSocketBridge {
 
             boolean isTerminalOrInactive = payloadNode.has("trackingActive")
                     && !payloadNode.path("trackingActive").asBoolean(true);
-            String statusText = payloadNode.path("status").asText("");
-            boolean isStatusAlert = "STALE_WARNING".equalsIgnoreCase(statusText) || "STALE".equalsIgnoreCase(statusText);
 
             if (isTerminalOrInactive) {
                 synchronized (lastForwardedTimestamp) {
-                    lastForwardedTimestamp.remove(bookingId);
+                    lastForwardedTimestamp.keySet().removeIf(k -> k.equals(bookingId) || k.startsWith(bookingId + ":"));
                 }
                 synchronized (lastForwardedSequence) {
-                    lastForwardedSequence.remove(bookingId);
+                    lastForwardedSequence.keySet().removeIf(k -> k.equals(bookingId) || k.startsWith(bookingId + ":"));
                 }
             } else if (!isStatusAlert) {
                 if (!fencedRelay) {

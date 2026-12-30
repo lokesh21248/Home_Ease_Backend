@@ -56,9 +56,12 @@ public class CoreGpsTrackingWatchdog {
         this.staleWarningMs = Math.max(15_000L, staleWarningSeconds * 1000L);
     }
 
+    @org.springframework.beans.factory.annotation.Value("${homeease.tracking.reliability.single-writer-enabled:false}")
+    private boolean singleWriterEnabled = false;
+
     @Scheduled(fixedDelayString = "${homeease.tracking.watchdog.check-interval-ms:3000}")
     public void scanActiveSessions() {
-        if (!enabled) {
+        if (!enabled || singleWriterEnabled) {
             return;
         }
         scanAt(System.currentTimeMillis());
