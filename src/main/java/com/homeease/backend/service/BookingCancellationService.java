@@ -35,6 +35,9 @@ public class BookingCancellationService {
     private final RedisTemplate<String, String> redisTemplate;
     private final TrackingService trackingService;
 
+    @Autowired(required = false)
+    private WorkerAvailabilityService workerAvailabilityService;
+
     @Autowired
     public BookingCancellationService(BookingRepository bookingRepository,
                                       BookingSlotRepository slotRepository,
@@ -141,12 +144,31 @@ public class BookingCancellationService {
             booking = refreshed;
         }
 
-        // Release slot if booking was scheduled
+        // Release slot(s) if booking was scheduled (handles both slotId link and booking_id FK)
+        java.util.Set<java.util.UUID> releasedSlotIds = new java.util.HashSet<>();
         if (booking.getSlotId() != null) {
             slotRepository.findById(booking.getSlotId()).ifPresent(slot -> {
                 slot.setStatus("CANCELLED");
+                slot.setLockedUntil(now);
                 slotRepository.save(slot);
+                releasedSlotIds.add(slot.getSlotId());
+                invalidateSlotCache(slot.getServiceId(), slot.getSlotDate());
             });
+        }
+        java.util.List<BookingSlot> linkedSlots = slotRepository.findByBooking_BookingId(bookingId);
+        if (linkedSlots != null) {
+            for (BookingSlot slot : linkedSlots) {
+                if (slot != null && !releasedSlotIds.contains(slot.getSlotId())
+                        && ("RESERVED".equals(slot.getStatus()) || "CONFIRMED".equals(slot.getStatus()))) {
+                    slot.setStatus("CANCELLED");
+                    slot.setLockedUntil(now);
+                    slotRepository.save(slot);
+                    invalidateSlotCache(slot.getServiceId(), slot.getSlotDate());
+                }
+            }
+        }
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.invalidateCalendarCache();
         }
 
         // Clean tracking caches in Redis and stop tracking session immediately
@@ -181,6 +203,22 @@ public class BookingCancellationService {
         notificationService.notifyBookingCancelled(booking, booking.getCancellationReason(), roleLabel);
 
         return mapToResponse(booking);
+    }
+
+    private void invalidateSlotCache(UUID serviceId, java.time.LocalDate date) {
+        if (redisTemplate == null || serviceId == null || date == null) return;
+        try {
+            String pattern = String.format("cache:slots:%s:*:%s*", serviceId, date);
+            org.springframework.data.redis.core.ScanOptions opts =
+                    org.springframework.data.redis.core.ScanOptions.scanOptions().match(pattern).count(100).build();
+            java.util.Set<String> keys = new java.util.LinkedHashSet<>();
+            try (org.springframework.data.redis.core.Cursor<String> cursor = redisTemplate.scan(opts)) {
+                if (cursor != null) {
+                    while (cursor.hasNext()) keys.add(cursor.next());
+                }
+            }
+            if (!keys.isEmpty()) redisTemplate.delete(keys);
+        } catch (Exception ignored) {}
     }
 
     public BookingResponse mapToResponse(Booking b) {

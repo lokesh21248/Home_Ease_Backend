@@ -188,7 +188,9 @@ public class TrackingController {
         }
 
         LocationUpdateResult result = trackingService.updateWorkerLocation(bookingId, workerUserId, request);
-        if (!result.isSuccess() && ("ARRIVED".equals(result.getStatus()) || "STOPPED".equals(result.getStatus()))) {
+        if (!result.isSuccess() && ("ARRIVED".equals(result.getStatus())
+                || "STOPPED".equals(result.getStatus())
+                || "SCHEDULED_NO_TRACKING".equals(result.getStatus()))) {
             return ResponseEntity.status(409).body(result);
         }
         if (!result.isSuccess() && "INVALID_ACCURACY".equals(result.getStatus())) {

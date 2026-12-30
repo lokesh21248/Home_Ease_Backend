@@ -8,6 +8,7 @@ import com.homeease.backend.dto.BookingRouteResponse.GeoPoint;
 import com.homeease.backend.exception.RoutingException;
 import com.homeease.backend.exception.RoutingException.Code;
 import com.homeease.backend.model.enums.BookingStage;
+import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.tracking.TrackingMetrics;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
@@ -171,6 +172,11 @@ public class BookingRouteService {
 
         authorize(ctx, callerUserId, callerIsAdmin);
 
+        if (ctx.bookingType() == BookingType.SCHEDULED) {
+            evict(bookingId);
+            throw new RoutingException(Code.TRACKING_NOT_ACTIVE,
+                    "Live route tracking is disabled for scheduled bookings.");
+        }
         if (ctx.status() == null || !TRAVEL_STAGES.contains(ctx.status())) {
             evict(bookingId);
             throw new RoutingException(Code.TRACKING_NOT_ACTIVE,

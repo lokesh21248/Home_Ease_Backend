@@ -3,6 +3,7 @@ package com.homeease.backend.tracking;
 import com.homeease.backend.model.entity.Booking;
 import com.homeease.backend.model.entity.Worker;
 import com.homeease.backend.model.enums.BookingStage;
+import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.repository.BookingRepository;
 import com.homeease.backend.repository.ReviewRepository;
 import org.springframework.stereotype.Component;
@@ -30,7 +31,27 @@ public class TrackingBookingLoader {
                                long workerRatingCount,
                                String serviceName,
                                Double destLat,
-                               Double destLng) {
+                               Double destLng,
+                               BookingType bookingType) {
+
+        /** Backward-compatible constructor defaulting bookingType to INSTANT for legacy callers/tests. */
+        public BookingFacts(UUID bookingId,
+                            BookingStage stage,
+                            UUID customerUserId,
+                            UUID workerUserId,
+                            UUID workerEntityId,
+                            String workerName,
+                            String workerPhone,
+                            String workerAvatarUrl,
+                            Double workerRating,
+                            long workerRatingCount,
+                            String serviceName,
+                            Double destLat,
+                            Double destLng) {
+            this(bookingId, stage, customerUserId, workerUserId, workerEntityId, workerName,
+                    workerPhone, workerAvatarUrl, workerRating, workerRatingCount, serviceName,
+                    destLat, destLng, BookingType.INSTANT);
+        }
 
         public boolean isCustomer(UUID userId) {
             return userId != null && userId.equals(customerUserId);
@@ -73,6 +94,7 @@ public class TrackingBookingLoader {
                 ratingCount,
                 b.getService() != null ? b.getService().getName() : null,
                 b.getUserLat(),
-                b.getUserLng());
+                b.getUserLng(),
+                b.getBookingType());
     }
 }

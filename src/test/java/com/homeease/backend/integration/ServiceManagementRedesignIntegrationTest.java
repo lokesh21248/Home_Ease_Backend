@@ -594,9 +594,12 @@ class ServiceManagementRedesignIntegrationTest {
                         .content("{\"serviceIds\":[\"" + serviceId + "\"]}")))
                 .andExpect(status().isOk());
 
-        // Before female approval -> 0 workers eligible for instant offer
+        // Before female approval -> 0 workers eligible for scheduled booking -> 409 Conflict (never creates unassigned booking)
         LocalDate slotDate = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(3);
-        JsonNode unapprovedSched = json(mockMvc.perform(as(cust1, post("/api/v1/bookings/scheduled")
+        if (slotDate.getDayOfWeek() == java.time.DayOfWeek.SUNDAY) {
+            slotDate = slotDate.plusDays(1);
+        }
+        mockMvc.perform(as(cust1, post("/api/v1/bookings/scheduled")
                         .header("X-Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -610,9 +613,10 @@ class ServiceManagementRedesignIntegrationTest {
                                   "paymentMethod": "COD"
                                 }
                                 """.formatted(serviceId, slotDate, LAT, LNG, PIN_ALLOWED))))
-                .andExpect(status().isOk())
-                .andReturn());
-        assertThat(unapprovedSched.hasNonNull("workerId")).isFalse();
+                .andExpect(status().isConflict());
+        assertThat(bookingRepository.findAll().stream()
+                .filter(b -> b.getService() != null && serviceId.equals(b.getService().getServiceId().toString()))
+                .count()).isZero();
 
         // Admin approves Female worker!
         mockMvc.perform(as(admin, patch("/api/v1/admin/services/" + serviceId + "/workers/" + femaleWorker.getWorkerId())
@@ -628,7 +632,9 @@ class ServiceManagementRedesignIntegrationTest {
                 .andExpect(jsonPath("$.data.services[?(@.serviceId == '" + serviceId + "')].workerPayout").value(620.0));
 
         // Concurrent scheduled bookings for the EXACT same time slot -> only ONE can win femaleWorker; never double-booked!
-        LocalDate concurrentDate = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(4);
+        LocalDate rawConcurrentDate = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(4);
+        LocalDate concurrentDate = rawConcurrentDate.getDayOfWeek() == java.time.DayOfWeek.SUNDAY
+                ? rawConcurrentDate.plusDays(1) : rawConcurrentDate;
         CountDownLatch ready = new CountDownLatch(2);
         CountDownLatch startGate = new CountDownLatch(1);
         ExecutorService pool = Executors.newFixedThreadPool(2);

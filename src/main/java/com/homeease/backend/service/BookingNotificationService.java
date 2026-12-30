@@ -49,10 +49,28 @@ public class BookingNotificationService {
         Map<String, Object> payload = new HashMap<>();
         payload.put("type", eventType);
         payload.put("bookingId", booking.getBookingId().toString());
+        if (booking.getService() != null && booking.getService().getServiceId() != null) {
+            payload.put("serviceId", booking.getService().getServiceId().toString());
+        }
         payload.put("serviceName", serviceName);
         payload.put("subServiceName", serviceName);
         payload.put("bookingType", booking.getBookingType() != null ? booking.getBookingType().name() : "INSTANT");
         payload.put("totalAmount", booking.getTotalAmount());
+        if (booking.getWorkerPayoutSnapshot() != null) {
+            payload.put("workerPayout", booking.getWorkerPayoutSnapshot());
+        }
+        if (booking.getDurationMinutes() != null) {
+            payload.put("durationMinutes", booking.getDurationMinutes());
+        }
+        if (booking.getConfirmedDurationMinutes() != null) {
+            payload.put("confirmedDurationMinutes", booking.getConfirmedDurationMinutes());
+        }
+        if (booking.getWorkerBufferMinutesSnapshot() != null) {
+            payload.put("workerBufferMinutes", booking.getWorkerBufferMinutesSnapshot());
+        }
+        if (booking.getExpectedCompletionAt() != null) {
+            payload.put("expectedCompletionAt", booking.getExpectedCompletionAt().toString());
+        }
         // How the customer chose to pay (COD / UPI / CARD / NET_BANKING), so the partner is told what to collect
         // instead of the app guessing "Online Payment".
         if (booking.getPaymentMethod() != null) {

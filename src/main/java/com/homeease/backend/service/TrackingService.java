@@ -10,6 +10,7 @@ import com.homeease.backend.exception.TrackingApiException;
 import com.homeease.backend.model.entity.Booking;
 import com.homeease.backend.model.entity.Worker;
 import com.homeease.backend.model.enums.BookingStage;
+import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.model.enums.TrackingSessionStatus;
 import com.homeease.backend.repository.BookingRepository;
 import com.homeease.backend.repository.WorkerRepository;
@@ -173,6 +174,10 @@ public class TrackingService {
     public TrackingSessionDto createTrackingSession(Booking booking) {
         if (booking == null)
             return null;
+        if (booking.getBookingType() == BookingType.SCHEDULED) {
+            logger.debug("Skipping tracking session creation for SCHEDULED booking {}", booking.getBookingId());
+            return null;
+        }
         UUID bookingId = booking.getBookingId();
 
         UUID workerUserId = (booking.getWorker() != null && booking.getWorker().getUser() != null)
@@ -209,11 +214,15 @@ public class TrackingService {
     }
 
     public TrackingSessionDto startTravelling(UUID bookingId, UUID workerUserId) {
+        Booking bookingCheck = bookingRepository.findById(bookingId).orElse(null);
+        if (bookingCheck != null && bookingCheck.getBookingType() == BookingType.SCHEDULED) {
+            throw new TrackingApiException(TrackingApiException.Code.INVALID_BOOKING_STATE,
+                    "Live tracking is disabled for scheduled bookings.");
+        }
         TrackingSessionDto session = getSession(bookingId);
         if (session == null) {
-            Booking booking = bookingRepository.findById(bookingId).orElse(null);
-            if (booking != null) {
-                session = createTrackingSession(booking);
+            if (bookingCheck != null) {
+                session = createTrackingSession(bookingCheck);
             }
         }
 
@@ -329,9 +338,16 @@ public class TrackingService {
         }
 
         TrackingSessionDto session = getSession(bookingId);
-        Booking booking = null;
+        Booking booking = bookingRepository.findById(bookingId).orElse(null);
+        if (booking != null && booking.getBookingType() == BookingType.SCHEDULED) {
+            return LocationUpdateResult.builder()
+                    .success(false)
+                    .status("SCHEDULED_NO_TRACKING")
+                    .trackingActive(false)
+                    .message("Live tracking is disabled for scheduled bookings.")
+                    .build();
+        }
         if (session == null) {
-            booking = bookingRepository.findById(bookingId).orElse(null);
             if (booking != null && (booking.getStatus() == BookingStage.ON_THE_WAY
                     || booking.getStatus() == BookingStage.ACCEPTED)) {
                 session = createTrackingSession(booking);
@@ -944,6 +960,16 @@ public class TrackingService {
     }
 
     public TrackingLocationResponse getLatestLocation(UUID bookingId) {
+        Booking bookingCheck = bookingRepository.findById(bookingId).orElse(null);
+        if (bookingCheck != null && bookingCheck.getBookingType() == BookingType.SCHEDULED) {
+            return TrackingLocationResponse.builder()
+                    .bookingId(bookingId.toString())
+                    .trackingActive(false)
+                    .status("SCHEDULED_NO_TRACKING")
+                    .found(false)
+                    .message("Live tracking is disabled for scheduled bookings.")
+                    .build();
+        }
         TrackingSessionDto session = getSession(bookingId);
         boolean isTrackingActive = session != null && Boolean.TRUE.equals(session.getTrackingActive());
         String currentStatus = session != null ? session.getStatus().name() : "UNKNOWN";
@@ -1041,6 +1067,14 @@ public class TrackingService {
     }
 
     public TrackingDistanceResponse getDistanceAndEta(UUID bookingId, double customerLat, double customerLng) {
+        Booking bookingCheck = bookingRepository.findById(bookingId).orElse(null);
+        if (bookingCheck != null && bookingCheck.getBookingType() == BookingType.SCHEDULED) {
+            return TrackingDistanceResponse.builder()
+                    .bookingId(bookingId.toString())
+                    .found(false)
+                    .trackingActive(false)
+                    .build();
+        }
         TrackingSessionDto session = getSession(bookingId);
         boolean isArrived = session != null && session.getStatus() == TrackingSessionStatus.ARRIVED;
         boolean isStopped = session != null && session.getStatus() == TrackingSessionStatus.STOPPED;

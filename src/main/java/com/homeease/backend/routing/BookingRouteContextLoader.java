@@ -31,6 +31,6 @@ public class BookingRouteContextLoader {
         UUID customerUserId = booking.getUser() != null ? booking.getUser().getUserId() : null;
         // Persisted service address coordinates (bookings.user_lat / user_lng).
         return new RouteContext(booking.getBookingId(), booking.getStatus(), customerUserId,
-                workerUserId, workerEntityId, booking.getUserLat(), booking.getUserLng());
+                workerUserId, workerEntityId, booking.getUserLat(), booking.getUserLng(), booking.getBookingType());
     }
 }

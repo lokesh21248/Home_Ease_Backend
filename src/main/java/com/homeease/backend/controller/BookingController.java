@@ -200,8 +200,11 @@ public class BookingController {
     public ResponseEntity<List<AvailableDateDto>> getAvailableDates(
             @RequestParam(value = "serviceId", required = false) UUID serviceId,
             @RequestParam(value = "subServiceId", required = false) UUID subServiceId,
-            @RequestParam(value = "days", defaultValue = "14") int days) {
-        return ResponseEntity.ok(availabilityService.getAvailableDates(serviceId, subServiceId, days));
+            @RequestParam(value = "days", defaultValue = "14") int days,
+            @RequestParam(value = "durationMinutes", required = false) Integer durationMinutes,
+            @RequestParam(value = "requestedDurationMinutes", required = false) Integer requestedDurationMinutes) {
+        Integer effectiveDuration = requestedDurationMinutes != null ? requestedDurationMinutes : durationMinutes;
+        return ResponseEntity.ok(availabilityService.getAvailableDates(serviceId, subServiceId, days, effectiveDuration));
     }
 
     @GetMapping({"/bookings/available-slots", "/bookings/slots"})
@@ -282,7 +285,7 @@ public class BookingController {
         if (serviceable && isScheduled && request.getScheduledDate() != null) {
             List<AvailableSlotDto> slots = availabilityService.getAvailableTimeSlots(
                     request.getScheduledDate(), request.getServiceId(), request.getSubServiceId(),
-                    cleanPin.length() == 6 ? cleanPin : null, resolvedDur);
+                    null, resolvedDur);
             if (request.getTimeSlot() != null && !request.getTimeSlot().isBlank()) {
                 String wantedStart = request.getTimeSlot().split("-")[0].trim();
                 AvailableSlotDto matched = slots.stream()
@@ -393,16 +396,23 @@ public class BookingController {
         map.put("pinCode", pinForCustomer);
         map.put("scheduledAt", resp.getScheduledAt());
         map.put("estimatedArrivalMinutes", resp.getEstimatedArrivalMinutes());
-        // Travel GPS is active only after Start Travelling has activated a server
-        // session. Arrival terminates location sharing: ARRIVED and IN_PROGRESS
-        // must not advertise active tracking, even though the booking continues.
-        map.put("trackingActive", isTravelTrackingActive(resp.getStatus()));
+        // Live travel GPS is strictly for INSTANT bookings while travelling.
+        // Scheduled bookings never initialize or advertise live tracking.
+        boolean trackingActive = isTravelTrackingActive(resp.getBookingType(), resp.getStatus());
+        map.put("trackingActive", trackingActive);
+        if (resp.getBookingType() == BookingType.SCHEDULED) {
+            map.put("trackingDisabledReason", "SCHEDULED_BOOKING");
+        }
         return ResponseEntity.ok(map);
     }
 
-    /** Live GPS is not the same as an active booking: it is strictly a travelling state. */
+    /** Live GPS is strictly a travelling state for non-scheduled (instant) bookings. */
     static boolean isTravelTrackingActive(BookingStage status) {
         return status == BookingStage.ON_THE_WAY;
+    }
+
+    static boolean isTravelTrackingActive(BookingType bookingType, BookingStage status) {
+        return bookingType != BookingType.SCHEDULED && status == BookingStage.ON_THE_WAY;
     }
 
     /**
@@ -506,38 +516,14 @@ public class BookingController {
                 : LocalDate.now(WorkerAvailabilityService.IST_ZONE);
 
         List<AvailableSlotDto> dynamicSlots = availabilityService.getAvailableTimeSlots(date, null, null);
-        if (!dynamicSlots.isEmpty()) {
-            List<Map<String, Object>> resp = dynamicSlots.stream()
-                    .map(s -> Map.<String, Object>of(
-                            "time", s.getTime(),
-                            "available", s.getAvailable(),
-                            "date", date.toString()
-                    ))
-                    .toList();
-            return ResponseEntity.ok(resp);
-        }
-
-        List<String> slotTimes = List.of(
-                "09:00 AM - 10:00 AM", "10:00 AM - 11:00 AM", "11:00 AM - 12:00 PM",
-                "12:00 PM - 01:00 PM", "02:00 PM - 03:00 PM", "03:00 PM - 04:00 PM",
-                "04:00 PM - 05:00 PM", "05:00 PM - 06:00 PM", "06:00 PM - 07:00 PM"
-        );
-        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(WorkerAvailabilityService.IST_ZONE);
-        boolean isToday = date.equals(nowIst.toLocalDate());
-        LocalTime minAllowedTime = nowIst.toLocalTime().plusMinutes(30);
-
-        List<Map<String, Object>> response = slotTimes.stream()
-                .map(time -> {
-                    LocalTime slotStart = parseLegacySlotStart(time);
-                    boolean available = !isToday || (slotStart != null && slotStart.isAfter(minAllowedTime));
-                    return Map.<String, Object>of(
-                            "time", time,
-                            "available", available,
-                            "date", date.toString()
-                    );
-                })
+        List<Map<String, Object>> resp = dynamicSlots.stream()
+                .map(s -> Map.<String, Object>of(
+                        "time", s.getTime(),
+                        "available", s.getAvailable(),
+                        "date", date.toString()
+                ))
                 .toList();
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(resp);
     }
 
     private LocalTime parseLegacySlotStart(String timeSlot) {
