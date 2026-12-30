@@ -115,7 +115,8 @@ class ScheduledBookingEndToEndTest {
         subServiceId = UUID.randomUUID();
         workerId = UUID.randomUUID();
         workerUserId = UUID.randomUUID();
-        tomorrow = LocalDate.now(IST).plusDays(2);
+        LocalDate rawTomorrow = LocalDate.now(IST).plusDays(2);
+        tomorrow = rawTomorrow.getDayOfWeek() == DayOfWeek.SUNDAY ? rawTomorrow.plusDays(1) : rawTomorrow;
 
         customer = User.builder().userId(customerId).fullName("Priya Rao").phoneNumber("9876543210").role(UserRole.CUSTOMER).build();
         workerUser = User.builder().userId(workerUserId).fullName("Ramesh Kumar").phoneNumber("9123456789").role(UserRole.WORKER).build();

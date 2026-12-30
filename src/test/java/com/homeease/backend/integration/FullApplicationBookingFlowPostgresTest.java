@@ -683,7 +683,8 @@ class FullApplicationBookingFlowPostgresTest {
     @DisplayName("Scheduled: two guests asking for the same slot at once never share a partner")
     void concurrentScheduledBookingsDoNotDoubleBookThePartner() throws Exception {
         Fixture f = fixture("guest-slot");
-        java.time.LocalDate day = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")).plusDays(2);
+        java.time.LocalDate rawDay = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")).plusDays(2);
+        java.time.LocalDate day = rawDay.getDayOfWeek() == java.time.DayOfWeek.SUNDAY ? rawDay.plusDays(1) : rawDay;
         java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
         try {
             List<java.util.concurrent.Callable<Integer>> calls = new ArrayList<>();
@@ -696,16 +697,20 @@ class FullApplicationBookingFlowPostgresTest {
                                 + day + "\",\"timeSlot\":\"" + slot + "\"");
                 calls.add(() -> guestBooks(guest, body, UUID.randomUUID().toString()).andReturn().getResponse().getStatus());
             }
+            List<Integer> statuses = new ArrayList<>();
             for (java.util.concurrent.Future<Integer> result : pool.invokeAll(calls)) {
-                assertThat(result.get()).isEqualTo(200);
+                statuses.add(result.get());
             }
+            assertThat(statuses)
+                    .as("exactly one overlapping scheduled booking succeeds and the other is rejected with 409 Conflict")
+                    .containsExactlyInAnyOrder(200, 409);
         } finally {
             pool.shutdownNow();
         }
         assertThat(count("SELECT count(*) FROM bookings WHERE worker_id = ? AND booking_type = 'SCHEDULED'",
-                f.worker().getWorkerId())).as("both are booked, only one gets the partner").isEqualTo(1);
+                f.worker().getWorkerId())).as("only one booking gets the partner").isEqualTo(1);
         assertThat(count("SELECT count(*) FROM bookings WHERE service_id = ? AND booking_type = 'SCHEDULED'",
-                f.service().getServiceId())).isEqualTo(2);
+                f.service().getServiceId())).as("no unassigned REQUESTED scheduled booking is created").isEqualTo(1);
     }
 
     @Test
