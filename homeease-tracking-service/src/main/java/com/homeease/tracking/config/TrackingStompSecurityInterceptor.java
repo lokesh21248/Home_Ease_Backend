@@ -57,6 +57,8 @@ public class TrackingStompSecurityInterceptor implements ChannelInterceptor {
             authenticateConnection(accessor);
         } else if (StompCommand.SUBSCRIBE.equals(accessor.getCommand())) {
             authorizeSubscribe(accessor);
+        } else if (StompCommand.SEND.equals(accessor.getCommand())) {
+            authorizeSend(accessor);
         }
         return message;
     }
@@ -123,6 +125,9 @@ public class TrackingStompSecurityInterceptor implements ChannelInterceptor {
                 continue;
             }
             String bookingId = destination.substring(prefix.length()).trim();
+            if (bookingId.startsWith("booking/")) {
+                bookingId = bookingId.substring("booking/".length()).trim();
+            }
             if (bookingId.equalsIgnoreCase("update")) {
                 throw new SecurityException("No such tracking stream.");
             }
@@ -132,6 +137,27 @@ public class TrackingStompSecurityInterceptor implements ChannelInterceptor {
             String userId = accessor.getUser() != null ? accessor.getUser().getName() : null;
             guard.authorizeSubscription(userId, role, verified, bookingId);
             return;
+        }
+    }
+
+    /**
+     * Rejects client SEND frames directly targeting broker topics (e.g. forged tracking or worker frames)
+     * and requires verified authentication for application message destinations.
+     */
+    private void authorizeSend(StompHeaderAccessor accessor) {
+        String destination = accessor.getDestination();
+        if (destination == null) {
+            return;
+        }
+        if (!destination.startsWith("/app/")) {
+            logger.warn("Rejected client SEND to broker destination '{}'", destination);
+            throw new SecurityException("Publishing directly to broker destinations is not allowed.");
+        }
+        Map<String, Object> session = accessor.getSessionAttributes();
+        boolean verified = session != null && Boolean.TRUE.equals(session.get(ATTR_VERIFIED));
+        if (!verified) {
+            throw new com.homeease.tracking.exception.AuthenticationRequiredException(
+                    "Verified authentication is required to send application messages.");
         }
     }
 }

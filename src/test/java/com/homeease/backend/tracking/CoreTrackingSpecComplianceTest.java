@@ -347,4 +347,22 @@ class CoreTrackingSpecComplianceTest {
         assertThat(meterRegistry.get("homeease.tracking.watchdog.stale_warnings").counter().count()).isEqualTo(1.0);
         verify(messagingTemplate, atLeastOnce()).convertAndSend(eq("/topic/tracking/" + bookingId), any(Object.class));
     }
+
+    @Test
+    @DisplayName("Core GPS Watchdog skips scheduled scans when single-writer tracking service owns watchdog")
+    void coreWatchdogSkipsScheduledScanUnderSingleWriter() {
+        trackingService.createTrackingSession(booking);
+        trackingService.startTravelling(bookingId, worker1UserId);
+        long t0 = System.currentTimeMillis() - 40_000L;
+        trackingService.updateWorkerLocation(bookingId, worker1UserId,
+                LocationUpdateRequest.builder().lat(17.4400).lng(78.3800).accuracy(6.0).timestamp(t0).build());
+        clearInvocations(messagingTemplate);
+
+        CoreGpsTrackingWatchdog watchdog = new CoreGpsTrackingWatchdog(
+                trackingService, new LatestFixReader(redisTemplate, objectMapper), trackingMetrics, true, 9L, 30L);
+        org.springframework.test.util.ReflectionTestUtils.setField(watchdog, "singleWriterEnabled", true);
+
+        watchdog.scanActiveSessions();
+        verify(messagingTemplate, never()).convertAndSend(eq("/topic/tracking/" + bookingId), any(Object.class));
+    }
 }

@@ -205,4 +205,17 @@ class TrackingLifecycleTest {
         // Verify temporary live coordinate key was deleted
         assertNull(inMemoryRedis.get(TrackingService.REDIS_BOOKING_PREFIX + bookingId));
     }
+
+    @Test
+    @DisplayName("Redis unavailable while activating tracking session throws 503 TRACKING_PERSISTENCE_UNAVAILABLE")
+    void testStartTravellingRedisUnavailableThrowsRetryable503() {
+        doThrow(new org.springframework.dao.QueryTimeoutException("Redis down"))
+                .when(valueOperations).set(startsWith(TrackingService.REDIS_SESSION_PREFIX), anyString(), any());
+
+        var ex = assertThrows(com.homeease.backend.exception.TrackingApiException.class,
+                () -> trackingService.startTravelling(bookingId, workerUserId));
+        assertEquals(com.homeease.backend.exception.TrackingApiException.Code.TRACKING_PERSISTENCE_UNAVAILABLE,
+                ex.getCode());
+        assertTrue(ex.isRetryable());
+    }
 }

@@ -40,6 +40,9 @@ public class AdminOpsService {
     private final SimpMessagingTemplate messagingTemplate;
     private final ObjectMapper objectMapper;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BookingAssignmentService bookingAssignmentService;
+
     @PersistenceContext
     private EntityManager entityManager;
 
@@ -140,6 +143,9 @@ public class AdminOpsService {
         booking.setStatus(BookingStage.ACCEPTED);
         booking.setWorkerAssignedAt(Instant.now());
         bookingRepository.save(booking);
+        if (bookingAssignmentService != null) {
+            bookingAssignmentService.clearTrackingStateForReassignment(bookingId);
+        }
 
         // Append to audit log
         triggerLogRepository.save(ReassignmentTriggerLog.builder()

@@ -113,6 +113,40 @@ class RedisWebSocketBridgeTest {
         assertThat(bridge.droppedMalformedCount()).isEqualTo(3);
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void stale_status_alert_with_last_coordinates_is_not_dropped_when_fenced_relay_enabled_and_terminal_clears_generations() {
+        org.springframework.data.redis.core.RedisTemplate<String, String> redisMock =
+                mock(org.springframework.data.redis.core.RedisTemplate.class);
+        org.springframework.data.redis.core.ValueOperations<String, String> valueOps =
+                mock(org.springframework.data.redis.core.ValueOperations.class);
+        org.mockito.Mockito.when(redisMock.opsForValue()).thenReturn(valueOps);
+        String assignmentJson = "{\"status\":\"ON_THE_WAY\",\"trackingActive\":true,\"workerId\":\"W-1\",\"updatedAt\":\"gen-1\"}";
+        String latestJson = "{\"sequenceNumber\":1,\"assignmentVersion\":\"gen-1\"}";
+        org.mockito.Mockito.when(valueOps.multiGet(any())).thenReturn(java.util.List.of(assignmentJson, latestJson));
+
+        org.springframework.test.util.ReflectionTestUtils.setField(bridge, "fencedRelay", true);
+        org.springframework.test.util.ReflectionTestUtils.setField(bridge, "redis", redisMock);
+
+        String activeFrame = "{\"destination\":\"/topic/tracking/B-FENCE\",\"bookingId\":\"B-FENCE\","
+                + "\"payload\":{\"bookingId\":\"B-FENCE\",\"partnerId\":\"W-1\",\"assignmentWorkerId\":\"W-1\",\"assignmentVersion\":\"gen-1\","
+                + "\"lat\":17.44,\"lng\":78.37,\"timestamp\":1000,\"sequenceNumber\":1,\"trackingActive\":true}}";
+        assertThat(bridge.relay(activeFrame)).isTrue();
+
+        // Watchdog/stale status alert may include last coordinates without assignmentVersion
+        String staleAlert = "{\"destination\":\"/topic/tracking/B-FENCE\",\"bookingId\":\"B-FENCE\","
+                + "\"payload\":{\"bookingId\":\"B-FENCE\",\"status\":\"STALE_WARNING\","
+                + "\"lat\":17.44,\"lng\":78.37,\"timestamp\":1001,\"trackingActive\":true}}";
+        assertThat(bridge.relay(staleAlert)).isTrue();
+
+        // Terminal frame clears fenced bookingId:generation key so a fresh assignment starting at seq=1 succeeds
+        String terminalFrame = "{\"destination\":\"/topic/tracking/B-FENCE\",\"bookingId\":\"B-FENCE\","
+                + "\"payload\":{\"bookingId\":\"B-FENCE\",\"trackingActive\":false,\"status\":\"ARRIVED\",\"timestamp\":1002}}";
+        assertThat(bridge.relay(terminalFrame)).isTrue();
+
+        assertThat(bridge.relay(activeFrame)).isTrue();
+    }
+
     // ---------------------------------------------------------------- real pub/sub + recovery
 
     @Test
