@@ -39,6 +39,39 @@ public interface BookingSlotRepository extends JpaRepository<BookingSlot, UUID> 
             @Param("startTimestamp") Instant startTimestamp,
             @Param("endTimestamp") Instant endTimestamp);
 
+    @Query("SELECT bs FROM BookingSlot bs " +
+           "WHERE bs.worker.workerId = :workerId " +
+           "AND bs.status = 'RESERVED' " +
+           "AND (bs.lockedUntil IS NULL OR bs.lockedUntil > :now) " +
+           "AND bs.startTimestamp < :endTimestamp AND bs.endTimestamp > :startTimestamp")
+    List<BookingSlot> findOverlappingActiveHoldsForWorker(
+            @Param("workerId") UUID workerId,
+            @Param("startTimestamp") Instant startTimestamp,
+            @Param("endTimestamp") Instant endTimestamp,
+            @Param("now") Instant now);
+
+    @Query("SELECT bs FROM BookingSlot bs " +
+           "WHERE bs.worker.workerId IN :workerIds " +
+           "AND bs.status = 'RESERVED' " +
+           "AND (bs.lockedUntil IS NULL OR bs.lockedUntil > :now) " +
+           "AND bs.slotDate = :slotDate")
+    List<BookingSlot> findActiveHoldsForWorkersOnDate(
+            @Param("workerIds") List<UUID> workerIds,
+            @Param("slotDate") LocalDate slotDate,
+            @Param("now") Instant now);
+
+    @Query("SELECT bs FROM BookingSlot bs " +
+           "WHERE bs.holderUserId = :holderUserId " +
+           "AND bs.status = 'RESERVED' " +
+           "AND (bs.serviceId = :serviceId OR :serviceId IS NULL) " +
+           "AND bs.slotDate = :slotDate")
+    List<BookingSlot> findActiveHoldsByHolder(
+            @Param("holderUserId") UUID holderUserId,
+            @Param("serviceId") UUID serviceId,
+            @Param("slotDate") LocalDate slotDate);
+
+    List<BookingSlot> findByBooking_BookingId(UUID bookingId);
+
     @Query("SELECT COUNT(bs) FROM BookingSlot bs " +
            "WHERE bs.windowKey = :windowKey " +
            "AND bs.status IN ('RESERVED', 'CONFIRMED') " +

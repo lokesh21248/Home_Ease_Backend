@@ -37,6 +37,12 @@ public class BookingSlot {
     @Column(name = "window_key", length = 150)
     private String windowKey;
 
+    @Column(name = "holder_user_id")
+    private UUID holderUserId;
+
+    @Column(name = "service_id")
+    private UUID serviceId;
+
     @Column(name = "hold_token", length = 100)
     private String holdToken;
 

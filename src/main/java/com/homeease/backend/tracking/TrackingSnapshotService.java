@@ -3,6 +3,7 @@ package com.homeease.backend.tracking;
 import com.homeease.backend.exception.TrackingApiException;
 import com.homeease.backend.exception.TrackingApiException.Code;
 import com.homeease.backend.model.enums.BookingStage;
+import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.repository.BookingLocationHistoryRepository;
 import com.homeease.backend.routing.GeoMath;
 import com.homeease.backend.security.VerifiedCaller;
@@ -94,16 +95,18 @@ public class TrackingSnapshotService {
     public Map<String, Object> snapshot(UUID bookingId, VerifiedCaller caller) {
         BookingFacts f = requireParticipant(bookingId, caller);
         long now = clock.millis();
+        boolean isScheduled = f.bookingType() == BookingType.SCHEDULED;
 
-        // Redis reads happen here, after the read-only DB transaction has ended.
-        Optional<LatestFix> fix = POSITION_VISIBLE.contains(f.stage())
+        // Scheduled bookings never initialize or expose live GPS tracking.
+        Optional<LatestFix> fix = (!isScheduled && POSITION_VISIBLE.contains(f.stage()))
                 ? (fencedSnapshot ? fixReader.readFenced(bookingId, f.workerEntityId()) : fixReader.read(bookingId))
                 : Optional.empty();
         fix = fix.filter(LatestFix::trackingActive);
-        DeviceGpsState device = f.stage() == BookingStage.ON_THE_WAY ? deviceStatus.read(bookingId) : DeviceGpsState.UNKNOWN;
+        DeviceGpsState device = (!isScheduled && f.stage() == BookingStage.ON_THE_WAY)
+                ? deviceStatus.read(bookingId) : DeviceGpsState.UNKNOWN;
 
         boolean destUsable = GeoMath.isUsableCoordinate(f.destLat(), f.destLng());
-        Double straightLine = fix.isPresent() && destUsable
+        Double straightLine = (!isScheduled && fix.isPresent() && destUsable)
                 ? GeoMath.haversineMeters(fix.get().lat(), fix.get().lng(), f.destLat(), f.destLng())
                 : null;
 
@@ -112,12 +115,25 @@ public class TrackingSnapshotService {
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("bookingId", bookingId);
+        body.put("bookingType", f.bookingType() == null ? null : f.bookingType().name());
         body.put("bookingStatus", f.stage() == null ? null : f.stage().name());
-        body.put("phase", r.phase().name());
-        body.put("live", r.live());
-        boolean travelling = f.stage() == BookingStage.ON_THE_WAY;
-        boolean fresh = r.live() && r.lastFixAgeMs() != null && r.lastFixAgeMs() <= 10_000L;
-        boolean stale = travelling && !r.live();
+        body.put("trackingDisabled", isScheduled);
+        if (isScheduled) {
+            body.put("trackingDisabledReason", "SCHEDULED_BOOKING");
+        }
+        TrackingPhase effectivePhase = (isScheduled && (r.phase() == TrackingPhase.PARTNER_EN_ROUTE
+                || r.phase() == TrackingPhase.PARTNER_NEARBY
+                || r.phase() == TrackingPhase.LOCATION_UNAVAILABLE
+                || r.phase() == TrackingPhase.GPS_PERMISSION_DENIED
+                || r.phase() == TrackingPhase.TRACKING_INTERRUPTED))
+                ? TrackingPhase.PARTNER_ASSIGNED
+                : r.phase();
+        boolean effectiveLive = !isScheduled && r.live();
+        body.put("phase", effectivePhase.name());
+        body.put("live", effectiveLive);
+        boolean travelling = !isScheduled && f.stage() == BookingStage.ON_THE_WAY;
+        boolean fresh = effectiveLive && r.lastFixAgeMs() != null && r.lastFixAgeMs() <= 10_000L;
+        boolean stale = travelling && !effectiveLive;
         body.put("fresh", fresh);
         body.put("stale", stale);
         body.put("freshnessTargetSeconds", 10);

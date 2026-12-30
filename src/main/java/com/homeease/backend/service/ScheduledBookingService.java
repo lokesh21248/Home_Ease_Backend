@@ -11,10 +11,19 @@ import org.locationtech.jts.geom.Point;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
@@ -103,6 +112,9 @@ public class ScheduledBookingService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ServiceRepository injectedServiceRepo;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
     private ServiceDefaultResolutionService resolution() {
         if (resolutionService == null) {
             resolutionService = new ServiceDefaultResolutionService(
@@ -184,21 +196,27 @@ public class ScheduledBookingService {
 
         Instant scheduledStartInstant = slotStartIst.toInstant();
 
-        // 4. Redis Distributed Lock to prevent simultaneous slot reservations (partitioned by area/pincode)
-        String lockKey = "lock:slot:" + request.getServiceId() + ":" + (resolvedPincode != null ? resolvedPincode : "all") + ":" + scheduledDate + ":" + slotStartTime.getHour();
+        // 4. Redis Distributed Lock to prevent simultaneous slot reservations (NOT partitioned by customer pincode)
+        String lockKey = "lock:slot:" + request.getServiceId() + ":" + scheduledDate + ":" + slotStartTime;
         String lockToken = UUID.randomUUID().toString();
-        Boolean acquired = false;
+        Boolean acquired;
         try {
+            if (redisTemplate == null) {
+                throw new IllegalStateException("Redis lock manager is unavailable.");
+            }
             acquired = redisTemplate.opsForValue().setIfAbsent(lockKey, lockToken, LOCK_EXPIRATION);
         } catch (Exception e) {
-            logger.warn("Redis distributed lock check skipped: {}", e.getMessage());
-            acquired = true;
+            logger.error("Redis distributed lock failed for scheduled slot {}: {}", lockKey, e.getMessage());
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Slot reservation service is temporarily unavailable. Please retry in a few seconds.");
         }
 
-        if (Boolean.FALSE.equals(acquired)) {
-            throw new IllegalStateException("This time slot is currently being reserved by another customer. Please select another slot or retry in a few seconds.");
+        if (!Boolean.TRUE.equals(acquired)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "This time slot is currently being reserved by another customer. Please select another slot or retry in a few seconds.");
         }
 
+        boolean releaseDeferredToTx = registerRedisUnlockAfterTx(lockKey, lockToken);
         try {
             // 5. Validate User and Service Vertical
             User user = userRepository.findById(userId)
@@ -238,18 +256,48 @@ public class ScheduledBookingService {
             Instant bufferedWindowEnd = scheduledEndInstant.plus(bufferMins, ChronoUnit.MINUTES);
             LocalTime slotEndTime = scheduledEndInstant.atZone(IST_ZONE).toLocalTime();
 
-            // One scheduled assignment at a time, held until this transaction commits: the Redis lock above is per
-            // service and area and is released before commit, so two requests could otherwise pick the same partner.
+            // Validate business calendar hours, overrides, lunch breaks, and blocked windows
+            validateBusinessCalendarWindow(service.getServiceId(), scheduledDate, slotStartTime, slotEndTime);
+
+            // One scheduled reservation/assignment at a time, held until this transaction commits
+            // (shared key with SlotHoldService.holdSlot).
             workerRepository.lockWorkerAcceptance("scheduled_assignment");
 
-            // 7. Find available worker qualified for this service matching pincode/geography/gender for this slot
-            Worker assignedWorker = findBestAvailableWorkerForSlot(
-                    service, firstSubServiceId, scheduledDate, scheduledStartInstant, bufferedWindowEnd,
-                    resolvedPincode, resolvedLat, resolvedLng);
+            Instant nowTs = Instant.now();
+
+            // 6b. Validate temporary slot hold (holdId + lockToken + ownership + expiry + service/date/time match)
+            BookingSlot heldSlot = validateAndLoadHold(
+                    request.getHoldId(), request.getLockToken(), userId,
+                    service.getServiceId(), scheduledDate, slotStartTime, nowTs);
+            UUID excludeHoldId = heldSlot != null ? heldSlot.getSlotId() : null;
+
+            // 7. Assign held worker if still eligible & free; otherwise find an eligible free worker (NO pincode filtering/ranking)
+            Worker assignedWorker = null;
+            if (heldSlot != null && heldSlot.getWorker() != null) {
+                Worker heldWorker = heldSlot.getWorker();
+                if (isWorkerEligibleForService(heldWorker, service, firstSubServiceId, nowTs)
+                        && availabilityService.isWorkerAvailableForWindow(
+                                heldWorker.getWorkerId(), scheduledStartInstant, scheduledEndInstant, bufferMins, excludeHoldId)) {
+                    assignedWorker = heldWorker;
+                }
+            }
+            if (assignedWorker == null) {
+                assignedWorker = findBestAvailableWorkerForSlot(
+                        service, firstSubServiceId, scheduledDate, scheduledStartInstant, scheduledEndInstant,
+                        bufferMins, excludeHoldId, resolvedLat, resolvedLng);
+            }
+
+            // Never create a falsely confirmed or unassigned REQUESTED scheduled booking when no eligible worker exists.
+            if (assignedWorker == null) {
+                if (heldSlot != null) {
+                    releaseHoldInNewTx(heldSlot.getSlotId(), "CANCELLED");
+                }
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "No eligible partner is available for the selected date and time slot. Please choose another slot.");
+            }
 
             String pinCode = String.format("%04d", new SecureRandom().nextInt(10000));
             Point userLocation = geometryFactory.createPoint(new Coordinate(resolvedLng, resolvedLat));
-            Instant nowTs = Instant.now();
 
             Booking booking = Booking.builder()
                     .user(user)
@@ -257,12 +305,12 @@ public class ScheduledBookingService {
                     .service(service)
                     .coupon(coupon)
                     .bookingType(BookingType.SCHEDULED)
-                    .status(assignedWorker != null ? BookingStage.CONFIRMED : BookingStage.REQUESTED)
+                    .status(BookingStage.CONFIRMED)
                     .pinCode(pinCode)
                     .scheduledAt(scheduledStartInstant)
                     .scheduledEndAt(scheduledEndInstant)
                     .expectedCompletionAt(scheduledEndInstant)
-                    .workerAssignedAt(assignedWorker != null ? nowTs : null)
+                    .workerAssignedAt(nowTs)
                     .userLat(resolvedLat)
                     .userLng(resolvedLng)
                     .userLocation(userLocation)
@@ -313,16 +361,32 @@ public class ScheduledBookingService {
                 pricingDetailRepository.save(pd);
             }
 
-            logger.info("BOOKING_CREATED: bookingId={}, customerId={}, addressId={}, selectedPincode={}",
-                    booking.getBookingId(), userId, request.getAddressId(), resolvedPincode);
+            logger.info("BOOKING_CREATED: bookingId={}, customerId={}, addressId={}, selectedPincode={}, assignedWorkerId={}",
+                    booking.getBookingId(), userId, request.getAddressId(), resolvedPincode, assignedWorker.getWorkerId());
             logger.info("SERVICEABILITY_CHECK: bookingId={}, pincode={}, serviceId={}, result=SERVICEABLE",
                     booking.getBookingId(), resolvedPincode, request.getServiceId());
 
-            // 8. Create BookingSlot reservation in DB
-            if (assignedWorker != null) {
-                BookingSlot slot = BookingSlot.builder()
+            // 8. Atomically promote temporary hold to permanent CONFIRMED BookingSlot (or create one if no hold was passed)
+            BookingSlot confirmedSlot;
+            if (heldSlot != null) {
+                heldSlot.setWorker(assignedWorker);
+                heldSlot.setBooking(booking);
+                heldSlot.setServiceId(service.getServiceId());
+                heldSlot.setHolderUserId(userId);
+                heldSlot.setSlotDate(scheduledDate);
+                heldSlot.setStartTime(slotStartTime);
+                heldSlot.setEndTime(slotEndTime);
+                heldSlot.setStartTimestamp(scheduledStartInstant);
+                heldSlot.setEndTimestamp(scheduledEndInstant);
+                heldSlot.setStatus("CONFIRMED");
+                heldSlot.setLockedUntil(null);
+                confirmedSlot = slotRepository.save(heldSlot);
+            } else {
+                confirmedSlot = BookingSlot.builder()
                         .worker(assignedWorker)
                         .booking(booking)
+                        .serviceId(service.getServiceId())
+                        .holderUserId(userId)
                         .slotDate(scheduledDate)
                         .startTime(slotStartTime)
                         .endTime(slotEndTime)
@@ -330,11 +394,12 @@ public class ScheduledBookingService {
                         .endTimestamp(scheduledEndInstant)
                         .status("CONFIRMED")
                         .lockToken(lockToken)
+                        .lockedUntil(null)
                         .build();
-                slot = slotRepository.save(slot);
-                booking.setSlotId(slot.getSlotId());
-                bookingRepository.save(booking);
+                confirmedSlot = slotRepository.save(confirmedSlot);
             }
+            booking.setSlotId(confirmedSlot.getSlotId());
+            bookingRepository.save(booking);
 
             // 9. Save Line Items
             for (var item : pricing.items()) {
@@ -359,7 +424,7 @@ public class ScheduledBookingService {
                 bookingAddonItemRepository.save(bai);
             }
 
-            // 10. Record Domain Event & Send Notifications
+            // 10. Record Domain Event & Send Notifications (after commit)
             domainEventService.recordEvent(
                     booking,
                     BookingEventType.BOOKING_CREATED,
@@ -372,30 +437,203 @@ public class ScheduledBookingService {
                     null
             );
 
+            UUID svcId = service.getServiceId();
+            AfterCommit.run(transactionManager, "scheduled slot cache invalidation " + booking.getBookingId(), () -> {
+                invalidateSlotAndCalendarCaches(svcId, scheduledDate);
+            });
+
             notificationService.notifyBookingConfirmed(booking);
 
             return mapToResponse(booking);
+        } catch (RuntimeException ex) {
+            if (request.getHoldId() != null) {
+                releaseHoldIfOwnedInNewTx(request.getHoldId(), request.getLockToken(), userId);
+            }
+            throw ex;
         } finally {
-            // Release Redis slot lock
-            try {
-                String current = redisTemplate.opsForValue().get(lockKey);
-                if (lockToken.equals(current)) {
-                    redisTemplate.delete(lockKey);
-                }
-            } catch (Exception ignored) {}
+            if (!releaseDeferredToTx) {
+                releaseRedisLock(lockKey, lockToken);
+            }
         }
     }
 
-    private Worker findBestAvailableWorkerForSlot(UUID serviceId, UUID subServiceId, LocalDate date,
-                                                  Instant start, Instant end,
-                                                  String servicePincode, Double userLat, Double userLng) {
-        ServiceEntity service = serviceId != null ? serviceRepository.findById(serviceId).orElse(null) : null;
-        return findBestAvailableWorkerForSlot(service, subServiceId, date, start, end, servicePincode, userLat, userLng);
+    private boolean registerRedisUnlockAfterTx(String lockKey, String lockToken) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            return false;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                releaseRedisLock(lockKey, lockToken);
+            }
+        });
+        return true;
+    }
+
+    private void releaseRedisLock(String lockKey, String lockToken) {
+        if (redisTemplate == null) return;
+        try {
+            String current = redisTemplate.opsForValue().get(lockKey);
+            if (lockToken.equals(current)) {
+                redisTemplate.delete(lockKey);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void validateBusinessCalendarWindow(UUID serviceId, LocalDate date, LocalTime start, LocalTime end) {
+        int dayOfWeek = date.getDayOfWeek().getValue();
+        CalendarDateOverride override = availabilityService.getEffectiveDateOverride(serviceId, date);
+        if (override != null && Boolean.TRUE.equals(override.getIsClosed())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "No bookings are accepted on the selected date.");
+        }
+        BusinessWorkingHours hours = availabilityService.getEffectiveWorkingHours(serviceId, dayOfWeek);
+        if (hours != null && !Boolean.TRUE.equals(hours.getIsOpen())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Service is closed on the selected day.");
+        }
+        if (hours != null && hours.getBreakStartTime() != null && hours.getBreakEndTime() != null
+                && start.isBefore(hours.getBreakEndTime()) && end.isAfter(hours.getBreakStartTime())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Selected time overlaps business break hours.");
+        }
+        if (override != null && override.getBlockedStartTime() != null && override.getBlockedEndTime() != null
+                && start.isBefore(override.getBlockedEndTime()) && end.isAfter(override.getBlockedStartTime())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Selected time window is blocked.");
+        }
+    }
+
+    private BookingSlot validateAndLoadHold(UUID holdId, String lockToken, UUID userId,
+                                            UUID serviceId, LocalDate scheduledDate, LocalTime slotStartTime,
+                                            Instant now) {
+        if (holdId == null && (lockToken == null || lockToken.isBlank())) {
+            return null;
+        }
+        if (holdId == null || lockToken == null || lockToken.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Both holdId and lockToken are required when confirming a reserved slot.");
+        }
+        BookingSlot hold = slotRepository.findById(holdId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT,
+                        "Your temporary slot hold was not found or has expired. Please select a new time slot."));
+        if (hold.getLockToken() == null || !MessageDigest.isEqual(
+                lockToken.getBytes(StandardCharsets.UTF_8),
+                hold.getLockToken().getBytes(StandardCharsets.UTF_8))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Invalid slot hold token.");
+        }
+        if (hold.getHolderUserId() != null && !hold.getHolderUserId().equals(userId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "This slot hold belongs to another customer.");
+        }
+        if (!"RESERVED".equals(hold.getStatus())
+                || (hold.getLockedUntil() != null && !hold.getLockedUntil().isAfter(now))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Your temporary slot hold has expired. Please select a new time slot.");
+        }
+        if (hold.getServiceId() != null && !hold.getServiceId().equals(serviceId)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Selected service does not match the reserved slot hold.");
+        }
+        if (!scheduledDate.equals(hold.getSlotDate()) || !slotStartTime.equals(hold.getStartTime())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Selected date or time does not match the reserved slot hold.");
+        }
+        return hold;
+    }
+
+    private void releaseHoldIfOwnedInNewTx(UUID holdId, String lockToken, UUID userId) {
+        if (holdId == null || lockToken == null || lockToken.isBlank()) return;
+        Runnable action = () -> slotRepository.findById(holdId).ifPresent(slot -> {
+            if ("RESERVED".equals(slot.getStatus())
+                    && slot.getLockToken() != null
+                    && MessageDigest.isEqual(
+                            lockToken.getBytes(StandardCharsets.UTF_8),
+                            slot.getLockToken().getBytes(StandardCharsets.UTF_8))
+                    && (slot.getHolderUserId() == null || slot.getHolderUserId().equals(userId))) {
+                slot.setStatus("CANCELLED");
+                slot.setLockedUntil(Instant.now());
+                slotRepository.save(slot);
+                invalidateSlotAndCalendarCaches(slot.getServiceId(), slot.getSlotDate());
+            }
+        });
+        runInNewTx(action);
+    }
+
+    private void releaseHoldInNewTx(UUID holdId, String newStatus) {
+        if (holdId == null) return;
+        runInNewTx(() -> slotRepository.findById(holdId).ifPresent(slot -> {
+            if ("RESERVED".equals(slot.getStatus())) {
+                slot.setStatus(newStatus);
+                slot.setLockedUntil(Instant.now());
+                slotRepository.save(slot);
+                invalidateSlotAndCalendarCaches(slot.getServiceId(), slot.getSlotDate());
+            }
+        }));
+    }
+
+    private void runInNewTx(Runnable work) {
+        if (transactionManager == null) {
+            try { work.run(); } catch (Exception ignored) {}
+            return;
+        }
+        try {
+            TransactionTemplate tpl = new TransactionTemplate(transactionManager);
+            tpl.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            tpl.executeWithoutResult(status -> work.run());
+        } catch (Exception e) {
+            logger.warn("Hold cleanup in new transaction skipped: {}", e.getMessage());
+        }
+    }
+
+    private void invalidateSlotAndCalendarCaches(UUID serviceId, LocalDate date) {
+        if (redisTemplate != null && serviceId != null && date != null) {
+            try {
+                String pattern = String.format("cache:slots:%s:*:%s*", serviceId, date);
+                org.springframework.data.redis.core.ScanOptions opts =
+                        org.springframework.data.redis.core.ScanOptions.scanOptions().match(pattern).count(100).build();
+                Set<String> keys = new LinkedHashSet<>();
+                try (org.springframework.data.redis.core.Cursor<String> cursor = redisTemplate.scan(opts)) {
+                    if (cursor != null) {
+                        while (cursor.hasNext()) keys.add(cursor.next());
+                    }
+                }
+                if (!keys.isEmpty()) redisTemplate.delete(keys);
+            } catch (Exception ignored) {}
+        }
+        if (availabilityService != null) {
+            availabilityService.invalidateCalendarCache();
+        }
+    }
+
+    private boolean isWorkerEligibleForService(Worker w, ServiceEntity service, UUID subServiceId, Instant now) {
+        if (w == null || w.getWorkerId() == null) return false;
+        if (!Boolean.TRUE.equals(w.getIsVerified())) return false;
+        if (w.getBlockedUntil() != null && w.getBlockedUntil().isAfter(now)) return false;
+        UUID serviceId = service != null ? service.getServiceId() : null;
+        if (!isWorkerEligibilityAllowed(w.getWorkerId(), serviceId, service)) return false;
+        GenderPreference genderPref = service != null && service.getGenderPreference() != null
+                ? service.getGenderPreference() : GenderPreference.ANY;
+        if (genderPref != GenderPreference.ANY) {
+            String wGender = w.getGender() != null ? w.getGender().trim() : "";
+            if (!genderPref.name().equalsIgnoreCase(wGender)) {
+                return false;
+            }
+        }
+        boolean hasExplicitApproval = eligibilityRepository != null && serviceId != null
+                && eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(w.getWorkerId(), serviceId)
+                        .map(wse -> wse.getApprovalStatus() == WorkerEligibilityApprovalStatus.APPROVED)
+                        .orElse(false);
+        if (hasExplicitApproval) return true;
+        if (serviceId != null && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), serviceId)) {
+            return true;
+        }
+        if (subServiceId != null) {
+            return workerServiceLinkRepository.findById_SubServiceId(subServiceId).stream()
+                    .anyMatch(l -> l.getWorker() != null && w.getWorkerId().equals(l.getWorker().getWorkerId()));
+        }
+        return false;
     }
 
     private Worker findBestAvailableWorkerForSlot(ServiceEntity service, UUID subServiceId, LocalDate date,
                                                   Instant start, Instant end,
-                                                  String servicePincode, Double userLat, Double userLng) {
+                                                  int bufferMins, UUID excludeHoldId,
+                                                  Double userLat, Double userLng) {
         Map<UUID, Worker> candidateMap = new LinkedHashMap<>();
         Instant now = Instant.now();
         UUID effectiveServiceId = service != null ? service.getServiceId() : null;
@@ -450,11 +688,11 @@ public class ScheduledBookingService {
                 ? service.getGenderPreference() : GenderPreference.ANY;
 
         List<Worker> eligibleWorkers = new ArrayList<>(candidateMap.values());
+        List<Worker> availableWorkers = new ArrayList<>();
 
-        String cleanPin = servicePincode != null ? servicePincode.replaceAll("\\D", "") : "";
-        List<Worker> exactPincodeMatches = new ArrayList<>();
-        List<Worker> unconstrainedNearbyMatches = new ArrayList<>();
-
+        // NO customer-pincode filtering or pincode-based ranking for scheduled workers.
+        // Eligibility is determined solely by KYC, service qualification, gender preference,
+        // schedule/breaks/time-off, and absence of overlapping bookings or active holds.
         for (Worker w : eligibleWorkers) {
             if (genderPref != GenderPreference.ANY) {
                 String wGender = w.getGender() != null ? w.getGender().trim() : "";
@@ -462,44 +700,17 @@ public class ScheduledBookingService {
                     continue;
                 }
             }
-            if (!availabilityService.isWorkerAvailableForWindow(w.getWorkerId(), start, end)) {
+            if (!availabilityService.isWorkerAvailableForWindow(w.getWorkerId(), start, end, bufferMins, excludeHoldId)) {
                 continue;
             }
-            boolean hasCoords = userLat != null && userLng != null
-                    && w.getCurrentLat() != null && w.getCurrentLng() != null;
-            boolean exactPin = false;
-            if (cleanPin.length() == 6 && w.getWorkingPincodes() != null && !w.getWorkingPincodes().isBlank()) {
-                List<String> pins = Arrays.stream(w.getWorkingPincodes().split("[,;|\\s]+"))
-                        .map(s -> s.replaceAll("\\D", ""))
-                        .filter(s -> !s.isBlank())
-                        .toList();
-                exactPin = pins.contains(cleanPin);
-            }
-            if (hasCoords) {
-                double dist = BookingAssignmentService.calculateHaversineDistance(
-                        userLat, userLng, w.getCurrentLat(), w.getCurrentLng());
-                if (dist <= 20_000.0) {
-                    if (exactPin) {
-                        exactPincodeMatches.add(w);
-                    } else {
-                        unconstrainedNearbyMatches.add(w);
-                    }
-                }
-            } else if (exactPin) {
-                exactPincodeMatches.add(w);
-            } else {
-                unconstrainedNearbyMatches.add(w);
-            }
+            availableWorkers.add(w);
         }
 
-        List<Worker> combined = new ArrayList<>();
-        combined.addAll(exactPincodeMatches);
-        combined.addAll(unconstrainedNearbyMatches);
-        if (combined.isEmpty()) {
+        if (availableWorkers.isEmpty()) {
             return null;
         }
         if (userLat != null && userLng != null) {
-            combined.sort((a, b) -> {
+            availableWorkers.sort((a, b) -> {
                 double distA = (a.getCurrentLat() != null && a.getCurrentLng() != null)
                         ? BookingAssignmentService.calculateHaversineDistance(userLat, userLng, a.getCurrentLat(), a.getCurrentLng())
                         : Double.MAX_VALUE;
@@ -509,7 +720,7 @@ public class ScheduledBookingService {
                 return Double.compare(distA, distB);
             });
         }
-        return combined.get(0);
+        return availableWorkers.get(0);
     }
 
     private boolean isWorkerEligibilityAllowed(UUID workerId, UUID serviceId, ServiceEntity service) {

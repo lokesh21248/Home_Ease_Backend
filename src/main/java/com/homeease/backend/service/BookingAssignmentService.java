@@ -1056,6 +1056,12 @@ public class BookingAssignmentService {
             throw new SecurityException("Unauthorized: Only the assigned worker can start travel.");
         }
 
+        if (booking.getBookingType() == BookingType.SCHEDULED) {
+            throw new com.homeease.backend.exception.TrackingApiException(
+                    com.homeease.backend.exception.TrackingApiException.Code.INVALID_BOOKING_STATE,
+                    "Live travel tracking is disabled for scheduled bookings.");
+        }
+
         if (booking.getStatus() == BookingStage.ACCEPTED || booking.getStatus() == BookingStage.CONFIRMED
                 || booking.getStatus() == BookingStage.ON_THE_WAY) {
             // ON_THE_WAY is retryable: previous versions could update the booking while

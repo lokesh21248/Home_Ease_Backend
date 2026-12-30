@@ -25,10 +25,12 @@ public class SlotHoldDto {
         @NotBlank(message = "Slot time is required (e.g., 10:00 or 10:00 - 11:00)")
         private String slotTime;
 
-        @NotBlank(message = "Pincode is required")
+        /** Optional customer address pincode; never used to filter or rank scheduled workers. */
         private String pincode;
 
         private UUID userId;
+
+        private UUID subServiceId;
 
         private Integer durationMinutes;
 

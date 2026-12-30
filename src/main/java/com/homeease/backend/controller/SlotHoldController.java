@@ -78,7 +78,10 @@ public class SlotHoldController {
     public ResponseEntity<Void> releaseHold(
             @PathVariable("id") UUID holdId,
             @RequestParam("lockToken") String lockToken) {
-        slotHoldService.releaseHold(holdId, lockToken);
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        UserPrincipal signedIn = auth != null && auth.getPrincipal() instanceof UserPrincipal p ? p : null;
+        UUID callerUserId = signedIn != null ? signedIn.getUserId() : null;
+        slotHoldService.releaseHold(holdId, lockToken, callerUserId);
         return ResponseEntity.noContent().build();
     }
 }
