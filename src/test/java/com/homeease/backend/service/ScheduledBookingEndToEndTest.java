@@ -185,6 +185,23 @@ class ScheduledBookingEndToEndTest {
         when(workerRepository.findVerifiedActiveWorkersForService(eq(serviceId), any(Instant.class)))
                 .thenReturn(List.of(worker));
         when(workerServiceLinkRepository.existsByWorkerIdAndServiceId(workerId, serviceId)).thenReturn(true);
+        when(workerServiceLinkRepository.findWorkerIdsByServiceId(serviceId)).thenReturn(List.of(workerId));
+        when(availabilityRepository.findByWorker_WorkerIdIn(anyCollection())).thenAnswer(inv -> {
+            List<WorkerAvailability> list = new java.util.ArrayList<>();
+            for (int dow = 1; dow <= 7; dow++) {
+                list.add(WorkerAvailability.builder()
+                        .worker(worker)
+                        .dayOfWeek(dow)
+                        .isAvailable(true)
+                        .startTime(LocalTime.of(8, 0))
+                        .endTime(LocalTime.of(20, 0))
+                        .breakStartTime(LocalTime.of(13, 0))
+                        .breakEndTime(LocalTime.of(14, 0))
+                        .slotDurationMins(60)
+                        .build());
+            }
+            return list;
+        });
         when(availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(eq(workerId), anyInt()))
                 .thenAnswer(inv -> Optional.of(WorkerAvailability.builder()
                         .worker(worker)
@@ -197,8 +214,13 @@ class ScheduledBookingEndToEndTest {
                         .slotDurationMins(60)
                         .build()));
         when(timeOffRepository.findByWorkerAndDate(eq(workerId), any(LocalDate.class))).thenReturn(List.of());
+        when(timeOffRepository.findOverlappingForWorkers(anyCollection(), any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of());
         when(bookingRepository.findActiveBookingsForWorkerConflictCheck(eq(workerId), anyList())).thenReturn(List.of());
+        when(bookingRepository.findActiveBookingsForWorkersConflictCheck(anyCollection(), anyCollection())).thenReturn(List.of());
         when(slotRepository.findActiveHoldsForWorkersOnDate(anyList(), any(LocalDate.class), any(Instant.class)))
+                .thenReturn(List.of());
+        when(slotRepository.findActiveHoldsForWorkersInDateRange(anyList(), any(LocalDate.class), any(LocalDate.class), any(Instant.class)))
                 .thenReturn(List.of());
         when(slotRepository.findOverlappingActiveHoldsForWorker(eq(workerId), any(), any(), any()))
                 .thenReturn(List.of());
@@ -311,6 +333,8 @@ class ScheduledBookingEndToEndTest {
                 .build();
 
         when(slotRepository.findActiveHoldsForWorkersOnDate(anyList(), eq(tomorrow), any(Instant.class)))
+                .thenReturn(List.of(existingHold));
+        when(slotRepository.findActiveHoldsForWorkersInDateRange(anyList(), eq(tomorrow), eq(tomorrow), any(Instant.class)))
                 .thenReturn(List.of(existingHold));
         when(slotRepository.findOverlappingActiveHoldsForWorker(eq(workerId), any(), any(), any()))
                 .thenReturn(List.of(existingHold));

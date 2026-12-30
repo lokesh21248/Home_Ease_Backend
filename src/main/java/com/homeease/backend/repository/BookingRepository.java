@@ -70,6 +70,14 @@ public interface BookingRepository extends JpaRepository<Booking, UUID>, JpaSpec
             @Param("workerId") UUID workerId,
             @Param("activeStatuses") Collection<BookingStage> activeStatuses);
 
+    @Query("SELECT b FROM Booking b " +
+           "WHERE b.worker.workerId IN :workerIds " +
+           "AND b.status IN :activeStatuses " +
+           "ORDER BY b.scheduledAt ASC")
+    List<Booking> findActiveBookingsForWorkersConflictCheck(
+            @Param("workerIds") Collection<UUID> workerIds,
+            @Param("activeStatuses") Collection<BookingStage> activeStatuses);
+
     /**
      * P0-1 — Pessimistic write lock for concurrent acceptance protection.
      * Issues SELECT ... FOR UPDATE, serialising concurrent worker acceptance

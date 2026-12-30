@@ -1,5 +1,7 @@
 package com.homeease.backend.service;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homeease.backend.dto.BookingDto.AvailableDateDto;
 import com.homeease.backend.dto.BookingDto.AvailableSlotDto;
 import com.homeease.backend.dto.WorkerDto.*;
@@ -23,6 +25,10 @@ public class WorkerAvailabilityService {
     public static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("hh:mm a");
     private static final DateTimeFormatter TIME_24_FORMATTER = DateTimeFormatter.ofPattern("HH:mm");
+    private static final String CALENDAR_INDEX_KEY = "calendar:index:keys";
+    private static final long CALENDAR_DATES_CACHE_TTL_SECONDS = 60;
+    private static final long CALENDAR_SLOTS_CACHE_TTL_SECONDS = 45;
+    private static final ObjectMapper FALLBACK_OBJECT_MAPPER = new ObjectMapper();
 
     private static final List<BookingStage> ACTIVE_STAGES = List.of(
             BookingStage.CONFIRMED,
@@ -58,6 +64,9 @@ public class WorkerAvailabilityService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ServiceDurationRepository serviceDurationRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ObjectMapper objectMapper;
 
     @org.springframework.beans.factory.annotation.Autowired
     public WorkerAvailabilityService(WorkerAvailabilityRepository availabilityRepository,
@@ -324,127 +333,147 @@ public class WorkerAvailabilityService {
         }
     }
 
-    /**
-     * Dynamically fetch available dates for scheduled booking.
-     * Aggregates eligible workers for the service/sub-service, scans next N days in Asia/Kolkata,
-     * factors in admin date overrides, business working hours, and worker availability.
-     */
-    @Transactional(readOnly = true)
-    public List<AvailableDateDto> getAvailableDates(UUID serviceId, UUID subServiceId, int daysAhead) {
-        return getAvailableDates(serviceId, subServiceId, daysAhead, null);
+    private ObjectMapper jsonMapper() {
+        return objectMapper != null ? objectMapper : FALLBACK_OBJECT_MAPPER;
     }
 
-    @Transactional(readOnly = true)
-    public List<AvailableDateDto> getAvailableDates(UUID serviceId, UUID subServiceId, int daysAhead, Integer durationMinutes) {
-        BookingSettings settings = getEffectiveSettings(serviceId);
-        ServiceEntity targetService = (serviceId != null && serviceRepository != null)
-                ? serviceRepository.findById(serviceId).orElse(null) : null;
-        int defaultAdvanceDays = (targetService != null && targetService.getAdvanceBookingDays() != null
-                && targetService.getAdvanceBookingDays() > 0)
-                ? targetService.getAdvanceBookingDays()
-                : (settings.getAdvanceBookingDays() != null ? settings.getAdvanceBookingDays() : 14);
-        int maxDays = (daysAhead > 0 && daysAhead <= 30) ? daysAhead : defaultAdvanceDays;
-        LocalDate today = LocalDate.now(IST_ZONE);
-
-        List<AvailableDateDto> result = new ArrayList<>();
-
-        for (int i = 0; i < maxDays; i++) {
-            LocalDate date = today.plusDays(i);
-            int dayOfWeek = date.getDayOfWeek().getValue(); // 1 = Monday ... 7 = Sunday
-
-            // 1. Check Date Override (Blocked, Holiday)
-            CalendarDateOverride override = getEffectiveDateOverride(serviceId, date);
-            if (override != null && Boolean.TRUE.equals(override.getIsClosed())) {
-                result.add(AvailableDateDto.builder()
-                        .date(date.toString())
-                        .dayName(date.getDayOfWeek().name().substring(0, 3))
-                        .monthName(date.getMonth().name().substring(0, 3))
-                        .dayOfMonth(date.getDayOfMonth())
-                        .available(false)
-                        .availableSlotsCount(0)
-                        .build());
-                continue;
+    private <T> T readCalendarCache(String cacheKey, TypeReference<T> typeRef) {
+        if (redisTemplate == null) return null;
+        try {
+            String cached = redisTemplate.opsForValue().get(cacheKey);
+            if (cached != null && !cached.isBlank()) {
+                return jsonMapper().readValue(cached, typeRef);
             }
+        } catch (Exception e) {
+            logger.warn("Redis calendar cache read failed for key={}: {}", cacheKey, e.getMessage());
+        }
+        return null;
+    }
 
-            // 2. Check Business Working Hours (Closed on this day)
-            BusinessWorkingHours hours = getEffectiveWorkingHours(serviceId, dayOfWeek);
-            if (hours != null && !Boolean.TRUE.equals(hours.getIsOpen())) {
-                result.add(AvailableDateDto.builder()
-                        .date(date.toString())
-                        .dayName(date.getDayOfWeek().name().substring(0, 3))
-                        .monthName(date.getMonth().name().substring(0, 3))
-                        .dayOfMonth(date.getDayOfMonth())
-                        .available(false)
-                        .availableSlotsCount(0)
-                        .build());
-                continue;
+    private void writeCalendarCache(String cacheKey, Object value, long ttlSeconds) {
+        if (redisTemplate == null || value == null) return;
+        try {
+            String json = jsonMapper().writeValueAsString(value);
+            redisTemplate.opsForValue().set(cacheKey, json, ttlSeconds, java.util.concurrent.TimeUnit.SECONDS);
+            redisTemplate.opsForSet().add(CALENDAR_INDEX_KEY, cacheKey);
+            redisTemplate.expire(CALENDAR_INDEX_KEY, Math.max(ttlSeconds * 2, 120), java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            logger.warn("Redis calendar cache write failed for key={}: {}", cacheKey, e.getMessage());
+        }
+    }
+
+    private static final class AvailabilityContext {
+        final ServiceEntity targetService;
+        final Map<LocalDate, CalendarDateOverride> overridesByDate;
+        final Map<Integer, BusinessWorkingHours> businessHoursByDay;
+        final List<Worker> eligibleWorkers;
+        final Map<UUID, Map<Integer, WorkerAvailability>> workerAvailByWorkerAndDay;
+        final Map<UUID, List<WorkerTimeOff>> timeOffsByWorker;
+        final Map<UUID, List<Booking>> bookingsByWorker;
+        final Map<UUID, Map<LocalDate, List<BookingSlot>>> holdsByWorkerAndDate;
+        final ZonedDateTime nowIst;
+        final int effectiveServiceDurationMins;
+        final int stepMinutes;
+        final int bufferDurationMins;
+        final int maxCapacity;
+        final int minNoticeMins;
+
+        AvailabilityContext(ServiceEntity targetService,
+                            Map<LocalDate, CalendarDateOverride> overridesByDate,
+                            Map<Integer, BusinessWorkingHours> businessHoursByDay,
+                            List<Worker> eligibleWorkers,
+                            Map<UUID, Map<Integer, WorkerAvailability>> workerAvailByWorkerAndDay,
+                            Map<UUID, List<WorkerTimeOff>> timeOffsByWorker,
+                            Map<UUID, List<Booking>> bookingsByWorker,
+                            Map<UUID, Map<LocalDate, List<BookingSlot>>> holdsByWorkerAndDate,
+                            ZonedDateTime nowIst,
+                            int effectiveServiceDurationMins,
+                            int stepMinutes,
+                            int bufferDurationMins,
+                            int maxCapacity,
+                            int minNoticeMins) {
+            this.targetService = targetService;
+            this.overridesByDate = overridesByDate;
+            this.businessHoursByDay = businessHoursByDay;
+            this.eligibleWorkers = eligibleWorkers;
+            this.workerAvailByWorkerAndDay = workerAvailByWorkerAndDay;
+            this.timeOffsByWorker = timeOffsByWorker;
+            this.bookingsByWorker = bookingsByWorker;
+            this.holdsByWorkerAndDate = holdsByWorkerAndDate;
+            this.nowIst = nowIst;
+            this.effectiveServiceDurationMins = effectiveServiceDurationMins;
+            this.stepMinutes = stepMinutes;
+            this.bufferDurationMins = bufferDurationMins;
+            this.maxCapacity = maxCapacity;
+            this.minNoticeMins = minNoticeMins;
+        }
+    }
+
+    private AvailabilityContext loadAvailabilityContext(LocalDate startDate,
+                                                        LocalDate endDate,
+                                                        UUID serviceId,
+                                                        UUID subServiceId,
+                                                        String pincode,
+                                                        Integer requestedDurationMinutes,
+                                                        ServiceEntity preloadedService,
+                                                        BookingSettings preloadedSettings) {
+        ServiceEntity targetService = preloadedService != null
+                ? preloadedService
+                : ((serviceId != null && serviceRepository != null)
+                        ? serviceRepository.findById(serviceId).orElse(null)
+                        : null);
+        BookingSettings settings = preloadedSettings != null ? preloadedSettings : getEffectiveSettings(serviceId);
+
+        // 1. Batch overrides across [startDate, endDate] (1 query)
+        Map<LocalDate, CalendarDateOverride> overridesByDate = new HashMap<>();
+        if (overrideRepository != null) {
+            List<CalendarDateOverride> overrides = (serviceId != null)
+                    ? overrideRepository.findApplicableOverridesInRange(serviceId, startDate, endDate)
+                    : overrideRepository.findByServiceIsNullAndOverrideDateBetweenOrderByOverrideDateAsc(startDate, endDate);
+            if (overrides != null) {
+                for (CalendarDateOverride ov : overrides) {
+                    if (ov != null && ov.getOverrideDate() != null) {
+                        // ORDER BY serviceId NULLS LAST guarantees service-specific override wins over global null
+                        overridesByDate.putIfAbsent(ov.getOverrideDate(), ov);
+                    }
+                }
             }
+        }
 
-            // 3. Check open slots count for this date
-            List<AvailableSlotDto> slots = getAvailableTimeSlots(date, serviceId, subServiceId, null, durationMinutes);
-            long availableSlotsCount = slots.stream().filter(s -> Boolean.TRUE.equals(s.getAvailable())).count();
-
-            result.add(AvailableDateDto.builder()
-                    .date(date.toString())
-                    .dayName(date.getDayOfWeek().name().substring(0, 3))
-                    .monthName(date.getMonth().name().substring(0, 3))
-                    .dayOfMonth(date.getDayOfMonth())
-                    .available(availableSlotsCount > 0)
-                    .availableSlotsCount((int) availableSlotsCount)
+        // 2. Batch business working hours for all 7 weekdays (1-2 queries)
+        Map<Integer, BusinessWorkingHours> businessHoursByDay = new HashMap<>();
+        if (workingHoursRepository != null) {
+            List<BusinessWorkingHours> globalHours = workingHoursRepository.findByServiceIsNullOrderByDayOfWeekAsc();
+            if (globalHours != null) {
+                for (BusinessWorkingHours h : globalHours) {
+                    if (h != null && h.getDayOfWeek() != null) {
+                        businessHoursByDay.put(h.getDayOfWeek(), h);
+                    }
+                }
+            }
+            if (serviceId != null) {
+                List<BusinessWorkingHours> svcHours = workingHoursRepository.findByService_ServiceIdOrderByDayOfWeekAsc(serviceId);
+                if (svcHours != null) {
+                    for (BusinessWorkingHours h : svcHours) {
+                        if (h != null && h.getDayOfWeek() != null) {
+                            businessHoursByDay.put(h.getDayOfWeek(), h);
+                        }
+                    }
+                }
+            }
+        }
+        for (int dow = 1; dow <= 7; dow++) {
+            final int d = dow;
+            businessHoursByDay.computeIfAbsent(d, k -> BusinessWorkingHours.builder()
+                    .dayOfWeek(d)
+                    .isOpen(d <= 6)
+                    .openTime(LocalTime.of(8, 0))
+                    .closeTime(LocalTime.of(20, 0))
+                    .breakStartTime(LocalTime.of(13, 0))
+                    .breakEndTime(LocalTime.of(14, 0))
                     .build());
         }
 
-        return result;
-    }
-
-    /**
-     * Dynamically calculates available time slots for a given date from actual worker schedules
-     * and admin business configuration. Never returns hardcoded slots.
-     * Validates:
-     *  - Admin date overrides (holidays, special hours, blocked windows)
-     *  - Business working hours & business lunch breaks
-     *  - Worker weekly shift availability
-     *  - Worker vacations/time-off
-     *  - Worker overlapping bookings in database
-     *  - Maximum booking capacity per slot
-     *  - Minimum booking notice buffer for same-day bookings
-     */
-    @Transactional(readOnly = true)
-    public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId) {
-        return getAvailableTimeSlots(date, serviceId, subServiceId, null);
-    }
-
-    @Transactional(readOnly = true)
-    public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId, String pincode) {
-        return getAvailableTimeSlots(date, serviceId, subServiceId, pincode, null);
-    }
-
-    @Transactional(readOnly = true)
-    public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId, String pincode, Integer requestedDurationMinutes) {
-        int dayOfWeek = date.getDayOfWeek().getValue();
-
-        // 1. Check Date Override (completely closed)
-        CalendarDateOverride override = getEffectiveDateOverride(serviceId, date);
-        if (override != null && Boolean.TRUE.equals(override.getIsClosed())) {
-            return Collections.emptyList();
-        }
-
-        // 2. Check Business Working Hours (business closed on this weekday)
-        BusinessWorkingHours businessHours = getEffectiveWorkingHours(serviceId, dayOfWeek);
-        if (businessHours != null && !Boolean.TRUE.equals(businessHours.getIsOpen())) {
-            return Collections.emptyList();
-        }
-
-        // 3. Find eligible active workers (filtered by pincode when supplied)
-        List<Worker> eligibleWorkers = findEligibleWorkers(serviceId, subServiceId, pincode);
-        if (eligibleWorkers.isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        // 4. Booking Settings (merged with V29/V30 ServiceEntity duration + buffer overrides)
-        BookingSettings settings = getEffectiveSettings(serviceId);
-        ServiceEntity targetService = (serviceId != null && serviceRepository != null)
-                ? serviceRepository.findById(serviceId).orElse(null) : null;
         int defaultServiceDurationMins = settings.getSlotDurationMins() != null ? settings.getSlotDurationMins() : 60;
         if (targetService != null) {
             if (targetService.getDefaultDurationMinutes() != null && targetService.getDefaultDurationMinutes() >= 1) {
@@ -468,7 +497,109 @@ public class WorkerAvailabilityService {
                 ? targetService.getMinNoticeMinutes()
                 : (settings.getMinBookingNoticeMins() != null ? settings.getMinBookingNoticeMins() : 30);
 
-        // 5. Operating Window Boundaries
+        ZonedDateTime nowIst = ZonedDateTime.now(IST_ZONE);
+
+        // 3. Batch eligible workers (no per-worker DB queries)
+        List<Worker> eligibleWorkers = findEligibleWorkers(serviceId, subServiceId, pincode, targetService);
+        if (eligibleWorkers.isEmpty()) {
+            return new AvailabilityContext(
+                    targetService, overridesByDate, businessHoursByDay, Collections.emptyList(),
+                    Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(),
+                    nowIst, effectiveServiceDurationMins, stepMinutes, bufferDurationMins, maxCapacity, minNoticeMins);
+        }
+
+        List<UUID> eligibleWorkerIds = new ArrayList<>(eligibleWorkers.size());
+        for (Worker w : eligibleWorkers) {
+            if (w != null && w.getWorkerId() != null) {
+                eligibleWorkerIds.add(w.getWorkerId());
+            }
+        }
+
+        // 4. Batch worker weekly schedules (1 query)
+        Map<UUID, Map<Integer, WorkerAvailability>> workerAvailByWorkerAndDay = new HashMap<>();
+        if (availabilityRepository != null && !eligibleWorkerIds.isEmpty()) {
+            List<WorkerAvailability> allAvail = availabilityRepository.findByWorker_WorkerIdIn(eligibleWorkerIds);
+            if (allAvail != null) {
+                for (WorkerAvailability wa : allAvail) {
+                    if (wa != null && wa.getWorker() != null && wa.getWorker().getWorkerId() != null && wa.getDayOfWeek() != null) {
+                        workerAvailByWorkerAndDay
+                                .computeIfAbsent(wa.getWorker().getWorkerId(), k -> new HashMap<>())
+                                .put(wa.getDayOfWeek(), wa);
+                    }
+                }
+            }
+        }
+
+        // 5. Batch worker time off across [startDate, endDate] (1 query)
+        Map<UUID, List<WorkerTimeOff>> timeOffsByWorker = new HashMap<>();
+        if (timeOffRepository != null && !eligibleWorkerIds.isEmpty()) {
+            List<WorkerTimeOff> allLeaves = timeOffRepository.findOverlappingForWorkers(eligibleWorkerIds, startDate, endDate);
+            if (allLeaves != null) {
+                for (WorkerTimeOff to : allLeaves) {
+                    if (to != null && to.getWorker() != null && to.getWorker().getWorkerId() != null) {
+                        timeOffsByWorker
+                                .computeIfAbsent(to.getWorker().getWorkerId(), k -> new ArrayList<>())
+                                .add(to);
+                    }
+                }
+            }
+        }
+
+        // 6. Batch active bookings for all eligible workers (1 query; empty list = proven idle, zero per-slot COUNT queries)
+        Map<UUID, List<Booking>> bookingsByWorker = new HashMap<>();
+        if (bookingRepository != null && !eligibleWorkerIds.isEmpty()) {
+            List<Booking> allBookings = bookingRepository.findActiveBookingsForWorkersConflictCheck(eligibleWorkerIds, ACTIVE_STAGES);
+            if (allBookings != null) {
+                for (Booking b : allBookings) {
+                    if (b != null && b.getWorker() != null && b.getWorker().getWorkerId() != null) {
+                        bookingsByWorker
+                                .computeIfAbsent(b.getWorker().getWorkerId(), k -> new ArrayList<>())
+                                .add(b);
+                    }
+                }
+            }
+        }
+
+        // 7. Batch active unexpired slot holds across [startDate, endDate] (1 query)
+        Map<UUID, Map<LocalDate, List<BookingSlot>>> holdsByWorkerAndDate = new HashMap<>();
+        if (slotRepository != null && !eligibleWorkerIds.isEmpty()) {
+            List<BookingSlot> allHolds = slotRepository.findActiveHoldsForWorkersInDateRange(
+                    eligibleWorkerIds, startDate, endDate, nowIst.toInstant());
+            if (allHolds != null) {
+                for (BookingSlot hold : allHolds) {
+                    if (hold != null && hold.getWorker() != null && hold.getWorker().getWorkerId() != null && hold.getSlotDate() != null) {
+                        holdsByWorkerAndDate
+                                .computeIfAbsent(hold.getWorker().getWorkerId(), k -> new HashMap<>())
+                                .computeIfAbsent(hold.getSlotDate(), k -> new ArrayList<>())
+                                .add(hold);
+                    }
+                }
+            }
+        }
+
+        return new AvailabilityContext(
+                targetService, overridesByDate, businessHoursByDay, eligibleWorkers,
+                workerAvailByWorkerAndDay, timeOffsByWorker, bookingsByWorker, holdsByWorkerAndDate,
+                nowIst, effectiveServiceDurationMins, stepMinutes, bufferDurationMins, maxCapacity, minNoticeMins);
+    }
+
+    private List<AvailableSlotDto> computeSlotsForDate(LocalDate date, AvailabilityContext ctx) {
+        int dayOfWeek = date.getDayOfWeek().getValue();
+
+        CalendarDateOverride override = ctx.overridesByDate.get(date);
+        if (override != null && Boolean.TRUE.equals(override.getIsClosed())) {
+            return Collections.emptyList();
+        }
+
+        BusinessWorkingHours businessHours = ctx.businessHoursByDay.get(dayOfWeek);
+        if (businessHours != null && !Boolean.TRUE.equals(businessHours.getIsOpen())) {
+            return Collections.emptyList();
+        }
+
+        if (ctx.eligibleWorkers.isEmpty()) {
+            return Collections.emptyList();
+        }
+
         LocalTime minStart = (override != null && override.getCustomOpenTime() != null)
                 ? override.getCustomOpenTime()
                 : (businessHours != null ? businessHours.getOpenTime() : LocalTime.of(8, 0));
@@ -476,15 +607,28 @@ public class WorkerAvailabilityService {
                 ? override.getCustomCloseTime()
                 : (businessHours != null ? businessHours.getCloseTime() : LocalTime.of(20, 0));
 
-        // 6. Collect worker availability rules for this day of week
+        // Collect eligible workers scheduled & not on leave on this date
         Map<UUID, WorkerAvailability> workerAvailMap = new HashMap<>();
-        for (Worker w : eligibleWorkers) {
-            Optional<WorkerAvailability> waOpt = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(w.getWorkerId(), dayOfWeek);
-            if (waOpt.isPresent() && Boolean.TRUE.equals(waOpt.get().getIsAvailable())) {
-                workerAvailMap.put(w.getWorkerId(), waOpt.get());
-            } else if (waOpt.isEmpty() && dayOfWeek <= 6) {
-                // Default schedule if unconfigured
-                workerAvailMap.put(w.getWorkerId(), WorkerAvailability.builder()
+        for (Worker w : ctx.eligibleWorkers) {
+            UUID workerId = w.getWorkerId();
+            if (workerId == null) continue;
+            List<WorkerTimeOff> leaves = ctx.timeOffsByWorker.getOrDefault(workerId, Collections.emptyList());
+            boolean onLeave = false;
+            for (WorkerTimeOff leave : leaves) {
+                if (leave.getStartDate() != null && leave.getEndDate() != null
+                        && !date.isBefore(leave.getStartDate()) && !date.isAfter(leave.getEndDate())) {
+                    onLeave = true;
+                    break;
+                }
+            }
+            if (onLeave) continue;
+
+            Map<Integer, WorkerAvailability> byDay = ctx.workerAvailByWorkerAndDay.get(workerId);
+            WorkerAvailability wa = (byDay != null) ? byDay.get(dayOfWeek) : null;
+            if (wa != null && Boolean.TRUE.equals(wa.getIsAvailable())) {
+                workerAvailMap.put(workerId, wa);
+            } else if (wa == null && dayOfWeek <= 6) {
+                workerAvailMap.put(workerId, WorkerAvailability.builder()
                         .worker(w)
                         .dayOfWeek(dayOfWeek)
                         .isAvailable(true)
@@ -497,55 +641,22 @@ public class WorkerAvailabilityService {
             }
         }
 
-        // 7. Filter out workers who have time off on this date
-        Set<UUID> workersOnLeave = new HashSet<>();
-        for (UUID workerId : workerAvailMap.keySet()) {
-            List<WorkerTimeOff> leaves = timeOffRepository.findByWorkerAndDate(workerId, date);
-            if (!leaves.isEmpty()) {
-                workersOnLeave.add(workerId);
-            }
-        }
-
-        Set<UUID> activeWorkerIds = new HashSet<>(workerAvailMap.keySet());
-        activeWorkerIds.removeAll(workersOnLeave);
-
-        if (activeWorkerIds.isEmpty()) {
+        if (workerAvailMap.isEmpty()) {
             return Collections.emptyList();
         }
 
-        // 8. Current IST timestamp buffer check for same-day bookings
-        ZonedDateTime nowIst = ZonedDateTime.now(IST_ZONE);
-        boolean isToday = date.equals(nowIst.toLocalDate());
-        LocalTime minimumBookingTime = nowIst.toLocalTime().plusMinutes(minNoticeMins);
-
-        // Preload active bookings for eligible workers in one pass for accurate buffered overlap detection
-        Map<UUID, List<Booking>> workerBookingsMap = new HashMap<>();
-        for (UUID wId : activeWorkerIds) {
-            List<Booking> list = bookingRepository.findActiveBookingsForWorkerConflictCheck(wId, ACTIVE_STAGES);
-            workerBookingsMap.put(wId, list != null ? list : Collections.emptyList());
-        }
-
-        // Preload active unexpired temporary slot holds for these workers on this date so held slots are reflected immediately
-        Map<UUID, List<BookingSlot>> workerHoldsMap = new HashMap<>();
-        if (slotRepository != null && !activeWorkerIds.isEmpty()) {
-            List<BookingSlot> activeHolds = slotRepository.findActiveHoldsForWorkersOnDate(
-                    new ArrayList<>(activeWorkerIds), date, nowIst.toInstant());
-            if (activeHolds != null) {
-                for (BookingSlot hold : activeHolds) {
-                    if (hold.getWorker() != null && hold.getWorker().getWorkerId() != null) {
-                        workerHoldsMap.computeIfAbsent(hold.getWorker().getWorkerId(), k -> new ArrayList<>()).add(hold);
-                    }
-                }
-            }
-        }
+        boolean isToday = date.equals(ctx.nowIst.toLocalDate());
+        LocalTime minimumBookingTime = ctx.nowIst.toLocalTime().plusMinutes(ctx.minNoticeMins);
+        Instant nowInstant = ctx.nowIst.toInstant();
+        Duration holdBuf = Duration.ofMinutes(Math.max(0, ctx.bufferDurationMins));
 
         List<AvailableSlotDto> slots = new ArrayList<>();
         LocalTime current = minStart;
 
-        while (!current.plusMinutes(effectiveServiceDurationMins).isAfter(maxEnd)) {
+        while (!current.plusMinutes(ctx.effectiveServiceDurationMins).isAfter(maxEnd)) {
             LocalTime slotStart = current;
-            LocalTime slotEnd = current.plusMinutes(effectiveServiceDurationMins);
-            LocalTime nextStep = current.plusMinutes(stepMinutes);
+            LocalTime slotEnd = current.plusMinutes(ctx.effectiveServiceDurationMins);
+            LocalTime nextStep = current.plusMinutes(ctx.stepMinutes);
             if (!nextStep.isAfter(current)) {
                 break;
             }
@@ -565,44 +676,39 @@ public class WorkerAvailabilityService {
                 }
             }
 
-            // Compute Instant window for this slot in IST including worker buffer
             Instant startInstant = date.atTime(slotStart).atZone(IST_ZONE).toInstant();
             Instant endInstant = date.atTime(slotEnd).atZone(IST_ZONE).toInstant();
-            Instant bufferedEndInstant = endInstant.plus(Duration.ofMinutes(bufferDurationMins));
+            Instant bufferedEndInstant = endInstant.plus(holdBuf);
 
-            // Count eligible available workers for this specific slot
             int availableCount = 0;
             if (!isBusinessBreak && !isBlockedWindow) {
-                for (UUID workerId : activeWorkerIds) {
-                    WorkerAvailability wa = workerAvailMap.get(workerId);
-                    // Check if slot falls in worker's shift
+                for (Map.Entry<UUID, WorkerAvailability> entry : workerAvailMap.entrySet()) {
+                    UUID workerId = entry.getKey();
+                    WorkerAvailability wa = entry.getValue();
                     if (slotStart.isBefore(wa.getStartTime()) || slotEnd.isAfter(wa.getEndTime())) {
                         continue;
                     }
-                    // Check if slot overlaps with worker's break
                     if (wa.getBreakStartTime() != null && wa.getBreakEndTime() != null) {
                         if (slotStart.isBefore(wa.getBreakEndTime()) && slotEnd.isAfter(wa.getBreakStartTime())) {
                             continue;
                         }
                     }
-                    // Buffer-aware check against worker's active bookings
-                    List<Booking> workerBookings = workerBookingsMap.getOrDefault(workerId, Collections.emptyList());
-                    boolean conflict;
-                    if (!workerBookings.isEmpty()) {
-                        conflict = workerBookings.stream().anyMatch(held ->
-                                !WorkerBusyRules.isAbandoned(held, nowIst.toInstant())
-                                        && WorkerBusyRules.windowsOverlap(
-                                                held.getScheduledAt(),
-                                                WorkerBusyRules.endWithBufferOf(held),
-                                                startInstant,
-                                                bufferedEndInstant));
-                    } else {
-                        conflict = bookingRepository.countOverlappingBookings(workerId, startInstant, bufferedEndInstant, ACTIVE_STAGES) > 0;
-                    }
+
+                    List<Booking> workerBookings = ctx.bookingsByWorker.getOrDefault(workerId, Collections.emptyList());
+                    boolean conflict = !workerBookings.isEmpty() && workerBookings.stream().anyMatch(held ->
+                            !WorkerBusyRules.isAbandoned(held, nowInstant)
+                                    && WorkerBusyRules.windowsOverlap(
+                                            held.getScheduledAt(),
+                                            WorkerBusyRules.endWithBufferOf(held),
+                                            startInstant,
+                                            bufferedEndInstant));
+
                     if (!conflict) {
-                        List<BookingSlot> workerHolds = workerHoldsMap.getOrDefault(workerId, Collections.emptyList());
-                        Duration holdBuf = Duration.ofMinutes(Math.max(0, bufferDurationMins));
-                        conflict = workerHolds.stream().anyMatch(hold ->
+                        Map<LocalDate, List<BookingSlot>> workerHoldsByDate = ctx.holdsByWorkerAndDate.get(workerId);
+                        List<BookingSlot> workerHolds = (workerHoldsByDate != null)
+                                ? workerHoldsByDate.getOrDefault(date, Collections.emptyList())
+                                : Collections.emptyList();
+                        conflict = !workerHolds.isEmpty() && workerHolds.stream().anyMatch(hold ->
                                 hold.getStartTimestamp() != null && hold.getEndTimestamp() != null
                                         && WorkerBusyRules.windowsOverlap(
                                                 hold.getStartTimestamp(),
@@ -616,7 +722,6 @@ public class WorkerAvailabilityService {
                 }
             }
 
-            // Slot is available if at least 1 worker is free AND (if today) slot hasn't passed
             boolean isTimeValid = !isToday || slotStart.isAfter(minimumBookingTime);
             boolean isSlotAvailable = isTimeValid && !isBusinessBreak && !isBlockedWindow && availableCount > 0;
 
@@ -640,12 +745,124 @@ public class WorkerAvailabilityService {
                     .endTime(slotEnd.format(TIME_24_FORMATTER))
                     .available(isSlotAvailable)
                     .period(period)
-                    .availableWorkersCount(Math.min(availableCount, maxCapacity))
-                    .durationMinutes(effectiveServiceDurationMins)
+                    .availableWorkersCount(Math.min(availableCount, ctx.maxCapacity))
+                    .durationMinutes(ctx.effectiveServiceDurationMins)
                     .reason(reason)
                     .build());
         }
 
+        return slots;
+    }
+
+    /**
+     * Dynamically fetch available dates for scheduled booking.
+     * Uses one batched DB context load across the entire date window plus short-TTL Redis caching
+     * (invalidated immediately on holds, bookings, cancellations, reschedules, and admin overrides).
+     */
+    @Transactional(readOnly = true)
+    public List<AvailableDateDto> getAvailableDates(UUID serviceId, UUID subServiceId, int daysAhead) {
+        return getAvailableDates(serviceId, subServiceId, daysAhead, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AvailableDateDto> getAvailableDates(UUID serviceId, UUID subServiceId, int daysAhead, Integer durationMinutes) {
+        LocalDate today = LocalDate.now(IST_ZONE);
+        ServiceEntity preloadedService = null;
+        BookingSettings preloadedSettings = null;
+        int maxDays;
+        if (daysAhead > 0 && daysAhead <= 30) {
+            maxDays = daysAhead;
+        } else {
+            preloadedSettings = getEffectiveSettings(serviceId);
+            preloadedService = (serviceId != null && serviceRepository != null)
+                    ? serviceRepository.findById(serviceId).orElse(null)
+                    : null;
+            int defaultAdvanceDays = (preloadedService != null && preloadedService.getAdvanceBookingDays() != null
+                    && preloadedService.getAdvanceBookingDays() > 0)
+                    ? preloadedService.getAdvanceBookingDays()
+                    : (preloadedSettings.getAdvanceBookingDays() != null ? preloadedSettings.getAdvanceBookingDays() : 14);
+            maxDays = defaultAdvanceDays;
+        }
+
+        int durKey = (durationMinutes != null && durationMinutes >= 1) ? durationMinutes : 0;
+        String cacheKey = String.format("calendar:dates:%s:%s:%d:%d:%s",
+                serviceId != null ? serviceId : "ALL",
+                subServiceId != null ? subServiceId : "ALL",
+                maxDays,
+                durKey,
+                today);
+
+        List<AvailableDateDto> cached = readCalendarCache(cacheKey, new TypeReference<List<AvailableDateDto>>() {});
+        if (cached != null) {
+            return cached;
+        }
+
+        long startMs = System.currentTimeMillis();
+        LocalDate endDate = today.plusDays(Math.max(0, maxDays - 1));
+        AvailabilityContext ctx = loadAvailabilityContext(
+                today, endDate, serviceId, subServiceId, null, durationMinutes, preloadedService, preloadedSettings);
+
+        List<AvailableDateDto> result = new ArrayList<>(maxDays);
+        for (int i = 0; i < maxDays; i++) {
+            LocalDate date = today.plusDays(i);
+            List<AvailableSlotDto> slots = computeSlotsForDate(date, ctx);
+            long availableSlotsCount = slots.stream().filter(s -> Boolean.TRUE.equals(s.getAvailable())).count();
+
+            result.add(AvailableDateDto.builder()
+                    .date(date.toString())
+                    .dayName(date.getDayOfWeek().name().substring(0, 3))
+                    .monthName(date.getMonth().name().substring(0, 3))
+                    .dayOfMonth(date.getDayOfMonth())
+                    .available(availableSlotsCount > 0)
+                    .availableSlotsCount((int) availableSlotsCount)
+                    .build());
+        }
+
+        writeCalendarCache(cacheKey, result, CALENDAR_DATES_CACHE_TTL_SECONDS);
+        logger.debug("[CALENDAR_DATES_COMPUTED] serviceId={}, days={}, workers={}, elapsedMs={}",
+                serviceId, maxDays, ctx.eligibleWorkers.size(), System.currentTimeMillis() - startMs);
+        return result;
+    }
+
+    /**
+     * Dynamically calculates available time slots for a given date from actual worker schedules
+     * and admin business configuration. Never returns hardcoded slots.
+     * Uses batched queries + short-TTL Redis cache invalidated on every mutation.
+     */
+    @Transactional(readOnly = true)
+    public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId) {
+        return getAvailableTimeSlots(date, serviceId, subServiceId, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId, String pincode) {
+        return getAvailableTimeSlots(date, serviceId, subServiceId, pincode, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId, String pincode, Integer requestedDurationMinutes) {
+        int durKey = (requestedDurationMinutes != null && requestedDurationMinutes >= 1) ? requestedDurationMinutes : 0;
+        String pinKey = (pincode != null && !pincode.isBlank()) ? pincode.trim().replaceAll("\\D", "") : "GLOBAL";
+        String cacheKey = String.format("calendar:slots:%s:%s:%s:%s:%d",
+                serviceId != null ? serviceId : "ALL",
+                subServiceId != null ? subServiceId : "ALL",
+                pinKey,
+                date,
+                durKey);
+
+        List<AvailableSlotDto> cached = readCalendarCache(cacheKey, new TypeReference<List<AvailableSlotDto>>() {});
+        if (cached != null) {
+            return cached;
+        }
+
+        long startMs = System.currentTimeMillis();
+        AvailabilityContext ctx = loadAvailabilityContext(
+                date, date, serviceId, subServiceId, pincode, requestedDurationMinutes, null, null);
+        List<AvailableSlotDto> slots = computeSlotsForDate(date, ctx);
+
+        writeCalendarCache(cacheKey, slots, CALENDAR_SLOTS_CACHE_TTL_SECONDS);
+        logger.debug("[CALENDAR_SLOTS_COMPUTED] date={}, serviceId={}, workers={}, slots={}, elapsedMs={}",
+                date, serviceId, ctx.eligibleWorkers.size(), slots.size(), System.currentTimeMillis() - startMs);
         return slots;
     }
 
@@ -859,6 +1076,10 @@ public class WorkerAvailabilityService {
     }
 
     private List<Worker> findEligibleWorkers(UUID serviceId, UUID subServiceId, String pincode) {
+        return findEligibleWorkers(serviceId, subServiceId, pincode, null);
+    }
+
+    private List<Worker> findEligibleWorkers(UUID serviceId, UUID subServiceId, String pincode, ServiceEntity preloadedService) {
         Map<UUID, Worker> matched = new LinkedHashMap<>();
 
         if (subServiceId != null) {
@@ -878,21 +1099,34 @@ public class WorkerAvailabilityService {
                     .orElse(null);
         }
 
+        // Batch eligibility lookup (1 query instead of 1 + N queries)
+        Map<UUID, com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus> eligibilityStatusByWorker = new HashMap<>();
         if (effectiveServiceId != null) {
             if (eligibilityRepository != null) {
-                for (WorkerServiceEligibility wse : eligibilityRepository.findByService_ServiceIdAndApprovalStatus(
-                        effectiveServiceId, com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus.APPROVED)) {
-                    Worker w = wse.getWorker();
-                    if (w != null && w.getWorkerId() != null && Boolean.TRUE.equals(w.getIsVerified())) {
-                        matched.putIfAbsent(w.getWorkerId(), w);
+                List<WorkerServiceEligibility> allEligibilities =
+                        eligibilityRepository.findByService_ServiceIdOrderByUpdatedAtDesc(effectiveServiceId);
+                if (allEligibilities != null) {
+                    for (WorkerServiceEligibility wse : allEligibilities) {
+                        if (wse == null || wse.getWorker() == null || wse.getWorker().getWorkerId() == null) continue;
+                        UUID wId = wse.getWorker().getWorkerId();
+                        eligibilityStatusByWorker.putIfAbsent(wId, wse.getApprovalStatus());
+                        if (wse.getApprovalStatus() == com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus.APPROVED
+                                && Boolean.TRUE.equals(wse.getWorker().getIsVerified())) {
+                            matched.putIfAbsent(wId, wse.getWorker());
+                        }
                     }
                 }
             }
-            for (Worker w : workerRepository.findVerifiedActiveWorkersForService(effectiveServiceId, Instant.now())) {
-                if (w != null && w.getWorkerId() != null && !matched.containsKey(w.getWorkerId())
-                        && Boolean.TRUE.equals(w.getIsVerified())
-                        && workerServiceLinkRepository.existsByWorkerIdAndServiceId(w.getWorkerId(), effectiveServiceId)) {
-                    matched.put(w.getWorkerId(), w);
+            List<Worker> activeForSvc = workerRepository.findVerifiedActiveWorkersForService(effectiveServiceId, Instant.now());
+            if (activeForSvc != null && !activeForSvc.isEmpty()) {
+                List<UUID> linkedIds = workerServiceLinkRepository.findWorkerIdsByServiceId(effectiveServiceId);
+                Set<UUID> linkedWorkerIds = linkedIds != null ? new HashSet<>(linkedIds) : Collections.emptySet();
+                for (Worker w : activeForSvc) {
+                    if (w != null && w.getWorkerId() != null && !matched.containsKey(w.getWorkerId())
+                            && Boolean.TRUE.equals(w.getIsVerified())
+                            && linkedWorkerIds.contains(w.getWorkerId())) {
+                        matched.put(w.getWorkerId(), w);
+                    }
                 }
             }
         } else if (subServiceId == null) {
@@ -903,8 +1137,11 @@ public class WorkerAvailabilityService {
             }
         }
 
-        ServiceEntity targetService = (effectiveServiceId != null && serviceRepository != null)
-                ? serviceRepository.findById(effectiveServiceId).orElse(null) : null;
+        ServiceEntity targetService = (preloadedService != null && (effectiveServiceId == null || effectiveServiceId.equals(preloadedService.getServiceId())))
+                ? preloadedService
+                : ((effectiveServiceId != null && serviceRepository != null)
+                        ? serviceRepository.findById(effectiveServiceId).orElse(null)
+                        : null);
         com.homeease.backend.model.enums.GenderPreference genderPref =
                 (targetService != null && targetService.getGenderPreference() != null)
                         ? targetService.getGenderPreference()
@@ -915,11 +1152,10 @@ public class WorkerAvailabilityService {
         List<Worker> raw = matched.values().stream()
                 .filter(w -> {
                     if (filterServiceId != null && eligibilityRepository != null) {
-                        Optional<WorkerServiceEligibility> wse =
-                                eligibilityRepository.findByWorker_WorkerIdAndService_ServiceId(w.getWorkerId(), filterServiceId);
-                        if (wse.isPresent()) {
-                            if (wse.get().getApprovalStatus()
-                                    != com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus.APPROVED) {
+                        com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus status =
+                                eligibilityStatusByWorker.get(w.getWorkerId());
+                        if (status != null) {
+                            if (status != com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus.APPROVED) {
                                 return false;
                             }
                         } else if (restrictedService) {
