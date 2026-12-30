@@ -89,6 +89,13 @@ public class WorkerStreamService {
                 logger.debug("Ping ignored: worker {} is unknown, offline, unverified or blocked", workerId);
                 return false;
             }
+        } else if (worker != null) {
+            boolean verifiedAndUnblocked = Boolean.TRUE.equals(worker.getIsVerified())
+                    && (worker.getBlockedUntil() == null || !worker.getBlockedUntil().isAfter(Instant.now()));
+            if (!verifiedAndUnblocked || Boolean.FALSE.equals(worker.getIsOnline())) {
+                logger.debug("Ping ignored: worker {} is offline, unverified or blocked", workerId);
+                return false;
+            }
         }
 
         UUID canonicalWorkerId = worker != null ? worker.getWorkerId() : workerId;
