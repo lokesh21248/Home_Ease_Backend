@@ -200,11 +200,22 @@ public class BookingController {
     public ResponseEntity<List<AvailableDateDto>> getAvailableDates(
             @RequestParam(value = "serviceId", required = false) UUID serviceId,
             @RequestParam(value = "subServiceId", required = false) UUID subServiceId,
+            @RequestParam(value = "pincode", required = false) String pincode,
             @RequestParam(value = "days", defaultValue = "14") int days,
             @RequestParam(value = "durationMinutes", required = false) Integer durationMinutes,
             @RequestParam(value = "requestedDurationMinutes", required = false) Integer requestedDurationMinutes) {
+        String cleanPin = null;
+        if (pincode != null && !pincode.isBlank()) {
+            cleanPin = com.homeease.backend.service.PincodeUtils.normalize(pincode);
+            if (serviceAreaService != null) {
+                serviceAreaService.assertServiceable(pincode);
+            } else if (cleanPin == null) {
+                throw new com.homeease.backend.exception.ServiceabilityException(
+                        "A valid 6-digit serviceable PIN code is required.");
+            }
+        }
         Integer effectiveDuration = requestedDurationMinutes != null ? requestedDurationMinutes : durationMinutes;
-        return ResponseEntity.ok(availabilityService.getAvailableDates(serviceId, subServiceId, days, effectiveDuration));
+        return ResponseEntity.ok(availabilityService.getAvailableDates(serviceId, subServiceId, days, effectiveDuration, cleanPin));
     }
 
     @GetMapping({"/bookings/available-slots", "/bookings/slots"})
@@ -215,11 +226,21 @@ public class BookingController {
             @RequestParam(value = "pincode", required = false) String pincode,
             @RequestParam(value = "durationMinutes", required = false) Integer durationMinutes,
             @RequestParam(value = "requestedDurationMinutes", required = false) Integer requestedDurationMinutes) {
+        String cleanPin = null;
+        if (pincode != null && !pincode.isBlank()) {
+            cleanPin = com.homeease.backend.service.PincodeUtils.normalize(pincode);
+            if (serviceAreaService != null) {
+                serviceAreaService.assertServiceable(pincode);
+            } else if (cleanPin == null) {
+                throw new com.homeease.backend.exception.ServiceabilityException(
+                        "A valid 6-digit serviceable PIN code is required.");
+            }
+        }
         LocalDate date = (dateStr != null && !dateStr.isBlank())
                 ? LocalDate.parse(dateStr.trim())
                 : LocalDate.now(WorkerAvailabilityService.IST_ZONE);
         Integer effectiveDuration = requestedDurationMinutes != null ? requestedDurationMinutes : durationMinutes;
-        return ResponseEntity.ok(availabilityService.getAvailableTimeSlots(date, serviceId, subServiceId, pincode, effectiveDuration));
+        return ResponseEntity.ok(availabilityService.getAvailableTimeSlots(date, serviceId, subServiceId, cleanPin, effectiveDuration));
     }
 
     @PostMapping("/bookings/validate")
@@ -234,8 +255,12 @@ public class BookingController {
         boolean serviceable = true;
         String failureMsg = null;
         String reasonCode = null;
-        String cleanPin = request.getPincode() != null ? request.getPincode().replaceAll("\\D", "") : "";
-        if (serviceAreaService != null && cleanPin.length() == 6) {
+        String cleanPin = com.homeease.backend.service.PincodeUtils.normalize(request.getPincode());
+        if (cleanPin == null) {
+            serviceable = false;
+            reasonCode = "PINCODE_UNSERVICEABLE";
+            failureMsg = "A valid 6-digit serviceable PIN code is required.";
+        } else if (serviceAreaService != null) {
             try {
                 serviceAreaService.assertServiceable(cleanPin);
             } catch (Exception ex) {
@@ -285,7 +310,7 @@ public class BookingController {
         if (serviceable && isScheduled && request.getScheduledDate() != null) {
             List<AvailableSlotDto> slots = availabilityService.getAvailableTimeSlots(
                     request.getScheduledDate(), request.getServiceId(), request.getSubServiceId(),
-                    null, resolvedDur);
+                    cleanPin, resolvedDur);
             if (request.getTimeSlot() != null && !request.getTimeSlot().isBlank()) {
                 String wantedStart = request.getTimeSlot().split("-")[0].trim();
                 AvailableSlotDto matched = slots.stream()

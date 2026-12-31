@@ -80,6 +80,7 @@ public class DualBookingSystemTest {
                 .user(User.builder().userId(UUID.randomUUID()).fullName("Vikram Singh").role(UserRole.WORKER).build())
                 .isOnline(true)
                 .isVerified(true)
+                .workingPincodes("500072")
                 .currentLat(17.4485)
                 .currentLng(78.3748)
                 .build();

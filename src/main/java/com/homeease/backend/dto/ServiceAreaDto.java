@@ -88,6 +88,8 @@ public class ServiceAreaDto {
     @Getter @Setter @NoArgsConstructor @AllArgsConstructor @Builder
     public static class UpdatePincodeRequest {
         private String  areaName;
+        private UUID    cityId;     // Optional metadata update
+        private UUID    stateId;    // Optional metadata update
         private Boolean isActive;
     }
 
@@ -101,8 +103,20 @@ public class ServiceAreaDto {
         private String  stateName;
         private String  areaName;
         private Boolean isActive;
+        private long    workerCount;
+        private long    activeWorkerCount;
+        private long    siblingLocalityCount;
         private Instant createdAt;
         private Instant updatedAt;
+    }
+
+    @Getter @Setter @NoArgsConstructor @AllArgsConstructor @Builder
+    public static class ActivePincodeSummary {
+        private String       pincode;
+        private String       areaName;
+        private List<String> localities;
+        private String       city;
+        private String       state;
     }
 
     // ─────────────────────────────────────────────

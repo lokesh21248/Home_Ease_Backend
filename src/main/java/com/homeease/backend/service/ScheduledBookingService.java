@@ -271,11 +271,13 @@ public class ScheduledBookingService {
                     service.getServiceId(), scheduledDate, slotStartTime, nowTs);
             UUID excludeHoldId = heldSlot != null ? heldSlot.getSlotId() : null;
 
-            // 7. Assign held worker if still eligible & free; otherwise find an eligible free worker (NO pincode filtering/ranking)
+            // 7. Assign held worker only if still eligible, matching customer PIN code, and free;
+            // otherwise find an eligible free worker in that exact PIN code.
             Worker assignedWorker = null;
             if (heldSlot != null && heldSlot.getWorker() != null) {
                 Worker heldWorker = heldSlot.getWorker();
                 if (isWorkerEligibleForService(heldWorker, service, firstSubServiceId, nowTs)
+                        && PincodeUtils.matchesWorkingPincode(heldWorker.getWorkingPincodes(), resolvedPincode)
                         && availabilityService.isWorkerAvailableForWindow(
                                 heldWorker.getWorkerId(), scheduledStartInstant, scheduledEndInstant, bufferMins, excludeHoldId)) {
                     assignedWorker = heldWorker;
@@ -284,7 +286,7 @@ public class ScheduledBookingService {
             if (assignedWorker == null) {
                 assignedWorker = findBestAvailableWorkerForSlot(
                         service, firstSubServiceId, scheduledDate, scheduledStartInstant, scheduledEndInstant,
-                        bufferMins, excludeHoldId, resolvedLat, resolvedLng);
+                        bufferMins, excludeHoldId, resolvedLat, resolvedLng, resolvedPincode);
             }
 
             // Never create a falsely confirmed or unassigned REQUESTED scheduled booking when no eligible worker exists.
@@ -633,7 +635,7 @@ public class ScheduledBookingService {
     private Worker findBestAvailableWorkerForSlot(ServiceEntity service, UUID subServiceId, LocalDate date,
                                                   Instant start, Instant end,
                                                   int bufferMins, UUID excludeHoldId,
-                                                  Double userLat, Double userLng) {
+                                                  Double userLat, Double userLng, String servicePincode) {
         Map<UUID, Worker> candidateMap = new LinkedHashMap<>();
         Instant now = Instant.now();
         UUID effectiveServiceId = service != null ? service.getServiceId() : null;
@@ -690,10 +692,11 @@ public class ScheduledBookingService {
         List<Worker> eligibleWorkers = new ArrayList<>(candidateMap.values());
         List<Worker> availableWorkers = new ArrayList<>();
 
-        // NO customer-pincode filtering or pincode-based ranking for scheduled workers.
-        // Eligibility is determined solely by KYC, service qualification, gender preference,
-        // schedule/breaks/time-off, and absence of overlapping bookings or active holds.
+        // Strict working PIN code enforcement: cross-PIN assignment is never permitted.
         for (Worker w : eligibleWorkers) {
+            if (!PincodeUtils.matchesWorkingPincode(w.getWorkingPincodes(), servicePincode)) {
+                continue;
+            }
             if (genderPref != GenderPreference.ANY) {
                 String wGender = w.getGender() != null ? w.getGender().trim() : "";
                 if (!genderPref.name().equalsIgnoreCase(wGender)) {

@@ -55,8 +55,38 @@ public class WorkerService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private FraudDetectionService fraudDetectionService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceAreaService serviceAreaService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerAvailabilityService workerAvailabilityService;
+
+    public void setServiceAreaService(ServiceAreaService serviceAreaService) {
+        this.serviceAreaService = serviceAreaService;
+    }
+
+    public void setWorkerAvailabilityService(WorkerAvailabilityService workerAvailabilityService) {
+        this.workerAvailabilityService = workerAvailabilityService;
+    }
+
     public void setFraudDetectionService(FraudDetectionService fraudDetectionService) {
         this.fraudDetectionService = fraudDetectionService;
+    }
+
+    private String validateAndNormalizeWorkingPincodes(String raw) {
+        List<String> validated = PincodeUtils.validateWorkingPincodeList(raw);
+        if (serviceAreaService != null) {
+            for (String pin : validated) {
+                serviceAreaService.assertServiceable(pin);
+            }
+        }
+        return PincodeUtils.formatWorkingPincodes(validated);
+    }
+
+    private void invalidateSlotAndCalendarCaches() {
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.invalidateCalendarCache();
+        }
     }
 
     @Value("${homeease.worker.auto-verify:false}")
@@ -519,9 +549,12 @@ public class WorkerService {
                 worker.setAadhaarDocUrl(request.getAadhaarDocUrl().trim());
             }
             if (request.getWorkingPincodes() != null) {
-                worker.setWorkingPincodes(request.getWorkingPincodes().trim());
+                worker.setWorkingPincodes(validateAndNormalizeWorkingPincodes(request.getWorkingPincodes()));
             }
             worker = workerRepository.save(worker);
+            if (request.getWorkingPincodes() != null) {
+                invalidateSlotAndCalendarCaches();
+            }
         }
         return mapToProfileResponse(worker);
     }
@@ -557,12 +590,15 @@ public class WorkerService {
         Worker worker = ensureWorkerProfileExists(userId);
 
         if (workingPincodes != null) {
-            worker.setWorkingPincodes(workingPincodes);
+            worker.setWorkingPincodes(validateAndNormalizeWorkingPincodes(workingPincodes));
             workerRepository.save(worker);
         }
 
         if (serviceOrSubServiceIds != null && !serviceOrSubServiceIds.isEmpty()) {
             linkWorkerServicesInternal(worker, serviceOrSubServiceIds);
+        }
+        if (workingPincodes != null || (serviceOrSubServiceIds != null && !serviceOrSubServiceIds.isEmpty())) {
+            invalidateSlotAndCalendarCaches();
         }
         return mapToProfileResponse(worker);
     }

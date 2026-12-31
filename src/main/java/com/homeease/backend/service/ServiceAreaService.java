@@ -26,6 +26,12 @@ public class ServiceAreaService {
     private final UserRepository                 userRepository;
     private final BookingRepository              bookingRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerRepository                     workerRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerAvailabilityService            workerAvailabilityService;
+
     public ServiceAreaService(StateRepository stateRepository,
                               CityRepository cityRepository,
                               ServiceablePincodeRepository pincodeRepository,
@@ -36,6 +42,20 @@ public class ServiceAreaService {
         this.pincodeRepository = pincodeRepository;
         this.userRepository    = userRepository;
         this.bookingRepository = bookingRepository;
+    }
+
+    public void setWorkerRepository(WorkerRepository workerRepository) {
+        this.workerRepository = workerRepository;
+    }
+
+    public void setWorkerAvailabilityService(WorkerAvailabilityService workerAvailabilityService) {
+        this.workerAvailabilityService = workerAvailabilityService;
+    }
+
+    private void invalidateSlotAndCalendarCaches() {
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.invalidateCalendarCache();
+        }
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -141,10 +161,12 @@ public class ServiceAreaService {
             state.setIsActive(req.getIsActive());
         }
 
+        State saved = stateRepository.save(state);
+        invalidateSlotAndCalendarCaches();
         return DeactivationWarningResponse.builder()
                 .warning(false)
                 .proceed(true)
-                .updatedEntity(mapState(stateRepository.save(state)))
+                .updatedEntity(mapState(saved))
                 .build();
     }
 
@@ -247,10 +269,12 @@ public class ServiceAreaService {
             city.setIsActive(req.getIsActive());
         }
 
+        City saved = cityRepository.save(city);
+        invalidateSlotAndCalendarCaches();
         return DeactivationWarningResponse.builder()
                 .warning(false)
                 .proceed(true)
-                .updatedEntity(mapCity(cityRepository.save(city)))
+                .updatedEntity(mapCity(saved))
                 .build();
     }
 
@@ -291,8 +315,25 @@ public class ServiceAreaService {
         } else {
             result = pincodeRepository.search(stateId, cityId, active, cleanQ, PageRequest.of(page, size));
         }
+        List<ServiceablePincode> rows = result.getContent();
+        java.util.Map<String, long[]> workerCounts = computeWorkerCoverageForRows(rows);
+        java.util.Map<String, Long> siblingCounts = new java.util.HashMap<>();
+        for (ServiceablePincode row : rows) {
+            if (row.getPincode() != null && !siblingCounts.containsKey(row.getPincode())) {
+                List<ServiceablePincode> allForPin = pincodeRepository.findAllByPincode(row.getPincode());
+                long count = (allForPin != null && !allForPin.isEmpty()) ? allForPin.size() : 1L;
+                siblingCounts.put(row.getPincode(), count);
+            }
+        }
         return PincodePage.builder()
-                .content(result.getContent().stream().map(this::mapPincode).collect(Collectors.toList()))
+                .content(rows.stream().map(p -> {
+                    PincodeResponse dto = mapPincode(p);
+                    long[] counts = workerCounts.getOrDefault(p.getPincode(), new long[]{0L, 0L});
+                    dto.setWorkerCount(counts[0]);
+                    dto.setActiveWorkerCount(counts[1]);
+                    dto.setSiblingLocalityCount(siblingCounts.getOrDefault(p.getPincode(), 1L));
+                    return dto;
+                }).collect(Collectors.toList()))
                 .page(result.getNumber())
                 .size(result.getSize())
                 .totalElements(result.getTotalElements())
@@ -300,16 +341,84 @@ public class ServiceAreaService {
                 .build();
     }
 
+    /** Computes [verifiedWorkerCount, onlineVerifiedWorkerCount] per PIN in one query (no N+1). */
+    private java.util.Map<String, long[]> computeWorkerCoverageForRows(List<ServiceablePincode> rows) {
+        java.util.Map<String, long[]> counts = new java.util.HashMap<>();
+        if (workerRepository == null || rows == null || rows.isEmpty()) {
+            return counts;
+        }
+        java.util.Set<String> targetPins = rows.stream()
+                .map(ServiceablePincode::getPincode)
+                .filter(p -> p != null && !p.isBlank())
+                .collect(Collectors.toSet());
+        if (targetPins.isEmpty()) {
+            return counts;
+        }
+        List<Worker> verifiedWorkers = workerRepository.findByIsVerifiedTrue();
+        if (verifiedWorkers == null || verifiedWorkers.isEmpty()) {
+            return counts;
+        }
+        for (Worker w : verifiedWorkers) {
+            if (w == null) continue;
+            boolean online = Boolean.TRUE.equals(w.getIsOnline());
+            for (String wp : PincodeUtils.parseWorkingPincodes(w.getWorkingPincodes())) {
+                if (!targetPins.contains(wp)) continue;
+                long[] pair = counts.computeIfAbsent(wp, k -> new long[]{0L, 0L});
+                pair[0]++;
+                if (online) {
+                    pair[1]++;
+                }
+            }
+        }
+        return counts;
+    }
+
+    /** Public read-only list of active serviceable 6-digit PIN codes (metadata only, no internal IDs). */
+    @Transactional(readOnly = true)
+    public List<ActivePincodeSummary> getActivePincodes() {
+        List<ServiceablePincode> all = pincodeRepository.findAll();
+        if (all == null || all.isEmpty()) {
+            return List.of();
+        }
+        java.util.Map<String, List<ServiceablePincode>> grouped = all.stream()
+                .filter(p -> p != null && Boolean.TRUE.equals(p.getIsActive()) && PincodeUtils.isValidPincode(p.getPincode()))
+                .collect(Collectors.groupingBy(p -> p.getPincode().trim(), java.util.TreeMap::new, Collectors.toList()));
+        List<ActivePincodeSummary> out = new java.util.ArrayList<>(grouped.size());
+        for (var entry : grouped.entrySet()) {
+            List<ServiceablePincode> activeRows = entry.getValue();
+            List<String> localities = activeRows.stream()
+                    .map(ServiceablePincode::getAreaName)
+                    .filter(a -> a != null && !a.isBlank())
+                    .map(String::trim)
+                    .distinct()
+                    .collect(Collectors.toList());
+            String city = activeRows.stream().filter(p -> p.getCity() != null).map(p -> p.getCity().getName()).findFirst().orElse(null);
+            String state = activeRows.stream().filter(p -> p.getState() != null).map(p -> p.getState().getName()).findFirst().orElse(null);
+            out.add(ActivePincodeSummary.builder()
+                    .pincode(entry.getKey())
+                    .areaName(localities.isEmpty() ? null : String.join(", ", localities))
+                    .localities(localities)
+                    .city(city)
+                    .state(state)
+                    .build());
+        }
+        return out;
+    }
+
     @Transactional
     public PincodeResponse createPincode(UUID callerId, CreatePincodeRequest req) {
         requireAdmin(callerId);
-        return saveSinglePincode(req);
+        PincodeResponse saved = saveSinglePincode(req);
+        invalidateSlotAndCalendarCaches();
+        return saved;
     }
 
     @Transactional
     public List<PincodeResponse> bulkCreatePincodes(UUID callerId, List<CreatePincodeRequest> reqs) {
         requireAdmin(callerId);
-        return reqs.stream().map(this::saveSinglePincode).collect(Collectors.toList());
+        List<PincodeResponse> saved = reqs.stream().map(this::saveSinglePincode).collect(Collectors.toList());
+        invalidateSlotAndCalendarCaches();
+        return saved;
     }
 
     private PincodeResponse saveSinglePincode(CreatePincodeRequest req) {
@@ -411,6 +520,27 @@ public class ServiceAreaService {
             pin.setAreaName(newArea);
         }
 
+        if (req.getCityId() != null || req.getStateId() != null) {
+            City city = pin.getCity();
+            State state = pin.getState();
+            if (req.getCityId() != null) {
+                city = cityRepository.findById(req.getCityId())
+                        .orElseThrow(() -> new ResourceNotFoundException("City not found: " + req.getCityId()));
+            }
+            if (req.getStateId() != null) {
+                state = stateRepository.findById(req.getStateId())
+                        .orElseThrow(() -> new ResourceNotFoundException("State not found: " + req.getStateId()));
+            }
+            if (city != null && state != null && city.getState() != null
+                    && !city.getState().getStateId().equals(state.getStateId())) {
+                throw new IllegalArgumentException("City " + city.getCityId() + " does not belong to state " + state.getStateId());
+            } else if (city != null && state == null && city.getState() != null) {
+                state = city.getState();
+            }
+            pin.setCity(city);
+            pin.setState(state);
+        }
+
         if (req.getIsActive() != null && !req.getIsActive() && Boolean.TRUE.equals(pin.getIsActive())) {
             long affected = countUpcomingBookingsForPincode(pin.getPincode());
             if (affected > 0 && !confirm) {
@@ -426,10 +556,12 @@ public class ServiceAreaService {
 
         if (req.getIsActive() != null) pin.setIsActive(req.getIsActive());
 
+        ServiceablePincode saved = pincodeRepository.save(pin);
+        invalidateSlotAndCalendarCaches();
         return DeactivationWarningResponse.builder()
                 .warning(false)
                 .proceed(true)
-                .updatedEntity(mapPincode(pincodeRepository.save(pin)))
+                .updatedEntity(mapPincode(saved))
                 .build();
     }
 
@@ -441,6 +573,7 @@ public class ServiceAreaService {
                 .orElseThrow(() -> new ResourceNotFoundException("Pincode not found: " + pincodeId));
 
         pincodeRepository.delete(pin);
+        invalidateSlotAndCalendarCaches();
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -490,8 +623,8 @@ public class ServiceAreaService {
                     .build();
         }
 
-        // Extract all locality names associated with this PIN code
-        List<String> localities = pins.stream()
+        // Extract locality and optional geo metadata strictly from active entries
+        List<String> localities = activePins.stream()
                 .map(ServiceablePincode::getAreaName)
                 .filter(a -> a != null && !a.isBlank())
                 .map(String::trim)
@@ -501,12 +634,12 @@ public class ServiceAreaService {
         String areaName = localities.isEmpty() ? null : String.join(", ", localities);
 
         // Optional city and state metadata
-        String city = pins.stream()
+        String city = activePins.stream()
                 .filter(p -> p.getCity() != null)
                 .map(p -> p.getCity().getName())
                 .findFirst().orElse(null);
 
-        String state = pins.stream()
+        String state = activePins.stream()
                 .filter(p -> p.getState() != null)
                 .map(p -> p.getState().getName())
                 .findFirst().orElse(null);
@@ -526,7 +659,7 @@ public class ServiceAreaService {
      * Booking enforcement gate — throws ServiceabilityException (HTTP 422) if
      * the pincode is unknown or inactive.
      * Serviceability is determined directly by PIN code.
-     * Called inside BookingStateMachine.createBooking() within the same transaction.
+     * Called inside booking services within the same transaction.
      */
     @Transactional(readOnly = true)
     public void assertServiceable(String rawPincode) {
@@ -558,9 +691,11 @@ public class ServiceAreaService {
     // ════════════════════════════════════════════════════════════════
 
     private long countUpcomingBookingsForPincode(String pincode) {
-        // Count bookings that are SEARCHING or ACCEPTED with scheduledAt in the future.
-        // We don't have pincode on booking; we approximate via lat/lng area match.
-        // As a safe over-estimate we count all non-terminal scheduled bookings.
+        List<BookingStage> upcoming = List.of(
+                BookingStage.SEARCHING, BookingStage.CONFIRMED, BookingStage.ACCEPTED, BookingStage.ON_THE_WAY);
+        if (pincode != null && PincodeUtils.isValidPincode(pincode)) {
+            return bookingRepository.countByServicePincodeAndStatusIn(pincode.trim(), upcoming);
+        }
         return bookingRepository.findByStatus(BookingStage.SEARCHING).size()
              + bookingRepository.findByStatus(BookingStage.ACCEPTED).size();
     }

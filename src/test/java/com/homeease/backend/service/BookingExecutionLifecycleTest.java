@@ -123,6 +123,7 @@ public class BookingExecutionLifecycleTest {
                                 .user(testWorkerUser1)
                                 .isOnline(true)
                                 .isVerified(true)
+                                .workingPincodes("500081")
                                 .currentLat(17.4485)
                                 .currentLng(78.3745)
                                 .lastLocationUpdatedAt(Instant.now())
@@ -133,6 +134,7 @@ public class BookingExecutionLifecycleTest {
                                 .user(testWorkerUser2)
                                 .isOnline(true)
                                 .isVerified(true)
+                                .workingPincodes("500081")
                                 .currentLat(17.4500)
                                 .currentLng(78.3760)
                                 .lastLocationUpdatedAt(Instant.now())
@@ -149,6 +151,7 @@ public class BookingExecutionLifecycleTest {
                                 .service(testService)
                                 .status(BookingStage.REQUESTED)
                                 .bookingType(BookingType.INSTANT)
+                                .servicePincode("500081")
                                 .pinCode("1234")
                                 .userLat(17.4480)
                                 .userLng(78.3740)
@@ -193,9 +196,9 @@ public class BookingExecutionLifecycleTest {
                                 .isVerified(false)
                                 .build();
 
-                assertTrue(assignmentService.isCandidateEligible(testWorker1, null));
-                assertFalse(assignmentService.isCandidateEligible(offlineWorker, null));
-                assertFalse(assignmentService.isCandidateEligible(unverifiedWorker, null));
+                assertTrue(assignmentService.isCandidateEligible(testWorker1, null, null, "500081", null));
+                assertFalse(assignmentService.isCandidateEligible(offlineWorker, null, null, "500081", null));
+                assertFalse(assignmentService.isCandidateEligible(unverifiedWorker, null, null, "500081", null));
         }
 
         @Test
@@ -678,6 +681,7 @@ public class BookingExecutionLifecycleTest {
                                 .service(testService)
                                 .status(BookingStage.REQUESTED)
                                 .bookingType(BookingType.INSTANT)
+                                .servicePincode("500081")
                                 .userLat(17.4480)
                                 .userLng(78.3740)
                                 .recipientName("Meera Joshi")

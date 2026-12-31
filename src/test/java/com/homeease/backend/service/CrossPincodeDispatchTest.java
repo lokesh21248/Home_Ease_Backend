@@ -90,14 +90,14 @@ class CrossPincodeDispatchTest {
         List<UUID> offeredWorkerIds = saved.getAllValues().stream()
                 .map(a -> a.getWorker().getWorkerId())
                 .toList();
-        assertThat(offeredWorkerIds).contains(kukatpallyWorker.getWorkerId(), kphbFarWorker.getWorkerId());
-        assertThat(offeredWorkerIds.get(0))
-                .as("closer Kukatpally worker (500072) should be prioritized over farther KPHB worker (500085)")
-                .isEqualTo(kukatpallyWorker.getWorkerId());
+        assertThat(offeredWorkerIds).containsExactly(kphbFarWorker.getWorkerId());
+        assertThat(offeredWorkerIds)
+                .as("cross-pincode Kukatpally worker (500072) must never be dispatched for KPHB booking (500085)")
+                .doesNotContain(kukatpallyWorker.getWorkerId());
     }
 
     @Test
-    void assignmentScorer_allowsCrossPincodeWorkerWhenOtherEligibilityRulesPass() {
+    void assignmentScorer_rejectsCrossPincodeWorkerWithPincodeMismatch() {
         AssignmentWeightConfigRepository weightRepo = mock(AssignmentWeightConfigRepository.class);
         WorkerServiceLinkRepository linkRepo = mock(WorkerServiceLinkRepository.class);
         BookingRepository bookingRepo = mock(BookingRepository.class);
@@ -123,6 +123,6 @@ class CrossPincodeDispatchTest {
                 .thenReturn(List.of());
 
         String rejection = scorer.checkHardFilters(kukatpallyWorker, kphbBooking, null, 5000.0);
-        assertThat(rejection).isNull();
+        assertThat(rejection).isEqualTo("PINCODE_MISMATCH");
     }
 }

@@ -53,9 +53,8 @@ class WorkerEligibilityTest {
                 .containsExactly(WorkerEligibility.KYC_NOT_VERIFIED);
         assertThat(codes(WorkerEligibility.evaluate(eligibleWorker().build(), false, true, now)))
                 .containsExactly(WorkerEligibility.NO_SERVICES);
-        assertThat(WorkerEligibility.evaluate(eligibleWorker().workingPincodes("  ").build(), true, true, now).eligible())
-                .as("working pincodes are optional preferences and do not block eligibility")
-                .isTrue();
+        assertThat(codes(WorkerEligibility.evaluate(eligibleWorker().workingPincodes("  ").build(), true, true, now)))
+                .containsExactly(WorkerEligibility.NO_WORKING_PINCODES);
         assertThat(codes(WorkerEligibility.evaluate(eligibleWorker().build(), true, false, now)))
                 .containsExactly(WorkerEligibility.LOCATION_REQUIRED);
         assertThat(codes(WorkerEligibility.evaluate(eligibleWorker().blockedUntil(now.plusSeconds(3600)).build(), true, true, now)))
@@ -71,7 +70,7 @@ class WorkerEligibilityTest {
         WorkerEligibility e = WorkerEligibility.evaluate(fresh, false, false, now);
         assertThat(e.eligible()).isFalse();
         assertThat(codes(e)).containsExactly(WorkerEligibility.KYC_NOT_VERIFIED, WorkerEligibility.NO_SERVICES,
-                WorkerEligibility.LOCATION_REQUIRED);
+                WorkerEligibility.NO_WORKING_PINCODES, WorkerEligibility.LOCATION_REQUIRED);
         assertThat(e.missing().get(0).message()).contains("KYC");
         assertThat(WorkerEligibility.evaluate(null, false, false, now).eligible()).isFalse();
     }
@@ -108,7 +107,7 @@ class WorkerEligibilityTest {
         assertThatThrownBy(() -> service.toggleOnlineStatus(userId, true, 17.45, 78.38))
                 .isInstanceOfSatisfying(WorkerNotEligibleException.class, e ->
                         assertThat(codes(e.getEligibility()))
-                                .containsExactly(WorkerEligibility.NO_SERVICES));
+                                .containsExactly(WorkerEligibility.NO_SERVICES, WorkerEligibility.NO_WORKING_PINCODES));
         assertThat(worker.getIsOnline()).isFalse();
     }
 
@@ -144,10 +143,11 @@ class WorkerEligibilityTest {
         assertThat(ready).containsEntry("state", "ONLINE_READY").containsEntry("readyForBookings", true);
         assertThat((Map<String, Object>) ready.get("presence")).containsEntry("alive", true).containsEntry("ttlSeconds", 22L);
 
-        // empty working pincodes alone no longer mark an otherwise ready online partner as ineligible
+        // empty working pincodes now strictly block online eligibility
         worker.setWorkingPincodes("");
-        Map<String, Object> stillReady = service.getEligibilityStatus(userId);
-        assertThat(stillReady).containsEntry("state", "ONLINE_READY").containsEntry("readyForBookings", true);
+        Map<String, Object> missingPin = service.getEligibilityStatus(userId);
+        assertThat(missingPin).containsEntry("state", "INELIGIBLE").containsEntry("readyForBookings", false);
+        assertThat(missingPin.get("missingRequirements").toString()).contains(WorkerEligibility.NO_WORKING_PINCODES);
 
         // a stored "online" flag with a real missing requirement (no location) is NOT reported as ready
         worker.setCurrentLat(null);

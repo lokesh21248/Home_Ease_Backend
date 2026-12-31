@@ -30,6 +30,10 @@ public interface BookingRepository extends JpaRepository<Booking, UUID>, JpaSpec
     List<Booking> findByWorker_WorkerIdAndScheduledAtBetweenOrderByScheduledAtAsc(UUID workerId, Instant start, Instant end);
     List<Booking> findByStatus(BookingStage status);
 
+    @Query("SELECT COUNT(b) FROM Booking b WHERE b.servicePincode = :pincode AND b.status IN :statuses")
+    long countByServicePincodeAndStatusIn(@Param("pincode") String pincode,
+                                          @Param("statuses") Collection<BookingStage> statuses);
+
     /** Bounded recovery scan: only committed bookings whose travel phase has ended recently. */
     @Query("SELECT b FROM Booking b JOIN FETCH b.user LEFT JOIN FETCH b.worker w LEFT JOIN FETCH w.user " +
            "WHERE b.status IN :statuses AND (b.arrivedAt >= :since OR b.completedAt >= :since OR b.cancelledAt >= :since) " +

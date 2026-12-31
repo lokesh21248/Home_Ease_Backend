@@ -702,7 +702,7 @@ class InstantBookingDispatchPostgresTest {
     void rejection_cascadesToTheNextBatch_andWidensTheRadius() {
         Worker near = newOnlineWorker("Hitec City electrician", HITEC_CITY_LAT, HITEC_CITY_LNG, MADHAPUR_PINCODE);
         Worker mid = newOnlineWorker("Kondapur electrician", KONDAPUR_LAT, KONDAPUR_LNG, MADHAPUR_PINCODE);
-        Worker far = newOnlineWorker("Banjara Hills electrician", BANJARA_HILLS_LAT, BANJARA_HILLS_LNG, null);
+        Worker far = newOnlineWorker("Banjara Hills electrician", BANJARA_HILLS_LAT, BANJARA_HILLS_LNG, MADHAPUR_PINCODE);
         UUID bookingId = book(newCustomer("Madhapur customer")).getBookingId();
 
         assertThat(count("SELECT count(*) FROM booking_assignment WHERE booking_id = ?", bookingId)).as("first batch = 2 nearest").isEqualTo(2);
@@ -857,7 +857,7 @@ class InstantBookingDispatchPostgresTest {
     void timeout_cascadesToTheNextBatch_andLeavesWaveOffersToTheWaveScanner() {
         Worker near = newOnlineWorker("Hitec City electrician", HITEC_CITY_LAT, HITEC_CITY_LNG, MADHAPUR_PINCODE);
         Worker mid = newOnlineWorker("Kondapur electrician", KONDAPUR_LAT, KONDAPUR_LNG, MADHAPUR_PINCODE);
-        Worker far = newOnlineWorker("Banjara Hills electrician", BANJARA_HILLS_LAT, BANJARA_HILLS_LNG, null);
+        Worker far = newOnlineWorker("Banjara Hills electrician", BANJARA_HILLS_LAT, BANJARA_HILLS_LNG, MADHAPUR_PINCODE);
         UUID bookingId = book(newCustomer("Madhapur customer")).getBookingId();
 
         // ---- an offer carrying a score belongs to the wave engine: this sweeper must not touch it -------------
@@ -1015,7 +1015,7 @@ class InstantBookingDispatchPostgresTest {
     @DisplayName("Redis GEO hit: a worker found in the GEO index is dispatched at the first radius tier")
     void redisGeoHit_isUsedForMatching() {
         // Redis holds a fresher position than the database row (which is ~11 km away): only the GEO path can find him
-        Worker driving = newOnlineWorker("Secunderabad electrician", SECUNDERABAD_LAT, SECUNDERABAD_LNG, null);
+        Worker driving = newOnlineWorker("Secunderabad electrician", SECUNDERABAD_LAT, SECUNDERABAD_LNG, MADHAPUR_PINCODE);
         when(geoOperations.radius(eq("active_workers_geo"), any(Circle.class))).thenReturn(geoHit(driving, HITEC_CITY_LAT, HITEC_CITY_LNG));
 
         UUID bookingId = book(newCustomer("Madhapur customer")).getBookingId();
@@ -1028,7 +1028,7 @@ class InstantBookingDispatchPostgresTest {
     @Test
     @DisplayName("Redis unavailable: matching falls back to the database with the real positions, and never invents availability")
     void redisUnavailable_fallsBackToTheDatabase() {
-        Worker distant = newOnlineWorker("Secunderabad electrician", SECUNDERABAD_LAT, SECUNDERABAD_LNG, null);
+        Worker distant = newOnlineWorker("Secunderabad electrician", SECUNDERABAD_LAT, SECUNDERABAD_LNG, MADHAPUR_PINCODE);
         when(geoOperations.radius(anyString(), any(Circle.class))).thenThrow(new RedisConnectionFailureException("Redis is down"));
 
         UUID bookingId = book(newCustomer("Madhapur customer")).getBookingId();
@@ -1092,9 +1092,9 @@ class InstantBookingDispatchPostgresTest {
                     .worker(sameVertical).subService(otherSubService).build());
             assertThat(reason(sameVertical)).as("qualifies through the service vertical").isNull();
 
-            // cross-pincode: worker physically at Hitec City with another preferred pincode is eligible
+            // cross-pincode: worker physically at Hitec City with a different working PIN code is strictly excluded
             Worker elsewhere = newOnlineWorker("works in Secunderabad", HITEC_CITY_LAT, HITEC_CITY_LNG, "500003");
-            assertThat(reason(elsewhere)).as("cross-pincode worker nearby is eligible").isNull();
+            assertThat(reason(elsewhere)).as("cross-pincode worker nearby must be rejected").isEqualTo("PINCODE_NOT_SERVICED");
 
             // busy: already has an accepted job in progress
             Worker busy = newOnlineWorker("busy", HITEC_CITY_LAT, HITEC_CITY_LNG, MADHAPUR_PINCODE);

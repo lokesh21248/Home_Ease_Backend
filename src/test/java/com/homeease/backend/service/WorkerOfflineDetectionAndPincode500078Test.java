@@ -124,8 +124,8 @@ class WorkerOfflineDetectionAndPincode500078Test {
     @Test
     void tier1OutsideRadiusDoesNotBlockOnlineOverrideOrMaskRealReasonAtTier2() {
         ServiceEntity ac = acService();
-        // Online worker at ~5.9 km from customer, outside static schedule hours, with no explicit pincode restriction
-        Worker w = worker(null, WORKER_LAT, WORKER_LNG, true, true);
+        // Online worker at ~5.9 km from customer, outside static schedule hours, serving 500078
+        Worker w = worker(PIN_500078, WORKER_LAT, WORKER_LNG, true, true);
         Worker unrelatedOffline = worker(PIN_500078, WORKER_LAT, WORKER_LNG, false, true);
         int dow = ZonedDateTime.now(ZoneId.of("Asia/Kolkata")).getDayOfWeek().getValue();
 

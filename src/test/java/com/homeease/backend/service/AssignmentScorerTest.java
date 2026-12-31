@@ -116,6 +116,7 @@ class AssignmentScorerTest {
                 .workerId(workerId)
                 .isOnline(true)
                 .isVerified(true)
+                .workingPincodes("500081")
                 .currentLat(17.44)
                 .currentLng(78.38)
                 .build();
@@ -123,6 +124,7 @@ class AssignmentScorerTest {
         Booking newBooking = Booking.builder()
                 .userLat(17.44)
                 .userLng(78.38)
+                .servicePincode("500081")
                 .scheduledAt(slotStart)
                 .scheduledEndAt(slotEnd)
                 .build();
@@ -147,11 +149,12 @@ class AssignmentScorerTest {
                 .workerId(UUID.randomUUID())
                 .isOnline(true)
                 .isVerified(true)
+                .workingPincodes("500081")
                 .currentLat(17.55) // ~15km away from 17.44
                 .currentLng(78.38)
                 .build();
 
-        Booking booking = Booking.builder().userLat(17.44).userLng(78.38).build();
+        Booking booking = Booking.builder().userLat(17.44).userLng(78.38).servicePincode("500081").build();
 
         String reason = scorer.checkHardFilters(worker, booking, null, 5000.0);
         assertEquals("OUT_OF_RADIUS", reason);

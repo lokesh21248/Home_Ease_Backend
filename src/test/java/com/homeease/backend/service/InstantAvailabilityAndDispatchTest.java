@@ -254,23 +254,23 @@ class InstantAvailabilityAndDispatchTest {
     void radiusExpansionFindsWorkerAt12KmAndRejectsBeyond20Km() {
         UUID serviceId = UUID.randomUUID();
         makeService(serviceId, "Cleaning");
-        // Worker ~12 km north with no explicit pincode restriction -> found by tier expansion (15 km)
-        Worker at12Km = makeWorker(null, CUST_LAT + 0.11, CUST_LNG, true, true);
+        // Worker ~12 km north matching PINCODE -> found within max dispatch radius (20 km)
+        Worker at12Km = makeWorker(PINCODE, CUST_LAT + 0.11, CUST_LNG, true, true);
         when(workerRepository.findByIsOnlineTrueAndIsVerifiedTrue()).thenReturn(List.of(at12Km));
         when(linkRepository.existsByWorkerIdAndServiceId(at12Km.getWorkerId(), serviceId)).thenReturn(true);
 
         InstantAvailabilityResult expanded = service.evaluateInstantAvailability(
-                serviceId, null, CUST_LAT, CUST_LNG, null, 30);
+                serviceId, null, CUST_LAT, CUST_LNG, PINCODE, 30);
         assertThat(expanded.available()).isTrue();
-        assertThat(expanded.searchedRadiusMeters()).isGreaterThanOrEqualTo(15000.0);
+        assertThat(expanded.searchedRadiusMeters()).isGreaterThanOrEqualTo(12000.0);
 
-        // Worker ~35 km north -> beyond all expansion tiers
-        Worker at35Km = makeWorker(null, CUST_LAT + 0.32, CUST_LNG, true, true);
+        // Worker ~35 km north -> beyond all expansion tiers even with same PINCODE
+        Worker at35Km = makeWorker(PINCODE, CUST_LAT + 0.32, CUST_LNG, true, true);
         when(workerRepository.findByIsOnlineTrueAndIsVerifiedTrue()).thenReturn(List.of(at35Km));
         when(linkRepository.existsByWorkerIdAndServiceId(at35Km.getWorkerId(), serviceId)).thenReturn(true);
 
         InstantAvailabilityResult outside = service.evaluateInstantAvailability(
-                serviceId, null, CUST_LAT, CUST_LNG, null, 30);
+                serviceId, null, CUST_LAT, CUST_LNG, PINCODE, 30);
         assertThat(outside.available()).isFalse();
         assertThat(outside.reasonCode()).isEqualTo("OUTSIDE_ALLOWED_DISTANCE");
     }

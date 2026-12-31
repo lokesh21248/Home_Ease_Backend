@@ -219,8 +219,8 @@ class OnlineWorkerDispatchRegressionTest {
     }
 
     @Test
-    @DisplayName("2. Online worker with valid GPS and empty optional pincode field is eligible within dispatch radius")
-    void scenario2_onlineWorkerWithValidGpsAndMissingOptionalPincodeIsEligible() {
+    @DisplayName("2. Online worker with valid GPS but NO configured working PIN code is strictly excluded as PINCODE_NOT_SERVICED")
+    void scenario2_onlineWorkerWithMissingPincodeIsStrictlyExcluded() {
         Worker workerNoPincode = buildWorker(null, BOMMARASIPET_LAT + 0.008, BOMMARASIPET_LNG + 0.005, true, true, Instant.now());
         GeoResult<RedisGeoCommands.GeoLocation<String>> hit = new GeoResult<>(
                 new RedisGeoCommands.GeoLocation<>(
@@ -236,14 +236,14 @@ class OnlineWorkerDispatchRegressionTest {
                 electricianService.getServiceId(), null,
                 BOMMARASIPET_LAT, BOMMARASIPET_LNG, "500078", 60);
 
-        assertThat(availability.available()).isTrue();
-        assertThat(availability.availableWorkersCount()).isEqualTo(1);
+        assertThat(availability.available()).isFalse();
+        assertThat(availability.reasonCode()).isEqualTo("PINCODE_NOT_SERVICED");
     }
 
     @Test
-    @DisplayName("3. Online worker with matching service (sub-service or canonical service link) is matched")
+    @DisplayName("3. Online worker with matching PIN code and service (sub-service or canonical service link) is matched")
     void scenario3_onlineWorkerWithMatchingServiceIsMatched() {
-        Worker worker = buildWorker("", BOMMARASIPET_LAT, BOMMARASIPET_LNG, true, true, Instant.now());
+        Worker worker = buildWorker("500078", BOMMARASIPET_LAT, BOMMARASIPET_LNG, true, true, Instant.now());
         when(workerRepository.findByIsOnlineTrueAndIsVerifiedTrue()).thenReturn(List.of(worker));
         when(linkRepository.existsById_WorkerIdAndId_SubServiceId(worker.getWorkerId(), electricianSubServiceId)).thenReturn(true);
 
@@ -255,11 +255,11 @@ class OnlineWorkerDispatchRegressionTest {
     }
 
     @Test
-    @DisplayName("4. Worker with stale GPS (>30m) reports LOCATION_STALE instead of misleading OUTSIDE_ALLOWED_DISTANCE")
+    @DisplayName("4. Worker with stale GPS (>30m) in matching PIN reports LOCATION_STALE instead of misleading OUTSIDE_ALLOWED_DISTANCE")
     void scenario4_workerWithStaleGpsAtOldCoordinatesReportsLocationStale() {
-        // Reproduces exact production bug: worker's stored coordinates are old (Madhapur) and >45 mins stale
-        Worker staleWorker = buildWorker(null, MADHAPUR_LAT, MADHAPUR_LNG, true, true,
-                Instant.now().minus(45, ChronoUnit.MINUTES));
+        // Worker serves 500078, stored coordinates are old (Madhapur) and >24h stale
+        Worker staleWorker = buildWorker("500078", MADHAPUR_LAT, MADHAPUR_LNG, true, true,
+                Instant.now().minus(25, ChronoUnit.HOURS));
         when(workerRepository.findByIsOnlineTrueAndIsVerifiedTrue()).thenReturn(List.of(staleWorker));
         when(linkRepository.existsByWorkerIdAndServiceId(staleWorker.getWorkerId(), electricianService.getServiceId())).thenReturn(true);
 
@@ -347,7 +347,7 @@ class OnlineWorkerDispatchRegressionTest {
     void scenario9_multipleWorkersRankedByProximityAndSingleWinnerOnAccept() {
         // Worker A is 3.2 km away ( only in Redis GEO ), Worker B is 0.4 km away ( in DB, missing from Redis GEO )
         Worker fartherInRedis = buildWorker("500078", BOMMARASIPET_LAT + 0.028, BOMMARASIPET_LNG, true, true, Instant.now());
-        Worker nearerInDb = buildWorker(null, BOMMARASIPET_LAT + 0.003, BOMMARASIPET_LNG, true, true, Instant.now());
+        Worker nearerInDb = buildWorker("500078", BOMMARASIPET_LAT + 0.003, BOMMARASIPET_LNG, true, true, Instant.now());
 
         GeoResult<RedisGeoCommands.GeoLocation<String>> redisHit = new GeoResult<>(
                 new RedisGeoCommands.GeoLocation<>(
@@ -387,7 +387,7 @@ class OnlineWorkerDispatchRegressionTest {
     @Test
     @DisplayName("10. Redis temporarily unavailable falls back to PostgreSQL for fresh online workers")
     void scenario10_redisTemporarilyUnavailableFallsBackCleanly() {
-        Worker worker = buildWorker(null, BOMMARASIPET_LAT + 0.002, BOMMARASIPET_LNG + 0.002, true, true, Instant.now());
+        Worker worker = buildWorker("500078", BOMMARASIPET_LAT + 0.002, BOMMARASIPET_LNG + 0.002, true, true, Instant.now());
         when(geoOperations.radius(anyString(), any(Circle.class)))
                 .thenThrow(new RedisConnectionFailureException("Redis temporarily unreachable"));
         when(workerRepository.findByIsOnlineTrueAndIsVerifiedTrue()).thenReturn(List.of(worker));
