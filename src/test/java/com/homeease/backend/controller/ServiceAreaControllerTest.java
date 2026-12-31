@@ -46,7 +46,7 @@ class ServiceAreaControllerTest {
                 .pincode("500072")
                 .city("Hyderabad")
                 .state("Telangana")
-                .message("Great! FirstDoor services are available in your area.")
+                .message("Great! HomeEase services are available in your area.")
                 .build();
 
         when(serviceAreaService.checkServiceability("500072")).thenReturn(mockResponse);
@@ -66,7 +66,7 @@ class ServiceAreaControllerTest {
         ServiceabilityResponse mockResponse = ServiceabilityResponse.builder()
                 .serviceable(false)
                 .pincode("999999")
-                .message("Sorry, FirstDoor is not available in your area yet.")
+                .message("Sorry, HomeEase is not available in your area yet.")
                 .build();
 
         when(serviceAreaService.checkServiceability("999999")).thenReturn(mockResponse);
@@ -75,7 +75,7 @@ class ServiceAreaControllerTest {
                         .param("pincode", "999999"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.serviceable").value(false))
-                .andExpect(jsonPath("$.message").value("Sorry, FirstDoor is not available in your area yet."));
+                .andExpect(jsonPath("$.message").value("Sorry, HomeEase is not available in your area yet."));
     }
 
     // ─────────────────────────────────────────────────────────────────
