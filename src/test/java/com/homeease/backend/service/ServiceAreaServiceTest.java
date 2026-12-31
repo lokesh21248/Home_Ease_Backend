@@ -305,7 +305,7 @@ class ServiceAreaServiceTest {
         assertEquals("Telangana", res.getState());
         assertEquals("Kukatpally", res.getAreaName());
         assertTrue(res.getLocalities().contains("Kukatpally"));
-        assertEquals("Great! FirstDoor services are available in your area.", res.getMessage());
+        assertEquals("Great! HomeEase services are available in your area.", res.getMessage());
     }
 
     @Test
@@ -317,7 +317,7 @@ class ServiceAreaServiceTest {
         ServiceabilityResponse res = serviceAreaService.checkServiceability("500072");
 
         assertFalse(res.isServiceable());
-        assertEquals("Sorry, FirstDoor is not available in your area yet.", res.getMessage());
+        assertEquals("Sorry, HomeEase is not available in your area yet.", res.getMessage());
     }
 
     @Test
@@ -330,7 +330,7 @@ class ServiceAreaServiceTest {
         ServiceabilityResponse res = serviceAreaService.checkServiceability("500072");
 
         assertTrue(res.isServiceable());
-        assertEquals("Great! FirstDoor services are available in your area.", res.getMessage());
+        assertEquals("Great! HomeEase services are available in your area.", res.getMessage());
     }
 
     @Test
@@ -367,7 +367,7 @@ class ServiceAreaServiceTest {
         assertEquals("999999", res.getPincode());
         assertNull(res.getCity());
         assertNull(res.getState());
-        assertEquals("Sorry, FirstDoor is not available in your area yet.", res.getMessage());
+        assertEquals("Sorry, HomeEase is not available in your area yet.", res.getMessage());
     }
 
     @Test
@@ -411,7 +411,7 @@ class ServiceAreaServiceTest {
 
         ServiceabilityException ex = assertThrows(ServiceabilityException.class,
                 () -> serviceAreaService.assertServiceable("500072"));
-        assertTrue(ex.getMessage().contains("FirstDoor is not available in your area yet"));
+        assertTrue(ex.getMessage().contains("HomeEase is not available in your area yet"));
     }
 
     @Test

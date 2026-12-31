@@ -459,7 +459,7 @@ public class ServiceAreaService {
             return ServiceabilityResponse.builder()
                     .serviceable(false)
                     .pincode(rawPincode)
-                    .message("Sorry, FirstDoor is not available in your area yet.")
+                    .message("Sorry, HomeEase is not available in your area yet.")
                     .build();
         }
 
@@ -473,7 +473,7 @@ public class ServiceAreaService {
             return ServiceabilityResponse.builder()
                     .serviceable(false)
                     .pincode(pin)
-                    .message("Sorry, FirstDoor is not available in your area yet.")
+                    .message("Sorry, HomeEase is not available in your area yet.")
                     .build();
         }
 
@@ -486,7 +486,7 @@ public class ServiceAreaService {
             return ServiceabilityResponse.builder()
                     .serviceable(false)
                     .pincode(pin)
-                    .message("Sorry, FirstDoor is not available in your area yet.")
+                    .message("Sorry, HomeEase is not available in your area yet.")
                     .build();
         }
 
@@ -518,7 +518,7 @@ public class ServiceAreaService {
                 .state(state)
                 .areaName(areaName)
                 .localities(localities)
-                .message("Great! FirstDoor services are available in your area.")
+                .message("Great! HomeEase services are available in your area.")
                 .build();
     }
 
@@ -532,7 +532,7 @@ public class ServiceAreaService {
     public void assertServiceable(String rawPincode) {
         if (rawPincode == null || rawPincode.isBlank() || !rawPincode.trim().matches("^[0-9]{6}$")) {
             throw new ServiceabilityException(
-                    "Sorry, FirstDoor is not available in your area yet. A valid 6-digit serviceable pincode is required.");
+                    "Sorry, HomeEase is not available in your area yet. A valid 6-digit serviceable pincode is required.");
         }
 
         String pin = rawPincode.trim();
@@ -543,13 +543,13 @@ public class ServiceAreaService {
 
         if (pins.isEmpty()) {
             throw new ServiceabilityException(
-                    "Sorry, FirstDoor is not available in your area yet. Pincode: " + pin);
+                    "Sorry, HomeEase is not available in your area yet. Pincode: " + pin);
         }
 
         boolean hasActive = pins.stream().anyMatch(p -> Boolean.TRUE.equals(p.getIsActive()));
         if (!hasActive) {
             throw new ServiceabilityException(
-                    "Sorry, FirstDoor is not available in your area yet. Pincode: " + pin);
+                    "Sorry, HomeEase is not available in your area yet. Pincode: " + pin);
         }
     }
 
