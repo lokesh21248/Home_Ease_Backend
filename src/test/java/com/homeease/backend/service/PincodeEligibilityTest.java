@@ -43,10 +43,10 @@ class PincodeEligibilityTest {
     }
 
     @Test
-    void matchesWorkingPincode_handles_lists_separators_and_junk() {
+    void matchesWorkingPincode_handles_lists_separators_and_rejects_malformed() {
         Worker w = worker("560001, 560002;560003|560004 560005");
         assertThat(svc.matchesWorkingPincode(w, "560003")).isTrue();
-        assertThat(svc.matchesWorkingPincode(w, "560 005")).as("non-digits stripped").isTrue();
+        assertThat(svc.matchesWorkingPincode(w, "560 005")).as("spaces inside a token are invalid").isFalse();
         assertThat(svc.matchesWorkingPincode(w, "560099")).isFalse();
         assertThat(svc.matchesWorkingPincode(w, "5600")).as("not a 6-digit pincode").isFalse();
         assertThat(svc.matchesWorkingPincode(w, null)).isFalse();
@@ -63,12 +63,12 @@ class PincodeEligibilityTest {
     }
 
     @Test
-    void worker_with_different_working_pincode_is_eligible_when_alive_and_within_distance_rules() {
-        Worker w = worker("500072"); // Kukatpally worker serving KPHB booking 500085
+    void worker_with_different_working_pincode_is_rejected_with_pincode_not_serviced() {
+        Worker w = worker("500072"); // Kukatpally worker must NOT receive KPHB booking 500085
         when(presence.isDispatchable(w)).thenReturn(true);
         Map<String, String> reasons = new LinkedHashMap<>();
-        assertThat(svc.isCandidateEligible(w, null, null, "500085", reasons)).isTrue();
-        assertThat(reasons).doesNotContainValue("PINCODE_NOT_SERVICED");
+        assertThat(svc.isCandidateEligible(w, null, null, "500085", reasons)).isFalse();
+        assertThat(reasons).containsEntry(w.getWorkerId().toString(), "PINCODE_NOT_SERVICED");
     }
 
     @Test

@@ -398,10 +398,9 @@ public class BookingAssignmentService {
         double usedRadius = radiusMeters;
 
         // -------------------------------------------------------------
-        // STRATEGY 1: DISTANCE + OPTIONAL PINCODE MATCHING (no same-pincode exclusivity)
-        // Eligible nearby workers within radiusMeters are ranked by distance alongside
-        // same-pincode matches so closer cross-pincode partners (e.g. Kukatpally -> KPHB)
-        // are not skipped.
+        // STRATEGY 1: STRICT PIN-CODE MATCHING (customer PIN ∈ worker.workingPincodes)
+        // Cross-PIN assignment is never permitted; distance ranks eligible partners within
+        // the exact verified service PIN code.
         // -------------------------------------------------------------
         if (servicePincode != null && !servicePincode.isBlank()) {
             boolean hasBookingCoords = booking.getUserLat() != null && booking.getUserLng() != null
@@ -411,32 +410,36 @@ public class BookingAssignmentService {
             List<Worker> initialMatches = onlineWorkers.stream()
                     .filter(w -> {
                         boolean pinMatch = matchesWorkingPincode(w, servicePincode);
-                        boolean hasWorkerCoords = WorkerPresenceService.isUsableCoordinate(w.getCurrentLat(), w.getCurrentLng());
-                        if (hasBookingCoords && hasWorkerCoords) {
-                            double dist = distanceFromBooking(booking, w);
-                            if (dist <= radiusMeters) {
-                                return true;
+                        double dist = (hasBookingCoords && WorkerPresenceService.isUsableCoordinate(w.getCurrentLat(), w.getCurrentLng()))
+                                ? distanceFromBooking(booking, w)
+                                : 0.0;
+                        if (!pinMatch) {
+                            String wKey = w.getWorkerId() != null ? w.getWorkerId().toString() : "unknown";
+                            if (rejectionReasons != null) {
+                                rejectionReasons.put(wKey, "PINCODE_NOT_SERVICED");
                             }
-                            if (pinMatch) {
-                                if (dist <= maxSamePincodeRadius) {
-                                    return true;
-                                }
-                                // Same-pincode preference never bypasses the maximum configured dispatch radius;
-                                // verify eligibility first so stale/expired GPS is reported accurately instead of OUTSIDE_RADIUS.
-                                String wKey = w.getWorkerId() != null ? w.getWorkerId().toString() : "unknown";
-                                boolean otherEligible = isCandidateEligibleInternal(
-                                        w, serviceId, targetSubServiceId, servicePincode, enforceWorkingHours, rejectionReasons);
-                                if (otherEligible && rejectionReasons != null) {
-                                    rejectionReasons.put(wKey, "OUTSIDE_RADIUS");
-                                }
-                                logWorkerDispatchDiagnostics(booking.getBookingId(), w, serviceId, targetSubServiceId,
-                                        servicePincode, dist, maxSamePincodeRadius, false,
-                                        rejectionReasons != null ? rejectionReasons.getOrDefault(wKey, "OUTSIDE_RADIUS") : "OUTSIDE_RADIUS");
-                                return false;
-                            }
+                            logWorkerDispatchDiagnostics(booking.getBookingId(), w, serviceId, targetSubServiceId,
+                                    servicePincode, dist, maxSamePincodeRadius, false, "PINCODE_NOT_SERVICED");
                             return false;
                         }
-                        return pinMatch;
+                        if (hasBookingCoords && WorkerPresenceService.isUsableCoordinate(w.getCurrentLat(), w.getCurrentLng())) {
+                            if (dist <= maxSamePincodeRadius) {
+                                return true;
+                            }
+                            // Same-pincode match never bypasses the maximum configured dispatch radius;
+                            // verify eligibility first so stale/expired GPS is reported accurately instead of OUTSIDE_RADIUS.
+                            String wKey = w.getWorkerId() != null ? w.getWorkerId().toString() : "unknown";
+                            boolean otherEligible = isCandidateEligibleInternal(
+                                    w, serviceId, targetSubServiceId, servicePincode, enforceWorkingHours, rejectionReasons);
+                            if (otherEligible && rejectionReasons != null) {
+                                rejectionReasons.put(wKey, "OUTSIDE_RADIUS");
+                            }
+                            logWorkerDispatchDiagnostics(booking.getBookingId(), w, serviceId, targetSubServiceId,
+                                    servicePincode, dist, maxSamePincodeRadius, false,
+                                    rejectionReasons != null ? rejectionReasons.getOrDefault(wKey, "OUTSIDE_RADIUS") : "OUTSIDE_RADIUS");
+                            return false;
+                        }
+                        return true;
                     })
                     .filter(w -> !alreadyOffered.contains(w.getWorkerId()))
                     .filter(w -> {
@@ -933,6 +936,13 @@ public class BookingAssignmentService {
 
         logger.info("Dispatched booking {} to {} candidate workers (batch {})",
                 booking.getBookingId(), batchCount, attemptNo);
+
+        if (batchCount == 0 && !hasLiveOffer(booking.getBookingId())) {
+            logger.warn("Dispatch batch {} created 0 new offers and no live offers exist for booking {}; marking WORKER_NOT_FOUND",
+                    attemptNo, booking.getBookingId());
+            booking.setStatus(BookingStage.WORKER_NOT_FOUND);
+            bookingRepository.save(booking);
+        }
     }
 
     /**
@@ -1535,6 +1545,13 @@ public class BookingAssignmentService {
                     .filter(w -> w != null && (w.getWorkerId() == null || !evaluatedRedisWorkerIds.contains(w.getWorkerId())))
                     .filter(w -> {
                         String wkKey = w.getWorkerId() != null ? w.getWorkerId().toString() : "unknown";
+                        if (servicePincode != null && !servicePincode.isBlank() && !matchesWorkingPincode(w, servicePincode)) {
+                            if (rejectionReasons != null)
+                                rejectionReasons.putIfAbsent(wkKey, "PINCODE_NOT_SERVICED");
+                            logWorkerDispatchDiagnostics(null, w, serviceId, subServiceId, servicePincode,
+                                    -1.0, effectiveRadius, false, "PINCODE_NOT_SERVICED");
+                            return false;
+                        }
                         if (w.getBlockedUntil() != null && w.getBlockedUntil().isAfter(Instant.now())) {
                             if (rejectionReasons != null)
                                 rejectionReasons.putIfAbsent(wkKey, "WORKER_BLOCKED");
@@ -1925,37 +1942,20 @@ public class BookingAssignmentService {
             }
         }
 
-        // 7. Working pincodes are optional preferences only; cross-pincode eligibility is
-        // determined by distance, service skills, KYC, availability, and working hours.
+        // 7. Strict working PIN code match: cross-PIN assignment is never permitted.
+        if (!matchesWorkingPincode(worker, servicePincode)) {
+            if (rejectionReasons != null)
+                rejectionReasons.put(wId, "PINCODE_NOT_SERVICED");
+            return false;
+        }
         return true;
     }
 
     public boolean matchesWorkingPincode(Worker worker, String servicePincode) {
-        if (worker == null || servicePincode == null || servicePincode.isBlank())
+        if (worker == null) {
             return false;
-        String cleanPin = servicePincode.replaceAll("\\D", "");
-        if (cleanPin.length() != 6)
-            return false;
-
-        if (worker.getWorkingPincodes() != null && !worker.getWorkingPincodes().isBlank()) {
-            List<String> allowedPins = Arrays.stream(worker.getWorkingPincodes().split("[,;|\\s]+"))
-                    .map(s -> s.replaceAll("\\D", ""))
-                    .filter(s -> !s.isBlank())
-                    .toList();
-            return allowedPins.contains(cleanPin);
         }
-        // Fallback only when partner has not configured explicit pincodes: dynamic
-        // geocoded centroid (<= 6.5km)
-        if (worker.getCurrentLat() != null && worker.getCurrentLng() != null && geoService != null) {
-            double[] centroid = geoService.geocodePincode(cleanPin);
-            if (centroid != null) {
-                double dist = calculateHaversineDistance(centroid[0], centroid[1], worker.getCurrentLat(),
-                        worker.getCurrentLng());
-                if (dist <= 6500.0)
-                    return true;
-            }
-        }
-        return false;
+        return PincodeUtils.matchesWorkingPincode(worker.getWorkingPincodes(), servicePincode);
     }
 
     /**

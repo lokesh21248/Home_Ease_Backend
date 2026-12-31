@@ -125,7 +125,7 @@ class ScheduledBookingEndToEndTest {
                 .user(workerUser)
                 .isVerified(true)
                 .isOnline(false) // Offline right now, but eligible for future scheduled slot!
-                .workingPincodes("500072") // Kukatpally (intentionally DIFFERENT from customer 500085 KPHB)
+                .workingPincodes("500072") // Kukatpally worker; must only be assigned to 500072
                 .currentLat(17.4948)
                 .currentLng(78.3996)
                 .build();
@@ -281,8 +281,8 @@ class ScheduledBookingEndToEndTest {
         when(slotRepository.findOverlappingActiveHoldsForWorker(eq(workerId), any(), any(), any()))
                 .thenReturn(List.of(savedHold));
 
-        // 2. Customer from DIFFERENT pincode (500085 KPHB vs worker 500072 Kukatpally) confirms using hold
-        ScheduledBookingRequest req = ScheduledBookingRequest.builder()
+        // 2. Customer from SAME pincode (500072 Kukatpally) confirms using hold; cross-PIN 500085 is rejected
+        ScheduledBookingRequest crossPinReq = ScheduledBookingRequest.builder()
                 .serviceId(serviceId)
                 .scheduledDate(tomorrow)
                 .timeSlot("10:00 AM - 11:00 AM")
@@ -296,7 +296,29 @@ class ScheduledBookingEndToEndTest {
                 .requestedDurationMinutes(60)
                 .build();
 
-        BookingResponse resp = scheduledBookingService.createScheduledBooking(customerId, req, "idem-cross-pin-1");
+        assertThatThrownBy(() -> scheduledBookingService.createScheduledBooking(customerId, crossPinReq, "idem-cross-pin-reject"))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+                .hasMessageContaining("409");
+
+        // Restore hold status since failed confirm releases it
+        savedHold.setStatus("RESERVED");
+        savedHold.setLockedUntil(Instant.now().plus(Duration.ofMinutes(10)));
+
+        ScheduledBookingRequest req = ScheduledBookingRequest.builder()
+                .serviceId(serviceId)
+                .scheduledDate(tomorrow)
+                .timeSlot("10:00 AM - 11:00 AM")
+                .userLat(17.4948)
+                .userLng(78.3996)
+                .pincode("500072")
+                .recipientAddress("Flat 401, Kukatpally, Hyderabad")
+                .paymentMethod(PaymentMode.COD)
+                .holdId(hold.getHoldId())
+                .lockToken(hold.getLockToken())
+                .requestedDurationMinutes(60)
+                .build();
+
+        BookingResponse resp = scheduledBookingService.createScheduledBooking(customerId, req, "idem-same-pin-1");
 
         assertThat(resp.getBookingType()).isEqualTo(BookingType.SCHEDULED);
         assertThat(resp.getStatus()).isEqualTo(BookingStage.CONFIRMED);

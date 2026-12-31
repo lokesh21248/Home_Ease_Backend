@@ -52,8 +52,15 @@ public class SlotHoldService {
     @Autowired(required = false)
     private ServiceRepository serviceRepository;
 
+    @Autowired(required = false)
+    private ServiceAreaService serviceAreaService;
+
     @PersistenceContext
     private EntityManager entityManager;
+
+    public void setServiceAreaService(ServiceAreaService serviceAreaService) {
+        this.serviceAreaService = serviceAreaService;
+    }
 
     public SlotHoldService(BookingSlotRepository slotRepository,
                            SlotWindowCapacityRepository capacityRepository,
@@ -167,9 +174,25 @@ public class SlotHoldService {
             }
         }
 
-        // Find all genuinely eligible workers for this service (NO customer-pincode filtering or ranking)
+        // Validate customer PIN code strictly when provided (required for authoritative PIN-scoped holds)
+        String rawPin = request.getPincode();
+        String pinScope = GLOBAL_SCOPE;
+        String cleanPin = null;
+        if (rawPin != null && !rawPin.isBlank()) {
+            cleanPin = PincodeUtils.normalize(rawPin);
+            if (cleanPin == null) {
+                throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                        "A valid 6-digit serviceable PIN code is required to hold a slot.");
+            }
+            if (serviceAreaService != null) {
+                serviceAreaService.assertServiceable(cleanPin);
+            }
+            pinScope = cleanPin;
+        }
+
+        // Find all genuinely eligible workers for this service AND exact customer PIN code
         List<Worker> eligibleWorkers = workerAvailabilityService.findEligibleWorkersForScheduledSlot(
-                request.getServiceId(), request.getSubServiceId());
+                request.getServiceId(), request.getSubServiceId(), cleanPin);
 
         List<Worker> freeWorkers = new ArrayList<>();
         for (Worker w : eligibleWorkers) {
@@ -183,16 +206,18 @@ public class SlotHoldService {
         }
 
         if (freeWorkers.isEmpty()) {
-            logger.info("No eligible worker available to hold service={}, date={}, time={}",
-                    request.getServiceId(), request.getDate(), startTime);
+            logger.info("No eligible worker available to hold service={}, pincode={}, date={}, time={}",
+                    request.getServiceId(), pinScope, request.getDate(), startTime);
             throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "No eligible partner is available for " + request.getSlotTime() + ". Please select another time slot.");
+                    cleanPin != null
+                            ? "No eligible partner is available in PIN code " + cleanPin + " for " + request.getSlotTime() + ". Please select another time slot."
+                            : "No eligible partner is available for " + request.getSlotTime() + ". Please select another time slot.");
         }
 
         // Pick first free eligible worker (deterministic by workerId order from query)
         Worker reservedWorker = freeWorkers.get(0);
         String windowKey = String.format("%s:%s:%s:%s",
-                request.getServiceId(), GLOBAL_SCOPE, request.getDate(), startTime);
+                request.getServiceId(), pinScope, request.getDate(), startTime);
         String lockToken = UUID.randomUUID().toString();
         Instant lockedUntil = now.plus(HOLD_DURATION);
 
@@ -276,11 +301,16 @@ public class SlotHoldService {
     }
 
     /**
-     * Real worker-availability slot windows (NO generic capacity fallback, NO customer pincode filter).
+     * Real worker-availability slot windows strictly scoped by customer PIN code when supplied.
      */
     public List<SlotWindow> getSlots(UUID serviceId, String pincode, LocalDate date, Integer durationMinutes) {
+        String cleanPin = (pincode != null && !pincode.isBlank()) ? PincodeUtils.normalize(pincode) : null;
+        if (pincode != null && !pincode.isBlank() && cleanPin == null) {
+            return Collections.emptyList();
+        }
+        String pinScope = cleanPin != null ? cleanPin : GLOBAL_SCOPE;
         int durKey = (durationMinutes != null && durationMinutes >= 1) ? durationMinutes : 0;
-        String cacheKey = String.format("cache:slots:%s:%s:%s:%d", serviceId, GLOBAL_SCOPE, date, durKey);
+        String cacheKey = String.format("cache:slots:%s:%s:%s:%d", serviceId, pinScope, date, durKey);
 
         try {
             if (redisTemplate != null) {
@@ -293,7 +323,7 @@ public class SlotHoldService {
             logger.warn("Redis slot cache read error: {}", e.getMessage());
         }
 
-        List<SlotWindow> windows = computeAvailableWindows(serviceId, date, durationMinutes);
+        List<SlotWindow> windows = computeAvailableWindows(serviceId, cleanPin, date, durationMinutes);
 
         try {
             if (redisTemplate != null) {
@@ -307,12 +337,13 @@ public class SlotHoldService {
         return windows;
     }
 
-    private List<SlotWindow> computeAvailableWindows(UUID serviceId, LocalDate date, Integer durationMinutes) {
+    private List<SlotWindow> computeAvailableWindows(UUID serviceId, String cleanPin, LocalDate date, Integer durationMinutes) {
         if (workerAvailabilityService == null) {
             return Collections.emptyList();
         }
+        String pinScope = cleanPin != null ? cleanPin : GLOBAL_SCOPE;
         List<AvailableSlotDto> dynamic = workerAvailabilityService.getAvailableTimeSlots(
-                date, serviceId, null, null, durationMinutes);
+                date, serviceId, null, cleanPin, durationMinutes);
         if (dynamic == null || dynamic.isEmpty()) {
             return Collections.emptyList();
         }
@@ -320,7 +351,7 @@ public class SlotHoldService {
         for (AvailableSlotDto s : dynamic) {
             int count = s.getAvailableWorkersCount() != null ? s.getAvailableWorkersCount() : 0;
             boolean avail = Boolean.TRUE.equals(s.getAvailable()) && count > 0;
-            String windowKey = String.format("%s:%s:%s:%s", serviceId, GLOBAL_SCOPE, date, s.getStartTime());
+            String windowKey = String.format("%s:%s:%s:%s", serviceId, pinScope, date, s.getStartTime());
             result.add(SlotWindow.builder()
                     .windowKey(windowKey)
                     .timeSlot(s.getTime())

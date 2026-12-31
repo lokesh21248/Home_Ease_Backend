@@ -178,6 +178,7 @@ public class WorkerAvailabilityService {
             availabilityRepository.save(wa);
         }
 
+        invalidateCalendarCache();
         return getWorkerAvailability(workerId);
     }
 
@@ -217,6 +218,7 @@ public class WorkerAvailabilityService {
                 .build();
 
         timeOff = timeOffRepository.save(timeOff);
+        invalidateCalendarCache();
 
         return TimeOffResponse.builder()
                 .timeOffId(timeOff.getTimeOffId())
@@ -238,6 +240,7 @@ public class WorkerAvailabilityService {
             throw new SecurityException("Cannot delete time-off of another worker");
         }
         timeOffRepository.delete(timeOff);
+        invalidateCalendarCache();
     }
 
     public BookingSettings getEffectiveSettings(UUID serviceId) {
@@ -761,11 +764,16 @@ public class WorkerAvailabilityService {
      */
     @Transactional(readOnly = true)
     public List<AvailableDateDto> getAvailableDates(UUID serviceId, UUID subServiceId, int daysAhead) {
-        return getAvailableDates(serviceId, subServiceId, daysAhead, null);
+        return getAvailableDates(serviceId, subServiceId, daysAhead, null, null);
     }
 
     @Transactional(readOnly = true)
     public List<AvailableDateDto> getAvailableDates(UUID serviceId, UUID subServiceId, int daysAhead, Integer durationMinutes) {
+        return getAvailableDates(serviceId, subServiceId, daysAhead, durationMinutes, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AvailableDateDto> getAvailableDates(UUID serviceId, UUID subServiceId, int daysAhead, Integer durationMinutes, String pincode) {
         LocalDate today = LocalDate.now(IST_ZONE);
         ServiceEntity preloadedService = null;
         BookingSettings preloadedSettings = null;
@@ -784,10 +792,17 @@ public class WorkerAvailabilityService {
             maxDays = defaultAdvanceDays;
         }
 
+        String pinKey = (pincode != null && !pincode.isBlank())
+                ? (PincodeUtils.normalize(pincode) != null ? PincodeUtils.normalize(pincode) : "INVALID")
+                : "GLOBAL";
+        if (pincode != null && !pincode.isBlank() && PincodeUtils.normalize(pincode) == null) {
+            return Collections.emptyList();
+        }
         int durKey = (durationMinutes != null && durationMinutes >= 1) ? durationMinutes : 0;
-        String cacheKey = String.format("calendar:dates:%s:%s:%d:%d:%s",
+        String cacheKey = String.format("calendar:dates:%s:%s:%s:%d:%d:%s",
                 serviceId != null ? serviceId : "ALL",
                 subServiceId != null ? subServiceId : "ALL",
+                pinKey,
                 maxDays,
                 durKey,
                 today);
@@ -800,7 +815,7 @@ public class WorkerAvailabilityService {
         long startMs = System.currentTimeMillis();
         LocalDate endDate = today.plusDays(Math.max(0, maxDays - 1));
         AvailabilityContext ctx = loadAvailabilityContext(
-                today, endDate, serviceId, subServiceId, null, durationMinutes, preloadedService, preloadedSettings);
+                today, endDate, serviceId, subServiceId, pincode, durationMinutes, preloadedService, preloadedSettings);
 
         List<AvailableDateDto> result = new ArrayList<>(maxDays);
         for (int i = 0; i < maxDays; i++) {
@@ -819,8 +834,8 @@ public class WorkerAvailabilityService {
         }
 
         writeCalendarCache(cacheKey, result, CALENDAR_DATES_CACHE_TTL_SECONDS);
-        logger.debug("[CALENDAR_DATES_COMPUTED] serviceId={}, days={}, workers={}, elapsedMs={}",
-                serviceId, maxDays, ctx.eligibleWorkers.size(), System.currentTimeMillis() - startMs);
+        logger.debug("[CALENDAR_DATES_COMPUTED] serviceId={}, pincode={}, days={}, workers={}, elapsedMs={}",
+                serviceId, pinKey, maxDays, ctx.eligibleWorkers.size(), System.currentTimeMillis() - startMs);
         return result;
     }
 
@@ -841,8 +856,11 @@ public class WorkerAvailabilityService {
 
     @Transactional(readOnly = true)
     public List<AvailableSlotDto> getAvailableTimeSlots(LocalDate date, UUID serviceId, UUID subServiceId, String pincode, Integer requestedDurationMinutes) {
+        if (pincode != null && !pincode.isBlank() && PincodeUtils.normalize(pincode) == null) {
+            return Collections.emptyList();
+        }
         int durKey = (requestedDurationMinutes != null && requestedDurationMinutes >= 1) ? requestedDurationMinutes : 0;
-        String pinKey = (pincode != null && !pincode.isBlank()) ? pincode.trim().replaceAll("\\D", "") : "GLOBAL";
+        String pinKey = (pincode != null && !pincode.isBlank()) ? PincodeUtils.normalize(pincode) : "GLOBAL";
         String cacheKey = String.format("calendar:slots:%s:%s:%s:%s:%d",
                 serviceId != null ? serviceId : "ALL",
                 subServiceId != null ? subServiceId : "ALL",
@@ -1066,6 +1084,11 @@ public class WorkerAvailabilityService {
         return findEligibleWorkers(serviceId, subServiceId, null);
     }
 
+    @Transactional(readOnly = true)
+    public List<Worker> findEligibleWorkersForScheduledSlot(UUID serviceId, UUID subServiceId, String pincode) {
+        return findEligibleWorkers(serviceId, subServiceId, pincode);
+    }
+
     public int getEffectiveBufferDurationMinutes(UUID serviceId) {
         BookingSettings settings = getEffectiveSettings(serviceId);
         ServiceEntity targetService = (serviceId != null && serviceRepository != null)
@@ -1174,8 +1197,17 @@ public class WorkerAvailabilityService {
                 })
                 .toList();
 
-        // Worker-side pincodes are optional preferences; do not exclude otherwise eligible
-        // nearby partners from scheduled slot availability based on configured workingPincodes.
+        // Strict working PIN code filtering: when customer PIN is provided, only workers
+        // whose configured workingPincodes explicitly contain that exact 6-digit PIN are eligible.
+        if (pincode != null && !pincode.isBlank()) {
+            String cleanPin = PincodeUtils.normalize(pincode);
+            if (cleanPin == null) {
+                return Collections.emptyList();
+            }
+            return raw.stream()
+                    .filter(w -> PincodeUtils.matchesWorkingPincode(w.getWorkingPincodes(), cleanPin))
+                    .toList();
+        }
         return raw;
     }
 

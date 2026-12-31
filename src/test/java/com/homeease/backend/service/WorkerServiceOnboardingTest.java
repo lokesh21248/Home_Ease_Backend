@@ -108,7 +108,7 @@ class WorkerServiceOnboardingTest {
         );
 
         assertThat(response.getWorkerId()).isEqualTo(generatedWorkerId);
-        assertThat(response.getWorkingPincodes()).isEqualTo("560001,560002");
+        assertThat(response.getWorkingPincodes()).isEqualTo("560001, 560002");
         assertThat(user.getRole()).isEqualTo(UserRole.WORKER);
         assertThat(savedWorker.get()).isNotNull();
         verify(workerServiceLinkRepository).deleteByWorkerId(generatedWorkerId);

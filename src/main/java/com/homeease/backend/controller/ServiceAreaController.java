@@ -169,4 +169,15 @@ public class ServiceAreaController {
             @RequestParam("pincode") String pincode) {
         return ResponseEntity.ok(serviceAreaService.checkServiceability(pincode));
     }
+
+    /**
+     * GET /api/v1/serviceability/pincodes
+     *
+     * Publicly accessible read-only list of active serviceable 6-digit PIN codes
+     * with optional locality/city/state labels (never exposes internal IDs).
+     */
+    @GetMapping({"/api/v1/serviceability/pincodes", "/api/serviceability/pincodes"})
+    public ResponseEntity<List<ActivePincodeSummary>> getActivePincodes() {
+        return ResponseEntity.ok(serviceAreaService.getActivePincodes());
+    }
 }

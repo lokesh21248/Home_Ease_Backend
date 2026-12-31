@@ -9,7 +9,7 @@ import java.util.List;
 /**
  * The single, backend-owned answer to "can this partner receive bookings?". The partner app shows what this says and
  * nothing it has cached locally: a partner is eligible only when verified, not blocked, offering at least one service,
- * and reporting a usable recent location. Working pincodes are optional preferences and do not block eligibility.
+ * configured with at least one valid working PIN code, and reporting a usable recent location.
  */
 public record WorkerEligibility(boolean eligible, List<Requirement> missing) {
 
@@ -42,6 +42,9 @@ public record WorkerEligibility(boolean eligible, List<Requirement> missing) {
         }
         if (!hasServices) {
             missing.add(new Requirement(NO_SERVICES, "Select at least one service you provide."));
+        }
+        if (PincodeUtils.parseWorkingPincodes(worker.getWorkingPincodes()).isEmpty()) {
+            missing.add(new Requirement(NO_WORKING_PINCODES, "Add at least one active working PIN code to go online."));
         }
         if (!locationFresh) {
             missing.add(new Requirement(LOCATION_REQUIRED, "Turn on location so customers nearby can be matched to you."));

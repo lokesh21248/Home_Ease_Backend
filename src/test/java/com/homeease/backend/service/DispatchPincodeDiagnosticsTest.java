@@ -130,8 +130,8 @@ class DispatchPincodeDiagnosticsTest {
         verify(auditLogRepository).save(auditCaptor.capture());
         DispatchAuditLog savedAudit = auditCaptor.getValue();
         assertThat(savedAudit.getEligibleWorkersCount())
-                .as("both nearby eligible workers (same and cross-pincode within radius) are eligible")
-                .isEqualTo(2);
+                .as("only worker whose approved workingPincodes includes 500081 is eligible")
+                .isEqualTo(1);
         assertThat(savedAudit.getSelectedWorkerId()).isEqualTo(localWorker.getWorkerId());
         assertThat(savedAudit.getAssignmentStatus()).isEqualTo("SEARCHING");
     }
@@ -200,6 +200,8 @@ class DispatchPincodeDiagnosticsTest {
         assertThat(service.matchesWorkingPincode(secunderabadWorker, "500081")).isFalse();
 
         Worker roamingWorkerNoPins = sampleWorker(null, 17.4485, 78.3748);
-        assertThat(service.matchesWorkingPincode(roamingWorkerNoPins, "500081")).isTrue();
+        assertThat(service.matchesWorkingPincode(roamingWorkerNoPins, "500081"))
+                .as("missing working PIN codes must never fall back to centroid matching")
+                .isFalse();
     }
 }
