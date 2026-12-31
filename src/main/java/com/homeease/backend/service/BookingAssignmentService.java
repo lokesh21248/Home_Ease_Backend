@@ -423,8 +423,13 @@ public class BookingAssignmentService {
                             return false;
                         }
                         if (hasBookingCoords && WorkerPresenceService.isUsableCoordinate(w.getCurrentLat(), w.getCurrentLng())) {
-                            if (dist <= maxSamePincodeRadius) {
+                            if (dist <= radiusMeters) {
                                 return true;
+                            }
+                            if (dist <= maxSamePincodeRadius) {
+                                // Defer to Strategy 2 so Redis GEO (fresher position) and progressive
+                                // 5 -> 10 -> 15 -> 20 km radius expansion tiers apply strictly within this PIN.
+                                return false;
                             }
                             // Same-pincode match never bypasses the maximum configured dispatch radius;
                             // verify eligibility first so stale/expired GPS is reported accurately instead of OUTSIDE_RADIUS.
