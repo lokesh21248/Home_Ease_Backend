@@ -168,7 +168,7 @@ public class BookingCancellationService {
             }
         }
         if (workerAvailabilityService != null) {
-            workerAvailabilityService.invalidateCalendarCache();
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
         }
 
         // Clean tracking caches in Redis and stop tracking session immediately

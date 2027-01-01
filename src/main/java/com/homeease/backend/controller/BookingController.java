@@ -62,6 +62,9 @@ public class BookingController {
     private ServiceAreaService serviceAreaService;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.homeease.backend.repository.BookingSlotRepository bookingSlotRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setArrivalProximityGuard(com.homeease.backend.tracking.ArrivalProximityGuard guard) {
         this.arrivalProximityGuard = guard;
     }
@@ -308,38 +311,88 @@ public class BookingController {
         boolean workerAvailable = true;
 
         if (serviceable && isScheduled && request.getScheduledDate() != null) {
-            List<AvailableSlotDto> slots = availabilityService.getAvailableTimeSlots(
-                    request.getScheduledDate(), request.getServiceId(), request.getSubServiceId(),
-                    cleanPin, resolvedDur);
-            if (request.getTimeSlot() != null && !request.getTimeSlot().isBlank()) {
-                String wantedStart = request.getTimeSlot().split("-")[0].trim();
-                AvailableSlotDto matched = slots.stream()
-                        .filter(s -> request.getTimeSlot().equalsIgnoreCase(s.getTime())
-                                || wantedStart.equalsIgnoreCase(s.getStartTime())
-                                || (s.getTime() != null && s.getTime().toLowerCase().startsWith(wantedStart.toLowerCase())))
-                        .findFirst()
-                        .orElse(null);
-                slotAvailable = matched != null && Boolean.TRUE.equals(matched.getAvailable());
-                availableWorkersCount = matched != null && matched.getAvailableWorkersCount() != null
-                        ? matched.getAvailableWorkersCount() : 0;
-                workerAvailable = availableWorkersCount > 0;
-                if (!Boolean.TRUE.equals(slotAvailable) && failureMsg == null) {
-                    reasonCode = availableWorkersCount == 0 ? "NO_ELIGIBLE_WORKERS_FOR_SLOT" : "SLOT_UNAVAILABLE";
-                    failureMsg = matched != null && matched.getReason() != null
-                            ? matched.getReason()
-                            : "Selected time slot is no longer available for " + resolvedDur + " minutes.";
+            boolean hasValidActiveHold = false;
+            if (request.getHoldId() != null && request.getLockToken() != null && !request.getLockToken().isBlank()
+                    && bookingSlotRepository != null) {
+                com.homeease.backend.model.entity.BookingSlot hold = bookingSlotRepository.findById(request.getHoldId()).orElse(null);
+                java.time.Instant now = java.time.Instant.now();
+                if (hold != null
+                        && "RESERVED".equals(hold.getStatus())
+                        && hold.getLockToken() != null
+                        && java.security.MessageDigest.isEqual(
+                                request.getLockToken().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                                hold.getLockToken().getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                        && (hold.getLockedUntil() == null || hold.getLockedUntil().isAfter(now))
+                        && (hold.getServiceId() == null || hold.getServiceId().equals(request.getServiceId()))
+                        && request.getScheduledDate().equals(hold.getSlotDate())) {
+                    String wantedStart = (request.getTimeSlot() != null && !request.getTimeSlot().isBlank())
+                            ? request.getTimeSlot().split("[\\-–]")[0].trim()
+                            : "";
+                    boolean matchesTime = wantedStart.isEmpty()
+                            || (hold.getStartTime() != null && hold.getStartTime().toString().startsWith(wantedStart));
+                    if (!matchesTime && hold.getStartTime() != null && !wantedStart.isEmpty()) {
+                        try {
+                            java.util.regex.Matcher m = java.util.regex.Pattern
+                                    .compile("(\\d{1,2}):(\\d{2})\\s*(AM|PM)?", java.util.regex.Pattern.CASE_INSENSITIVE)
+                                    .matcher(wantedStart);
+                            if (m.find()) {
+                                int h = Integer.parseInt(m.group(1));
+                                int min = Integer.parseInt(m.group(2));
+                                String mod = m.group(3);
+                                if (mod != null) {
+                                    if ("PM".equalsIgnoreCase(mod) && h < 12) h += 12;
+                                    if ("AM".equalsIgnoreCase(mod) && h == 12) h = 0;
+                                }
+                                matchesTime = hold.getStartTime().equals(java.time.LocalTime.of(h, min));
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    boolean pinMatches = hold.getWorker() == null
+                            || com.homeease.backend.service.PincodeUtils.matchesWorkingPincode(
+                                    hold.getWorker().getWorkingPincodes(), cleanPin);
+                    boolean durationCovered = hold.getStartTimestamp() == null || hold.getEndTimestamp() == null
+                            || java.time.Duration.between(hold.getStartTimestamp(), hold.getEndTimestamp()).toMinutes() >= resolvedDur;
+                    hasValidActiveHold = matchesTime && pinMatches && durationCovered;
                 }
+            }
+            if (hasValidActiveHold) {
+                slotAvailable = true;
+                availableWorkersCount = 1;
+                workerAvailable = true;
             } else {
-                availableWorkersCount = slots.stream()
-                        .filter(s -> Boolean.TRUE.equals(s.getAvailable()))
-                        .mapToInt(s -> s.getAvailableWorkersCount() != null ? s.getAvailableWorkersCount() : 1)
-                        .max()
-                        .orElse(0);
-                slotAvailable = availableWorkersCount > 0;
-                workerAvailable = availableWorkersCount > 0;
-                if (!Boolean.TRUE.equals(slotAvailable) && failureMsg == null) {
-                    reasonCode = "NO_ELIGIBLE_WORKERS_FOR_SLOT";
-                    failureMsg = "No verified partners are available for any slot on the selected date.";
+                List<AvailableSlotDto> slots = availabilityService.getAvailableTimeSlots(
+                        request.getScheduledDate(), request.getServiceId(), request.getSubServiceId(),
+                        cleanPin, resolvedDur);
+                if (request.getTimeSlot() != null && !request.getTimeSlot().isBlank()) {
+                    String wantedStart = request.getTimeSlot().split("[\\-–]")[0].trim();
+                    AvailableSlotDto matched = slots.stream()
+                            .filter(s -> request.getTimeSlot().equalsIgnoreCase(s.getTime())
+                                    || wantedStart.equalsIgnoreCase(s.getStartTime())
+                                    || (s.getTime() != null && s.getTime().toLowerCase().startsWith(wantedStart.toLowerCase())))
+                            .findFirst()
+                            .orElse(null);
+                    slotAvailable = matched != null && Boolean.TRUE.equals(matched.getAvailable());
+                    availableWorkersCount = matched != null && matched.getAvailableWorkersCount() != null
+                            ? matched.getAvailableWorkersCount() : 0;
+                    workerAvailable = availableWorkersCount > 0;
+                    if (!Boolean.TRUE.equals(slotAvailable) && failureMsg == null) {
+                        reasonCode = availableWorkersCount == 0 ? "NO_ELIGIBLE_WORKERS_FOR_SLOT" : "SLOT_UNAVAILABLE";
+                        failureMsg = matched != null && matched.getReason() != null
+                                ? matched.getReason()
+                                : "Selected time slot is no longer available for " + resolvedDur + " minutes.";
+                    }
+                } else {
+                    availableWorkersCount = slots.stream()
+                            .filter(s -> Boolean.TRUE.equals(s.getAvailable()))
+                            .mapToInt(s -> s.getAvailableWorkersCount() != null ? s.getAvailableWorkersCount() : 1)
+                            .max()
+                            .orElse(0);
+                    slotAvailable = availableWorkersCount > 0;
+                    workerAvailable = availableWorkersCount > 0;
+                    if (!Boolean.TRUE.equals(slotAvailable) && failureMsg == null) {
+                        reasonCode = "NO_ELIGIBLE_WORKERS_FOR_SLOT";
+                        failureMsg = "No verified partners are available for any slot on the selected date.";
+                    }
                 }
             }
         } else if (serviceable && !isScheduled && request.getUserLat() != null && request.getUserLng() != null) {

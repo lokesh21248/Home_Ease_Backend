@@ -91,6 +91,18 @@ public class CartCheckoutService {
     @Autowired(required = false)
     private ServiceAvailablePincodeRepository availablePincodeRepository;
 
+    @Autowired(required = false)
+    private WorkerAvailabilityService workerAvailabilityService;
+
+    @Autowired(required = false)
+    private WorkerRepository workerRepository;
+
+    @Autowired(required = false)
+    private BookingSlotRepository bookingSlotRepository;
+
+    @Autowired(required = false)
+    private BookingNotificationService bookingNotificationService;
+
     private ServiceDefaultResolutionService resolution() {
         if (resolutionService == null) {
             resolutionService = new ServiceDefaultResolutionService(null, subServiceRepository);
@@ -429,12 +441,56 @@ public class CartCheckoutService {
 
         int primaryBufferMins = (primaryService.getBufferDurationMinutes() != null && primaryService.getBufferDurationMinutes() >= 0)
                 ? primaryService.getBufferDurationMinutes() : 15;
+
+        Worker assignedScheduledWorker = null;
+        BookingStage initialStage = BookingStage.REQUESTED;
+        if (bType == BookingType.SCHEDULED && workerAvailabilityService != null && workerRepository != null) {
+            LocalDate schedDate = scheduledAt.atZone(IST_ZONE).toLocalDate();
+            LocalTime schedStart = scheduledAt.atZone(IST_ZONE).toLocalTime();
+            LocalTime schedEnd = scheduledEndAt.atZone(IST_ZONE).toLocalTime();
+            if (!schedEnd.isAfter(schedStart)) {
+                throw new BadRequestException("Selected scheduled slot and total duration must fit within the same day.");
+            }
+            CalendarDateOverride override = workerAvailabilityService.getEffectiveDateOverride(primaryService.getServiceId(), schedDate);
+            if (override != null && Boolean.TRUE.equals(override.getIsClosed())) {
+                throw new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.CONFLICT, "No bookings are accepted on the selected date.");
+            }
+            BusinessWorkingHours hours = workerAvailabilityService.getEffectiveWorkingHours(primaryService.getServiceId(), schedDate.getDayOfWeek().getValue());
+            if (hours != null && !Boolean.TRUE.equals(hours.getIsOpen())) {
+                throw new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.CONFLICT, "Service is closed on the selected day.");
+            }
+            workerRepository.lockWorkerAcceptance("scheduled_assignment");
+            List<Worker> eligible = workerAvailabilityService.findEligibleWorkersForScheduledSlot(
+                    primaryService.getServiceId(), null, req.getPincode());
+            Instant now = Instant.now();
+            for (Worker candidate : eligible) {
+                if (candidate == null || candidate.getWorkerId() == null) continue;
+                if (!Boolean.TRUE.equals(candidate.getIsVerified())) continue;
+                if (candidate.getBlockedUntil() != null && candidate.getBlockedUntil().isAfter(now)) continue;
+                if (workerAvailabilityService.isWorkerAvailableForWindow(
+                        candidate.getWorkerId(), scheduledAt, scheduledEndAt, primaryBufferMins, null)) {
+                    assignedScheduledWorker = candidate;
+                    break;
+                }
+            }
+            if (assignedScheduledWorker == null) {
+                throw new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.CONFLICT,
+                        "No eligible partner is available in PIN code " + req.getPincode() + " for the selected date and time slot.");
+            }
+            initialStage = BookingStage.CONFIRMED;
+        }
+
         Booking booking = Booking.builder()
                 .user(user)
+                .worker(assignedScheduledWorker)
+                .workerAssignedAt(assignedScheduledWorker != null ? Instant.now() : null)
                 .service(primaryService)
                 .coupon(pricing.getAppliedCoupon())
                 .bookingType(bType)
-                .status(BookingStage.REQUESTED)
+                .status(initialStage)
                 .pinCode(pinCode)
                 .scheduledAt(scheduledAt)
                 .scheduledEndAt(scheduledEndAt)
@@ -469,6 +525,32 @@ public class CartCheckoutService {
                 .build();
 
         booking = bookingRepository.save(booking);
+
+        if (bType == BookingType.SCHEDULED && assignedScheduledWorker != null && bookingSlotRepository != null) {
+            LocalDate schedDate = scheduledAt.atZone(IST_ZONE).toLocalDate();
+            LocalTime schedStart = scheduledAt.atZone(IST_ZONE).toLocalTime();
+            LocalTime schedEnd = scheduledEndAt.atZone(IST_ZONE).toLocalTime();
+            BookingSlot confirmedSlot = bookingSlotRepository.save(BookingSlot.builder()
+                    .worker(assignedScheduledWorker)
+                    .booking(booking)
+                    .holderUserId(userId)
+                    .serviceId(primaryService.getServiceId())
+                    .slotDate(schedDate)
+                    .startTime(schedStart)
+                    .endTime(schedEnd)
+                    .startTimestamp(scheduledAt)
+                    .endTimestamp(scheduledEndAt)
+                    .status("CONFIRMED")
+                    .build());
+            booking.setSlotId(confirmedSlot.getSlotId());
+            booking = bookingRepository.save(booking);
+            if (workerAvailabilityService != null) {
+                workerAvailabilityService.scheduleCalendarCacheInvalidation();
+            }
+            if (bookingNotificationService != null) {
+                bookingNotificationService.notifyBookingConfirmed(booking);
+            }
+        }
 
         // 9. Save Line Items & Resolve Canonical SubServices Deterministically
         for (BookingCartItem item : items) {
@@ -549,24 +631,31 @@ public class CartCheckoutService {
     }
 
     private Instant parseScheduledTime(LocalDate date, String slot) {
-        LocalDate targetDate = (date != null) ? date : LocalDate.now(IST_ZONE).plusDays(1);
-        LocalTime startTime = LocalTime.of(10, 0);
-
-        if (slot != null && !slot.isBlank()) {
-            Matcher m = TIME_PATTERN.matcher(slot);
-            if (m.find()) {
-                int hour = Integer.parseInt(m.group(1));
-                int min = Integer.parseInt(m.group(2));
-                String ampm = m.group(3);
-                if (ampm != null) {
-                    if ("PM".equalsIgnoreCase(ampm) && hour < 12) hour += 12;
-                    if ("AM".equalsIgnoreCase(ampm) && hour == 12) hour = 0;
-                }
-                startTime = LocalTime.of(hour, min);
-            }
+        if (date == null) {
+            throw new BadRequestException("Scheduled date is required for a scheduled booking.");
         }
-
-        ZonedDateTime zdt = ZonedDateTime.of(targetDate, startTime, IST_ZONE);
+        if (slot == null || slot.isBlank()) {
+            throw new BadRequestException("A valid scheduled time slot is required.");
+        }
+        String startPart = slot.contains("–")
+                ? slot.split("–")[0].trim()
+                : (slot.contains("-") ? slot.split("-")[0].trim() : slot.trim());
+        Matcher m = TIME_PATTERN.matcher(startPart);
+        if (!m.find()) {
+            throw new BadRequestException("Invalid scheduled time slot format: " + slot);
+        }
+        int hour = Integer.parseInt(m.group(1));
+        int min = Integer.parseInt(m.group(2));
+        String ampm = m.group(3);
+        if (ampm != null) {
+            if ("PM".equalsIgnoreCase(ampm) && hour < 12) hour += 12;
+            if ("AM".equalsIgnoreCase(ampm) && hour == 12) hour = 0;
+        }
+        if (hour < 0 || hour > 23 || min < 0 || min > 59) {
+            throw new BadRequestException("Invalid scheduled time slot hours/minutes: " + slot);
+        }
+        LocalTime startTime = LocalTime.of(hour, min);
+        ZonedDateTime zdt = ZonedDateTime.of(date, startTime, IST_ZONE);
         return zdt.toInstant();
     }
 

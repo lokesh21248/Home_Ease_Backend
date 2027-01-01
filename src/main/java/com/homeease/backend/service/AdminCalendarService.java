@@ -797,13 +797,19 @@ public class AdminCalendarService {
         }
 
         if (targetWorker != null) {
-            // Check overlapping bookings for target worker (excluding this booking)
+            workerRepository.lockWorkerAcceptance("scheduled_assignment");
+            // Check overlapping bookings & holds for target worker (excluding this booking)
             long overlaps = bookingRepository.countOverlappingBookings(targetWorker.getWorkerId(), newStart, newEnd, ACTIVE_STAGES);
-            // If current booking is already counted in overlaps, 1 overlap is this same booking
             boolean isSelfOverlap = (oldWorker != null && oldWorker.getWorkerId().equals(targetWorker.getWorkerId())
                     && overlaps == 1 && oldStart.isBefore(newEnd) && (oldEnd == null || oldEnd.isAfter(newStart)));
             if (overlaps > 0 && !isSelfOverlap) {
                 throw new IllegalStateException("Target worker already has an active conflicting booking in this time slot");
+            }
+            Optional<com.homeease.backend.exception.ScheduleConflictException> conflict =
+                    availabilityService.explainWorkerConflict(
+                            targetWorker.getWorkerId(), newStart, newEnd, 0, booking.getBookingId(), booking.getSlotId());
+            if (conflict.isPresent()) {
+                throw new IllegalStateException(conflict.get().getMessage());
             }
         }
 
@@ -824,6 +830,11 @@ public class AdminCalendarService {
                 slot.setSlotDate(newDate);
                 slot.setStartTime(newStart.atZone(IST_ZONE).toLocalTime());
                 slot.setEndTime(newEnd.atZone(IST_ZONE).toLocalTime());
+                slot.setStartTimestamp(newStart);
+                slot.setEndTimestamp(newEnd);
+                if (targetWorker != null) {
+                    slot.setWorker(targetWorker);
+                }
                 slotRepository.save(slot);
             }
         }
@@ -865,9 +876,17 @@ public class AdminCalendarService {
         Instant start = booking.getScheduledAt();
         Instant end = booking.getScheduledEndAt() != null ? booking.getScheduledEndAt() : start.plus(Duration.ofHours(1));
 
+        workerRepository.lockWorkerAcceptance("scheduled_assignment");
         long overlaps = bookingRepository.countOverlappingBookings(newWorker.getWorkerId(), start, end, ACTIVE_STAGES);
-        if (overlaps > 0) {
+        boolean isSelfOverlap = (oldWorker != null && oldWorker.getWorkerId().equals(newWorker.getWorkerId()) && overlaps == 1);
+        if (overlaps > 0 && !isSelfOverlap) {
             throw new IllegalStateException("Worker already has an active overlapping booking in this time slot");
+        }
+        Optional<com.homeease.backend.exception.ScheduleConflictException> assignConflict =
+                availabilityService.explainWorkerConflict(
+                        newWorker.getWorkerId(), start, end, 0, booking.getBookingId(), booking.getSlotId());
+        if (assignConflict.isPresent()) {
+            throw new IllegalStateException(assignConflict.get().getMessage());
         }
 
         booking.setWorker(newWorker);
@@ -878,6 +897,13 @@ public class AdminCalendarService {
         }
 
         booking = bookingRepository.save(booking);
+
+        if (booking.getSlotId() != null) {
+            slotRepository.findById(booking.getSlotId()).ifPresent(slot -> {
+                slot.setWorker(newWorker);
+                slotRepository.save(slot);
+            });
+        }
 
         // Record Audit Log
         auditService.recordLog(booking, "BOOKING", booking.getBookingId().toString(), adminId,

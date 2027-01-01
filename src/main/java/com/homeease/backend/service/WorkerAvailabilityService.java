@@ -66,6 +66,9 @@ public class WorkerAvailabilityService {
     private ServiceDurationRepository serviceDurationRepository;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerDateAvailabilitySlotRepository dateSlotRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ObjectMapper objectMapper;
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -155,12 +158,43 @@ public class WorkerAvailabilityService {
                 .orElseThrow(() -> new ResourceNotFoundException("Worker not found: " + workerId));
 
         for (DayScheduleDto dto : scheduleList) {
-            if (dto.getDayOfWeek() == null || dto.getDayOfWeek() < 1 || dto.getDayOfWeek() > 7) continue;
+            if (dto == null || dto.getDayOfWeek() == null || dto.getDayOfWeek() < 1 || dto.getDayOfWeek() > 7) {
+                throw new IllegalArgumentException("dayOfWeek must be between 1 (Monday) and 7 (Sunday).");
+            }
 
-            LocalTime start = parseTime(dto.getStartTime(), LocalTime.of(8, 0));
-            LocalTime end = parseTime(dto.getEndTime(), LocalTime.of(20, 0));
-            LocalTime breakStart = parseTime(dto.getBreakStartTime(), LocalTime.of(13, 0));
-            LocalTime breakEnd = parseTime(dto.getBreakEndTime(), LocalTime.of(14, 0));
+            boolean isAvail = Boolean.TRUE.equals(dto.getIsAvailable());
+            LocalTime start = parseTimeStrict(dto.getStartTime(), LocalTime.of(8, 0), "startTime");
+            LocalTime end = parseTimeStrict(dto.getEndTime(), LocalTime.of(20, 0), "endTime");
+            if (isAvail && !end.isAfter(start)) {
+                throw new IllegalArgumentException(
+                        "End time must be after start time for " + DAY_NAMES[dto.getDayOfWeek()] + ".");
+            }
+
+            boolean hasBreakStart = dto.getBreakStartTime() != null && !dto.getBreakStartTime().isBlank();
+            boolean hasBreakEnd = dto.getBreakEndTime() != null && !dto.getBreakEndTime().isBlank();
+            LocalTime breakStart = null;
+            LocalTime breakEnd = null;
+            if (hasBreakStart != hasBreakEnd) {
+                throw new IllegalArgumentException(
+                        "Both breakStartTime and breakEndTime must be provided together (or both left blank to clear the break).");
+            }
+            if (hasBreakStart) {
+                breakStart = parseTimeStrict(dto.getBreakStartTime(), null, "breakStartTime");
+                breakEnd = parseTimeStrict(dto.getBreakEndTime(), null, "breakEndTime");
+                if (!breakEnd.isAfter(breakStart)) {
+                    throw new IllegalArgumentException(
+                            "Break end time must be after break start time for " + DAY_NAMES[dto.getDayOfWeek()] + ".");
+                }
+                if (isAvail && (breakStart.isBefore(start) || breakEnd.isAfter(end))) {
+                    throw new IllegalArgumentException(
+                            "Break window must fall within working hours for " + DAY_NAMES[dto.getDayOfWeek()] + ".");
+                }
+            }
+
+            int slotDuration = dto.getSlotDurationMins() != null ? dto.getSlotDurationMins() : 60;
+            if (slotDuration < 15 || slotDuration > 240) {
+                throw new IllegalArgumentException("slotDurationMins must be between 15 and 240.");
+            }
 
             WorkerAvailability wa = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(workerId, dto.getDayOfWeek())
                     .orElseGet(() -> WorkerAvailability.builder()
@@ -168,18 +202,233 @@ public class WorkerAvailabilityService {
                             .dayOfWeek(dto.getDayOfWeek())
                             .build());
 
-            wa.setIsAvailable(Boolean.TRUE.equals(dto.getIsAvailable()));
+            wa.setIsAvailable(isAvail);
             wa.setStartTime(start);
             wa.setEndTime(end);
             wa.setBreakStartTime(breakStart);
             wa.setBreakEndTime(breakEnd);
-            wa.setSlotDurationMins(dto.getSlotDurationMins() != null ? dto.getSlotDurationMins() : 60);
+            wa.setSlotDurationMins(slotDuration);
 
             availabilityRepository.save(wa);
         }
 
-        invalidateCalendarCache();
+        scheduleCalendarCacheInvalidation();
         return getWorkerAvailability(workerId);
+    }
+
+    /**
+     * Fetch worker's explicit per-date availability slots (Morning / Afternoon / Evening windows)
+     * across [startDate, endDate] in Asia/Kolkata.
+     */
+    @Transactional(readOnly = true)
+    public List<DateAvailabilityResponse> getWorkerDateAvailability(UUID workerId, LocalDate startDate, LocalDate endDate) {
+        if (dateSlotRepository == null || workerId == null) {
+            return Collections.emptyList();
+        }
+        LocalDate effectiveStart = startDate != null ? startDate : LocalDate.now(IST_ZONE);
+        LocalDate effectiveEnd = (endDate != null && !endDate.isBefore(effectiveStart)) ? endDate : effectiveStart.plusDays(13);
+        List<WorkerDateAvailabilitySlot> rows =
+                dateSlotRepository.findByWorker_WorkerIdAndSlotDateBetweenOrderBySlotDateAscStartTimeAsc(
+                        workerId, effectiveStart, effectiveEnd);
+        if (rows == null || rows.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<LocalDate, List<WorkerDateAvailabilitySlot>> byDate = new LinkedHashMap<>();
+        for (WorkerDateAvailabilitySlot row : rows) {
+            if (row == null || row.getSlotDate() == null) continue;
+            byDate.computeIfAbsent(row.getSlotDate(), k -> new ArrayList<>()).add(row);
+        }
+        List<DateAvailabilityResponse> result = new ArrayList<>(byDate.size());
+        for (Map.Entry<LocalDate, List<WorkerDateAvailabilitySlot>> entry : byDate.entrySet()) {
+            List<WorkerDateAvailabilitySlot> dateRows = entry.getValue();
+            List<TimeWindowDto> activeSlots = dateRows.stream()
+                    .filter(r -> Boolean.TRUE.equals(r.getIsAvailable()))
+                    .map(r -> TimeWindowDto.builder()
+                            .startTime(r.getStartTime().format(TIME_24_FORMATTER))
+                            .endTime(r.getEndTime().format(TIME_24_FORMATTER))
+                            .build())
+                    .toList();
+            WorkerDateAvailabilitySlot first = dateRows.get(0);
+            result.add(DateAvailabilityResponse.builder()
+                    .date(entry.getKey().toString())
+                    .serviceId(first.getServiceId())
+                    .timezone(first.getTimezone() != null ? first.getTimezone() : IST_ZONE.getId())
+                    .isExplicitlyCleared(activeSlots.isEmpty())
+                    .slots(activeSlots)
+                    .build());
+        }
+        return result;
+    }
+
+    /**
+     * Atomically persist worker's exact per-date Morning / Afternoon / Evening slot windows.
+     * Prevents duplicates, overlaps, past dates, and removing slots that hold active confirmed bookings.
+     * Passing an empty slot list explicitly marks the date unavailable (does not silently fall back to weekly hours).
+     */
+    @Transactional
+    public DateAvailabilityResponse saveWorkerDateAvailability(UUID workerId,
+                                                               LocalDate date,
+                                                               UUID serviceId,
+                                                               String timezone,
+                                                               List<TimeWindowDto> rawSlots) {
+        if (dateSlotRepository == null) {
+            throw new IllegalStateException("Per-date worker availability repository is not configured.");
+        }
+        if (date == null) {
+            throw new IllegalArgumentException("date is required.");
+        }
+        LocalDate todayIst = LocalDate.now(IST_ZONE);
+        if (date.isBefore(todayIst)) {
+            throw new IllegalArgumentException("Cannot modify availability for a past date: " + date);
+        }
+        Worker worker = workerRepository.findById(workerId)
+                .orElseThrow(() -> new ResourceNotFoundException("Worker not found: " + workerId));
+
+        String effectiveTz = (timezone != null && !timezone.isBlank()) ? timezone.trim() : IST_ZONE.getId();
+        try {
+            ZoneId.of(effectiveTz);
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("Invalid timezone: " + effectiveTz);
+        }
+
+        // Validate, deduplicate, sort, and reject overlapping slot windows
+        TreeMap<LocalTime, LocalTime> normalized = new TreeMap<>();
+        if (rawSlots != null) {
+            for (TimeWindowDto w : rawSlots) {
+                if (w == null) continue;
+                LocalTime start = parseTimeStrict(w.getStartTime(), null, "startTime");
+                LocalTime end = parseTimeStrict(w.getEndTime(), null, "endTime");
+                if (start == null || end == null) {
+                    throw new IllegalArgumentException("Both startTime and endTime (HH:mm) are required for each slot.");
+                }
+                if (!end.isAfter(start)) {
+                    throw new IllegalArgumentException("Slot endTime (" + end + ") must be after startTime (" + start + ").");
+                }
+                LocalTime existingEnd = normalized.get(start);
+                if (existingEnd != null && !existingEnd.equals(end)) {
+                    throw new IllegalArgumentException("Overlapping availability slots starting at " + start + ".");
+                }
+                normalized.put(start, end);
+            }
+        }
+
+        List<LocalTime[]> ordered = new ArrayList<>(normalized.size());
+        LocalTime prevEnd = null;
+        for (Map.Entry<LocalTime, LocalTime> e : normalized.entrySet()) {
+            if (prevEnd != null && e.getKey().isBefore(prevEnd)) {
+                throw new IllegalArgumentException(
+                        "Overlapping availability slots: " + e.getKey() + " starts before previous slot ends at " + prevEnd + ".");
+            }
+            ordered.add(new LocalTime[]{e.getKey(), e.getValue()});
+            prevEnd = e.getValue();
+        }
+
+        // Prevent removing time windows that already have active confirmed bookings on this date
+        List<LocalTime[]> mergedNewWindows = mergeTimeRanges(ordered);
+        if (bookingRepository != null) {
+            List<Booking> activeBookings = bookingRepository.findActiveBookingsForWorkerConflictCheck(workerId, ACTIVE_STAGES);
+            if (activeBookings != null && !activeBookings.isEmpty()) {
+                Instant now = Instant.now();
+                for (Booking b : activeBookings) {
+                    if (b == null || b.getScheduledAt() == null || WorkerBusyRules.isAbandoned(b, now)) continue;
+                    LocalDate bDate = b.getScheduledAt().atZone(IST_ZONE).toLocalDate();
+                    if (!date.equals(bDate)) continue;
+                    LocalTime bStart = b.getScheduledAt().atZone(IST_ZONE).toLocalTime();
+                    Instant bEndInst = b.getScheduledEndAt() != null
+                            ? b.getScheduledEndAt()
+                            : b.getScheduledAt().plus(Duration.ofMinutes(b.getDurationMinutes() != null ? b.getDurationMinutes() : 60));
+                    LocalTime bEnd = bEndInst.atZone(IST_ZONE).toLocalTime();
+                    if (!isCoveredByWindows(mergedNewWindows, bStart, bEnd)) {
+                        throw new com.homeease.backend.exception.ScheduleConflictException(
+                                "Cannot remove availability covering confirmed booking (" + bStart.format(TIME_24_FORMATTER)
+                                        + " - " + bEnd.format(TIME_24_FORMATTER) + ") on " + date + ".");
+                    }
+                }
+            }
+        }
+
+        // Replace existing per-date rows atomically
+        dateSlotRepository.deleteByWorkerIdAndSlotDate(workerId, date);
+        dateSlotRepository.flush();
+
+        if (ordered.isEmpty()) {
+            // Sentinel row marks this date explicitly cleared (0 slots) instead of falling back to weekly hours
+            dateSlotRepository.save(WorkerDateAvailabilitySlot.builder()
+                    .worker(worker)
+                    .serviceId(serviceId)
+                    .slotDate(date)
+                    .startTime(LocalTime.of(0, 0))
+                    .endTime(LocalTime.of(23, 59))
+                    .startMinute(0)
+                    .endMinute(23 * 60 + 59)
+                    .timezone(effectiveTz)
+                    .isAvailable(false)
+                    .build());
+        } else {
+            for (LocalTime[] pair : ordered) {
+                int startMin = pair[0].getHour() * 60 + pair[0].getMinute();
+                int endMin = pair[1].getHour() * 60 + pair[1].getMinute();
+                dateSlotRepository.save(WorkerDateAvailabilitySlot.builder()
+                        .worker(worker)
+                        .serviceId(serviceId)
+                        .slotDate(date)
+                        .startTime(pair[0])
+                        .endTime(pair[1])
+                        .startMinute(startMin)
+                        .endMinute(endMin)
+                        .timezone(effectiveTz)
+                        .isAvailable(true)
+                        .build());
+            }
+        }
+
+        scheduleCalendarCacheInvalidation();
+
+        List<TimeWindowDto> savedDtos = ordered.stream()
+                .map(pair -> TimeWindowDto.builder()
+                        .startTime(pair[0].format(TIME_24_FORMATTER))
+                        .endTime(pair[1].format(TIME_24_FORMATTER))
+                        .build())
+                .toList();
+        return DateAvailabilityResponse.builder()
+                .date(date.toString())
+                .serviceId(serviceId)
+                .timezone(effectiveTz)
+                .isExplicitlyCleared(savedDtos.isEmpty())
+                .slots(savedDtos)
+                .build();
+    }
+
+    private static List<LocalTime[]> mergeTimeRanges(List<LocalTime[]> sortedRanges) {
+        if (sortedRanges == null || sortedRanges.isEmpty()) return Collections.emptyList();
+        List<LocalTime[]> sorted = new ArrayList<>(sortedRanges);
+        sorted.sort(Comparator.comparing(a -> a[0]));
+        List<LocalTime[]> merged = new ArrayList<>();
+        LocalTime curStart = sorted.get(0)[0];
+        LocalTime curEnd = sorted.get(0)[1];
+        for (int i = 1; i < sorted.size(); i++) {
+            LocalTime nextStart = sorted.get(i)[0];
+            LocalTime nextEnd = sorted.get(i)[1];
+            if (!nextStart.isAfter(curEnd)) {
+                if (nextEnd.isAfter(curEnd)) curEnd = nextEnd;
+            } else {
+                merged.add(new LocalTime[]{curStart, curEnd});
+                curStart = nextStart;
+                curEnd = nextEnd;
+            }
+        }
+        merged.add(new LocalTime[]{curStart, curEnd});
+        return merged;
+    }
+
+    private static boolean isCoveredByWindows(List<LocalTime[]> mergedWindows, LocalTime start, LocalTime end) {
+        if (mergedWindows == null || mergedWindows.isEmpty() || start == null || end == null) return false;
+        for (LocalTime[] w : mergedWindows) {
+            if (!start.isBefore(w[0]) && !end.isAfter(w[1])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -301,6 +550,20 @@ public class WorkerAvailabilityService {
                         .build());
     }
 
+    public void scheduleCalendarCacheInvalidation() {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            invalidateCalendarCache();
+                        }
+                    });
+        } else {
+            invalidateCalendarCache();
+        }
+    }
+
     public void invalidateCalendarCache() {
         if (redisTemplate != null) {
             try {
@@ -310,25 +573,27 @@ public class WorkerAvailabilityService {
                 }
                 redisTemplate.delete("calendar:index:keys");
 
-                org.springframework.data.redis.core.ScanOptions options =
-                        org.springframework.data.redis.core.ScanOptions.scanOptions()
-                                .match("calendar:*")
-                                .count(200)
-                                .build();
-                Set<String> batch = new LinkedHashSet<>();
-                try (org.springframework.data.redis.core.Cursor<String> cursor = redisTemplate.scan(options)) {
-                    if (cursor != null) {
-                        while (cursor.hasNext()) {
-                            batch.add(cursor.next());
-                            if (batch.size() >= 200) {
-                                redisTemplate.delete(batch);
-                                batch.clear();
+                for (String pattern : List.of("calendar:*", "cache:slots:*")) {
+                    org.springframework.data.redis.core.ScanOptions options =
+                            org.springframework.data.redis.core.ScanOptions.scanOptions()
+                                    .match(pattern)
+                                    .count(200)
+                                    .build();
+                    Set<String> batch = new LinkedHashSet<>();
+                    try (org.springframework.data.redis.core.Cursor<String> cursor = redisTemplate.scan(options)) {
+                        if (cursor != null) {
+                            while (cursor.hasNext()) {
+                                batch.add(cursor.next());
+                                if (batch.size() >= 200) {
+                                    redisTemplate.delete(batch);
+                                    batch.clear();
+                                }
                             }
                         }
                     }
-                }
-                if (!batch.isEmpty()) {
-                    redisTemplate.delete(batch);
+                    if (!batch.isEmpty()) {
+                        redisTemplate.delete(batch);
+                    }
                 }
             } catch (Exception e) {
                 logger.warn("Could not invalidate Redis calendar cache: {}", e.getMessage());
@@ -371,6 +636,7 @@ public class WorkerAvailabilityService {
         final Map<Integer, BusinessWorkingHours> businessHoursByDay;
         final List<Worker> eligibleWorkers;
         final Map<UUID, Map<Integer, WorkerAvailability>> workerAvailByWorkerAndDay;
+        final Map<UUID, Map<LocalDate, List<WorkerDateAvailabilitySlot>>> dateSlotsByWorkerAndDate;
         final Map<UUID, List<WorkerTimeOff>> timeOffsByWorker;
         final Map<UUID, List<Booking>> bookingsByWorker;
         final Map<UUID, Map<LocalDate, List<BookingSlot>>> holdsByWorkerAndDate;
@@ -386,6 +652,7 @@ public class WorkerAvailabilityService {
                             Map<Integer, BusinessWorkingHours> businessHoursByDay,
                             List<Worker> eligibleWorkers,
                             Map<UUID, Map<Integer, WorkerAvailability>> workerAvailByWorkerAndDay,
+                            Map<UUID, Map<LocalDate, List<WorkerDateAvailabilitySlot>>> dateSlotsByWorkerAndDate,
                             Map<UUID, List<WorkerTimeOff>> timeOffsByWorker,
                             Map<UUID, List<Booking>> bookingsByWorker,
                             Map<UUID, Map<LocalDate, List<BookingSlot>>> holdsByWorkerAndDate,
@@ -400,6 +667,7 @@ public class WorkerAvailabilityService {
             this.businessHoursByDay = businessHoursByDay;
             this.eligibleWorkers = eligibleWorkers;
             this.workerAvailByWorkerAndDay = workerAvailByWorkerAndDay;
+            this.dateSlotsByWorkerAndDate = dateSlotsByWorkerAndDate;
             this.timeOffsByWorker = timeOffsByWorker;
             this.bookingsByWorker = bookingsByWorker;
             this.holdsByWorkerAndDate = holdsByWorkerAndDate;
@@ -507,7 +775,7 @@ public class WorkerAvailabilityService {
         if (eligibleWorkers.isEmpty()) {
             return new AvailabilityContext(
                     targetService, overridesByDate, businessHoursByDay, Collections.emptyList(),
-                    Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(),
+                    Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(),
                     nowIst, effectiveServiceDurationMins, stepMinutes, bufferDurationMins, maxCapacity, minNoticeMins);
         }
 
@@ -528,6 +796,23 @@ public class WorkerAvailabilityService {
                         workerAvailByWorkerAndDay
                                 .computeIfAbsent(wa.getWorker().getWorkerId(), k -> new HashMap<>())
                                 .put(wa.getDayOfWeek(), wa);
+                    }
+                }
+            }
+        }
+
+        // 4b. Batch worker per-date slot selections across [startDate, endDate] (1 query)
+        Map<UUID, Map<LocalDate, List<WorkerDateAvailabilitySlot>>> dateSlotsByWorkerAndDate = new HashMap<>();
+        if (dateSlotRepository != null && !eligibleWorkerIds.isEmpty()) {
+            List<WorkerDateAvailabilitySlot> allDateSlots =
+                    dateSlotRepository.findForWorkersInDateRange(eligibleWorkerIds, startDate, endDate);
+            if (allDateSlots != null) {
+                for (WorkerDateAvailabilitySlot wds : allDateSlots) {
+                    if (wds != null && wds.getWorker() != null && wds.getWorker().getWorkerId() != null && wds.getSlotDate() != null) {
+                        dateSlotsByWorkerAndDate
+                                .computeIfAbsent(wds.getWorker().getWorkerId(), k -> new HashMap<>())
+                                .computeIfAbsent(wds.getSlotDate(), k -> new ArrayList<>())
+                                .add(wds);
                     }
                 }
             }
@@ -582,7 +867,7 @@ public class WorkerAvailabilityService {
 
         return new AvailabilityContext(
                 targetService, overridesByDate, businessHoursByDay, eligibleWorkers,
-                workerAvailByWorkerAndDay, timeOffsByWorker, bookingsByWorker, holdsByWorkerAndDate,
+                workerAvailByWorkerAndDay, dateSlotsByWorkerAndDate, timeOffsByWorker, bookingsByWorker, holdsByWorkerAndDate,
                 nowIst, effectiveServiceDurationMins, stepMinutes, bufferDurationMins, maxCapacity, minNoticeMins);
     }
 
@@ -610,8 +895,10 @@ public class WorkerAvailabilityService {
                 ? override.getCustomCloseTime()
                 : (businessHours != null ? businessHours.getCloseTime() : LocalTime.of(20, 0));
 
-        // Collect eligible workers scheduled & not on leave on this date
+        // Collect eligible workers scheduled & not on leave on this date (per-date slots take priority over weekly schedule)
         Map<UUID, WorkerAvailability> workerAvailMap = new HashMap<>();
+        Map<UUID, List<LocalTime[]>> workerDateWindowsMap = new HashMap<>();
+        UUID ctxServiceId = ctx.targetService != null ? ctx.targetService.getServiceId() : null;
         for (Worker w : ctx.eligibleWorkers) {
             UUID workerId = w.getWorkerId();
             if (workerId == null) continue;
@@ -625,6 +912,24 @@ public class WorkerAvailabilityService {
                 }
             }
             if (onLeave) continue;
+
+            Map<LocalDate, List<WorkerDateAvailabilitySlot>> workerDates = ctx.dateSlotsByWorkerAndDate.get(workerId);
+            List<WorkerDateAvailabilitySlot> explicitDateRows = workerDates != null ? workerDates.get(date) : null;
+            if (explicitDateRows != null && !explicitDateRows.isEmpty()) {
+                List<LocalTime[]> matchingRanges = new ArrayList<>();
+                for (WorkerDateAvailabilitySlot r : explicitDateRows) {
+                    if (!Boolean.TRUE.equals(r.getIsAvailable())) continue;
+                    if (r.getServiceId() != null && ctxServiceId != null && !r.getServiceId().equals(ctxServiceId)) continue;
+                    if (r.getStartTime() != null && r.getEndTime() != null && r.getEndTime().isAfter(r.getStartTime())) {
+                        matchingRanges.add(new LocalTime[]{r.getStartTime(), r.getEndTime()});
+                    }
+                }
+                if (!matchingRanges.isEmpty()) {
+                    workerDateWindowsMap.put(workerId, mergeTimeRanges(matchingRanges));
+                }
+                // Explicit rows for this date (even if cleared) override weekly fallback
+                continue;
+            }
 
             Map<Integer, WorkerAvailability> byDay = ctx.workerAvailByWorkerAndDay.get(workerId);
             WorkerAvailability wa = (byDay != null) ? byDay.get(dayOfWeek) : null;
@@ -644,26 +949,31 @@ public class WorkerAvailabilityService {
             }
         }
 
-        if (workerAvailMap.isEmpty()) {
+        if (workerAvailMap.isEmpty() && workerDateWindowsMap.isEmpty()) {
             return Collections.emptyList();
         }
 
+        if (date.isBefore(ctx.nowIst.toLocalDate())) {
+            return Collections.emptyList();
+        }
         boolean isToday = date.equals(ctx.nowIst.toLocalDate());
         LocalTime minimumBookingTime = ctx.nowIst.toLocalTime().plusMinutes(ctx.minNoticeMins);
         Instant nowInstant = ctx.nowIst.toInstant();
         Duration holdBuf = Duration.ofMinutes(Math.max(0, ctx.bufferDurationMins));
 
         List<AvailableSlotDto> slots = new ArrayList<>();
-        LocalTime current = minStart;
+        int startMinuteOfDay = minStart.getHour() * 60 + minStart.getMinute();
+        int maxEndMinuteOfDay = maxEnd.getHour() * 60 + maxEnd.getMinute();
+        int step = Math.max(1, ctx.stepMinutes);
+        int dur = Math.max(1, ctx.effectiveServiceDurationMins);
 
-        while (!current.plusMinutes(ctx.effectiveServiceDurationMins).isAfter(maxEnd)) {
-            LocalTime slotStart = current;
-            LocalTime slotEnd = current.plusMinutes(ctx.effectiveServiceDurationMins);
-            LocalTime nextStep = current.plusMinutes(ctx.stepMinutes);
-            if (!nextStep.isAfter(current)) {
+        for (int minuteOfDay = startMinuteOfDay; minuteOfDay + dur <= maxEndMinuteOfDay && minuteOfDay + dur <= 24 * 60; minuteOfDay += step) {
+            LocalTime slotStart = LocalTime.of(minuteOfDay / 60, minuteOfDay % 60);
+            int endMinOfDay = minuteOfDay + dur;
+            if (endMinOfDay >= 24 * 60) {
                 break;
             }
-            current = nextStep;
+            LocalTime slotEnd = LocalTime.of(endMinOfDay / 60, endMinOfDay % 60);
 
             boolean isBusinessBreak = false;
             if (businessHours != null && businessHours.getBreakStartTime() != null && businessHours.getBreakEndTime() != null) {
@@ -685,15 +995,25 @@ public class WorkerAvailabilityService {
 
             int availableCount = 0;
             if (!isBusinessBreak && !isBlockedWindow) {
-                for (Map.Entry<UUID, WorkerAvailability> entry : workerAvailMap.entrySet()) {
-                    UUID workerId = entry.getKey();
-                    WorkerAvailability wa = entry.getValue();
-                    if (slotStart.isBefore(wa.getStartTime()) || slotEnd.isAfter(wa.getEndTime())) {
-                        continue;
-                    }
-                    if (wa.getBreakStartTime() != null && wa.getBreakEndTime() != null) {
-                        if (slotStart.isBefore(wa.getBreakEndTime()) && slotEnd.isAfter(wa.getBreakStartTime())) {
+                Set<UUID> scheduledWorkerIds = new LinkedHashSet<>();
+                scheduledWorkerIds.addAll(workerDateWindowsMap.keySet());
+                scheduledWorkerIds.addAll(workerAvailMap.keySet());
+
+                for (UUID workerId : scheduledWorkerIds) {
+                    List<LocalTime[]> dateWindows = workerDateWindowsMap.get(workerId);
+                    if (dateWindows != null) {
+                        if (!isCoveredByWindows(dateWindows, slotStart, slotEnd)) {
                             continue;
+                        }
+                    } else {
+                        WorkerAvailability wa = workerAvailMap.get(workerId);
+                        if (wa == null || slotStart.isBefore(wa.getStartTime()) || slotEnd.isAfter(wa.getEndTime())) {
+                            continue;
+                        }
+                        if (wa.getBreakStartTime() != null && wa.getBreakEndTime() != null) {
+                            if (slotStart.isBefore(wa.getBreakEndTime()) && slotEnd.isAfter(wa.getBreakStartTime())) {
+                                continue;
+                            }
                         }
                     }
 
@@ -777,20 +1097,17 @@ public class WorkerAvailabilityService {
         LocalDate today = LocalDate.now(IST_ZONE);
         ServiceEntity preloadedService = null;
         BookingSettings preloadedSettings = null;
-        int maxDays;
-        if (daysAhead > 0 && daysAhead <= 30) {
-            maxDays = daysAhead;
-        } else {
-            preloadedSettings = getEffectiveSettings(serviceId);
-            preloadedService = (serviceId != null && serviceRepository != null)
-                    ? serviceRepository.findById(serviceId).orElse(null)
-                    : null;
-            int defaultAdvanceDays = (preloadedService != null && preloadedService.getAdvanceBookingDays() != null
-                    && preloadedService.getAdvanceBookingDays() > 0)
-                    ? preloadedService.getAdvanceBookingDays()
-                    : (preloadedSettings.getAdvanceBookingDays() != null ? preloadedSettings.getAdvanceBookingDays() : 14);
-            maxDays = defaultAdvanceDays;
-        }
+        preloadedSettings = getEffectiveSettings(serviceId);
+        preloadedService = (serviceId != null && serviceRepository != null)
+                ? serviceRepository.findById(serviceId).orElse(null)
+                : null;
+        int defaultAdvanceDays = (preloadedService != null && preloadedService.getAdvanceBookingDays() != null
+                && preloadedService.getAdvanceBookingDays() > 0)
+                ? preloadedService.getAdvanceBookingDays()
+                : (preloadedSettings.getAdvanceBookingDays() != null ? preloadedSettings.getAdvanceBookingDays() : 14);
+        int maxDays = (daysAhead > 0 && daysAhead <= 30)
+                ? Math.min(daysAhead, Math.max(1, defaultAdvanceDays))
+                : defaultAdvanceDays;
 
         String pinKey = (pincode != null && !pincode.isBlank())
                 ? (PincodeUtils.normalize(pincode) != null ? PincodeUtils.normalize(pincode) : "INVALID")
@@ -859,6 +1176,11 @@ public class WorkerAvailabilityService {
         if (pincode != null && !pincode.isBlank() && PincodeUtils.normalize(pincode) == null) {
             return Collections.emptyList();
         }
+        LocalDate todayIst = LocalDate.now(IST_ZONE);
+        if (date == null || date.isBefore(todayIst)) {
+            return Collections.emptyList();
+        }
+        boolean isToday = date.equals(todayIst);
         int durKey = (requestedDurationMinutes != null && requestedDurationMinutes >= 1) ? requestedDurationMinutes : 0;
         String pinKey = (pincode != null && !pincode.isBlank()) ? PincodeUtils.normalize(pincode) : "GLOBAL";
         String cacheKey = String.format("calendar:slots:%s:%s:%s:%s:%d",
@@ -868,9 +1190,11 @@ public class WorkerAvailabilityService {
                 date,
                 durKey);
 
-        List<AvailableSlotDto> cached = readCalendarCache(cacheKey, new TypeReference<List<AvailableSlotDto>>() {});
-        if (cached != null) {
-            return cached;
+        if (!isToday) {
+            List<AvailableSlotDto> cached = readCalendarCache(cacheKey, new TypeReference<List<AvailableSlotDto>>() {});
+            if (cached != null) {
+                return cached;
+            }
         }
 
         long startMs = System.currentTimeMillis();
@@ -878,7 +1202,9 @@ public class WorkerAvailabilityService {
                 date, date, serviceId, subServiceId, pincode, requestedDurationMinutes, null, null);
         List<AvailableSlotDto> slots = computeSlotsForDate(date, ctx);
 
-        writeCalendarCache(cacheKey, slots, CALENDAR_SLOTS_CACHE_TTL_SECONDS);
+        if (!isToday) {
+            writeCalendarCache(cacheKey, slots, CALENDAR_SLOTS_CACHE_TTL_SECONDS);
+        }
         logger.debug("[CALENDAR_SLOTS_COMPUTED] date={}, serviceId={}, workers={}, slots={}, elapsedMs={}",
                 date, serviceId, ctx.eligibleWorkers.size(), slots.size(), System.currentTimeMillis() - startMs);
         return slots;
@@ -916,24 +1242,48 @@ public class WorkerAvailabilityService {
                     "Partner has blocked time off on " + date + "."));
         }
 
-        // 2. Weekly schedule
-        int dayOfWeek = date.getDayOfWeek().getValue();
-        Optional<WorkerAvailability> waOpt = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(workerId, dayOfWeek);
-        if (waOpt.isPresent()) {
-            WorkerAvailability wa = waOpt.get();
-            if (!Boolean.TRUE.equals(wa.getIsAvailable())) {
+        // 2. Per-date explicit slot availability (takes priority over weekly schedule when present)
+        List<WorkerDateAvailabilitySlot> dateRows = (dateSlotRepository != null)
+                ? dateSlotRepository.findByWorker_WorkerIdAndSlotDateOrderByStartTimeAsc(workerId, date)
+                : Collections.emptyList();
+        if (dateRows != null && !dateRows.isEmpty()) {
+            List<LocalTime[]> activeRanges = dateRows.stream()
+                    .filter(r -> Boolean.TRUE.equals(r.getIsAvailable())
+                            && r.getStartTime() != null && r.getEndTime() != null && r.getEndTime().isAfter(r.getStartTime()))
+                    .map(r -> new LocalTime[]{r.getStartTime(), r.getEndTime()})
+                    .toList();
+            List<LocalTime[]> merged = mergeTimeRanges(activeRanges);
+            if (merged.isEmpty()) {
+                return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                        "Partner has cleared availability on " + date + "."));
+            }
+            if (!isCoveredByWindows(merged, startTime, endTime)) {
+                return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                        "Requested time falls outside partner's saved availability slots on " + date + "."));
+            }
+        } else {
+            // 2b. Weekly schedule fallback
+            int dayOfWeek = date.getDayOfWeek().getValue();
+            Optional<WorkerAvailability> waOpt = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(workerId, dayOfWeek);
+            if (waOpt.isPresent()) {
+                WorkerAvailability wa = waOpt.get();
+                if (!Boolean.TRUE.equals(wa.getIsAvailable())) {
+                    return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                            "Partner is not marked available on " + DAY_NAMES[dayOfWeek] + "."));
+                }
+                if (startTime.isBefore(wa.getStartTime()) || endTime.isAfter(wa.getEndTime())) {
+                    return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                            "Requested time exceeds partner's working hours (" + wa.getStartTime() + " - " + wa.getEndTime() + ")."));
+                }
+                if (wa.getBreakStartTime() != null && wa.getBreakEndTime() != null) {
+                    if (startTime.isBefore(wa.getBreakEndTime()) && endTime.isAfter(wa.getBreakStartTime())) {
+                        return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                                "Requested time overlaps partner's scheduled break (" + wa.getBreakStartTime() + " - " + wa.getBreakEndTime() + ")."));
+                    }
+                }
+            } else if (dayOfWeek > 6) {
                 return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
                         "Partner is not marked available on " + DAY_NAMES[dayOfWeek] + "."));
-            }
-            if (startTime.isBefore(wa.getStartTime()) || endTime.isAfter(wa.getEndTime())) {
-                return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
-                        "Requested time exceeds partner's working hours (" + wa.getStartTime() + " - " + wa.getEndTime() + ")."));
-            }
-            if (wa.getBreakStartTime() != null && wa.getBreakEndTime() != null) {
-                if (startTime.isBefore(wa.getBreakEndTime()) && endTime.isAfter(wa.getBreakStartTime())) {
-                    return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
-                            "Requested time overlaps partner's scheduled break (" + wa.getBreakStartTime() + " - " + wa.getBreakEndTime() + ")."));
-                }
             }
         }
 
@@ -1170,10 +1520,14 @@ public class WorkerAvailabilityService {
                         ? targetService.getGenderPreference()
                         : com.homeease.backend.model.enums.GenderPreference.ANY;
 
+        final Instant eligibilityNow = Instant.now();
         final UUID filterServiceId = effectiveServiceId;
         final boolean restrictedService = ServiceQualificationPolicy.requiresExplicitApproval(targetService, false);
         List<Worker> raw = matched.values().stream()
                 .filter(w -> {
+                    if (w.getBlockedUntil() != null && w.getBlockedUntil().isAfter(eligibilityNow)) {
+                        return false;
+                    }
                     if (filterServiceId != null && eligibilityRepository != null) {
                         com.homeease.backend.model.enums.WorkerEligibilityApprovalStatus status =
                                 eligibilityStatusByWorker.get(w.getWorkerId());
@@ -1217,6 +1571,15 @@ public class WorkerAvailabilityService {
             return LocalTime.parse(str.trim());
         } catch (Exception e) {
             return defaultTime;
+        }
+    }
+
+    private LocalTime parseTimeStrict(String str, LocalTime defaultTime, String fieldName) {
+        if (str == null || str.isBlank()) return defaultTime;
+        try {
+            return LocalTime.parse(str.trim());
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Invalid " + fieldName + " format (expected HH:mm): " + str);
         }
     }
 }

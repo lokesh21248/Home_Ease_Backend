@@ -120,6 +120,84 @@ public class WorkerAvailabilityController {
     }
 
     /**
+     * GET /api/v1/workers/availability/dates?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD
+     * Fetch worker's saved per-date slot selections (Morning / Afternoon / Evening windows).
+     */
+    @GetMapping("/availability/dates")
+    public ResponseEntity<ApiResponse<List<DateAvailabilityResponse>>> getDateAvailability(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestParam(value = "startDate", required = false)
+            @org.springframework.format.annotation.DateTimeFormat(iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate startDate,
+            @RequestParam(value = "endDate", required = false)
+            @org.springframework.format.annotation.DateTimeFormat(iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate endDate) {
+        Optional<UUID> workerIdOpt = findExistingWorkerId(headerUserId, queryUserId);
+        LocalDate effectiveStart = startDate != null ? startDate : LocalDate.now(WorkerAvailabilityService.IST_ZONE);
+        LocalDate effectiveEnd = endDate != null ? endDate : effectiveStart.plusDays(13);
+        List<DateAvailabilityResponse> dates = workerIdOpt
+                .map(wid -> availabilityService.getWorkerDateAvailability(wid, effectiveStart, effectiveEnd))
+                .orElseGet(List::of);
+        return ResponseEntity.ok(ApiResponse.<List<DateAvailabilityResponse>>builder()
+                .status("SUCCESS")
+                .data(dates)
+                .build());
+    }
+
+    /**
+     * PUT /api/v1/workers/availability/dates/{date}
+     * Persist exact per-date Morning / Afternoon / Evening slot windows for the authenticated worker.
+     */
+    @PutMapping("/availability/dates/{date}")
+    public ResponseEntity<ApiResponse<DateAvailabilityResponse>> saveDateAvailabilityByPath(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @PathVariable("date")
+            @org.springframework.format.annotation.DateTimeFormat(iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate date,
+            @RequestBody SaveDateAvailabilityRequest request) {
+        UUID workerId = resolveOrEnsureWorkerId(headerUserId, queryUserId);
+        DateAvailabilityResponse saved = availabilityService.saveWorkerDateAvailability(
+                workerId,
+                date,
+                request != null ? request.getServiceId() : null,
+                request != null ? request.getTimezone() : null,
+                request != null ? request.getSlots() : List.of());
+        return ResponseEntity.ok(ApiResponse.<DateAvailabilityResponse>builder()
+                .status("SUCCESS")
+                .message("Date availability saved successfully.")
+                .data(saved)
+                .build());
+    }
+
+    /**
+     * POST /api/v1/workers/availability/dates
+     * Persist exact per-date Morning / Afternoon / Evening slot windows (body supplies date).
+     */
+    @PostMapping("/availability/dates")
+    public ResponseEntity<ApiResponse<DateAvailabilityResponse>> saveDateAvailability(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestBody SaveDateAvailabilityRequest request) {
+        UUID workerId = resolveOrEnsureWorkerId(headerUserId, queryUserId);
+        if (request == null || request.getDate() == null) {
+            throw new IllegalArgumentException("date is required when saving per-date availability.");
+        }
+        DateAvailabilityResponse saved = availabilityService.saveWorkerDateAvailability(
+                workerId,
+                request.getDate(),
+                request.getServiceId(),
+                request.getTimezone(),
+                request.getSlots());
+        return ResponseEntity.ok(ApiResponse.<DateAvailabilityResponse>builder()
+                .status("SUCCESS")
+                .message("Date availability saved successfully.")
+                .data(saved)
+                .build());
+    }
+
+    /**
      * GET /api/v1/workers/time-off
      * Get blocked dates / time off.
      */
@@ -188,7 +266,7 @@ public class WorkerAvailabilityController {
         WorkerTodayScheduleResponse schedule = workerIdOpt
                 .map(availabilityService::getTodaySchedule)
                 .orElseGet(() -> WorkerTodayScheduleResponse.builder()
-                        .date(LocalDate.now().toString())
+                        .date(LocalDate.now(WorkerAvailabilityService.IST_ZONE).toString())
                         .totalJobsToday(0)
                         .completedCount(0)
                         .schedule(List.of())
