@@ -7,7 +7,9 @@ import com.homeease.backend.security.UserPrincipal;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+import com.homeease.backend.service.ServiceAreaService;
 import com.homeease.backend.service.SlotHoldService;
+import com.homeease.backend.service.WorkerAvailabilityService;
 import jakarta.validation.Valid;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
@@ -30,10 +32,16 @@ public class SlotHoldController {
     }
 
     private GuestBookingLimiter guestLimiter;
+    private ServiceAreaService serviceAreaService;
 
     @Autowired(required = false)
     public void setGuestBookingLimiter(GuestBookingLimiter guestLimiter) {
         this.guestLimiter = guestLimiter;
+    }
+
+    @Autowired(required = false)
+    public void setServiceAreaService(ServiceAreaService serviceAreaService) {
+        this.serviceAreaService = serviceAreaService;
     }
 
     /**
@@ -47,7 +55,10 @@ public class SlotHoldController {
             @RequestParam(value = "date", required = false)
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
             @RequestParam(value = "durationMinutes", required = false) Integer durationMinutes) {
-        LocalDate queryDate = (date != null) ? date : LocalDate.now();
+        if (pincode != null && !pincode.isBlank() && serviceAreaService != null) {
+            serviceAreaService.assertServiceable(pincode);
+        }
+        LocalDate queryDate = (date != null) ? date : LocalDate.now(WorkerAvailabilityService.IST_ZONE);
         List<SlotWindow> slots = slotHoldService.getSlots(serviceId, pincode, queryDate, durationMinutes);
         return ResponseEntity.ok(slots);
     }

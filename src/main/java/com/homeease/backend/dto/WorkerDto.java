@@ -587,4 +587,40 @@ public class WorkerDto {
         private Boolean eligible;
         private List<String> rejectionReasons;
     }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class TimeWindowDto {
+        private String startTime; // "HH:mm"
+        private String endTime;   // "HH:mm"
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class SaveDateAvailabilityRequest {
+        private LocalDate date;
+        private UUID serviceId;
+        private String timezone;
+        private List<TimeWindowDto> slots;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class DateAvailabilityResponse {
+        private String date; // "YYYY-MM-DD"
+        private UUID serviceId;
+        private String timezone;
+        private Boolean isExplicitlyCleared;
+        private List<TimeWindowDto> slots;
+    }
 }

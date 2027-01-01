@@ -77,7 +77,11 @@ public class AdminService {
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         worker.setIsVerified(true);
         worker.setKycStatus("VERIFIED");
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
+        }
+        return saved;
     }
 
     @Transactional
@@ -86,7 +90,11 @@ public class AdminService {
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         worker.setIsVerified(false);
         worker.setKycStatus("REJECTED");
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
+        }
+        return saved;
     }
 
     @Transactional
@@ -95,7 +103,11 @@ public class AdminService {
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         worker.setBlockedUntil(Instant.now().plus(blockHours != null ? blockHours : 24, ChronoUnit.HOURS));
         worker.setIsOnline(false);
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
+        }
+        return saved;
     }
 
     @Transactional
@@ -103,7 +115,11 @@ public class AdminService {
         Worker worker = workerRepository.findById(workerId)
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         worker.setBlockedUntil(null);
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
+        }
+        return saved;
     }
 
     @Transactional

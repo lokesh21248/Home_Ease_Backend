@@ -114,12 +114,18 @@ public class SlotHoldService {
                 ? request.getDurationMinutes()
                 : defaultDuration;
         LocalTime endTime = startTime.plusMinutes(durMins);
+        if (!endTime.isAfter(startTime)) {
+            throw new IllegalArgumentException("Selected slot and duration must fit within the same calendar day.");
+        }
 
         int minNoticeMins = (service != null && service.getMinNoticeMinutes() != null && service.getMinNoticeMinutes() >= 0)
                 ? service.getMinNoticeMinutes() : 30;
         int advanceDays = (service != null && service.getAdvanceBookingDays() != null && service.getAdvanceBookingDays() >= 0)
                 ? service.getAdvanceBookingDays() : 14;
         ZonedDateTime nowIst = ZonedDateTime.now(IST_ZONE);
+        if (request.getDate().isBefore(nowIst.toLocalDate())) {
+            throw new IllegalArgumentException("Selected date cannot be in the past.");
+        }
         ZonedDateTime slotStartIst = request.getDate().atTime(startTime).atZone(IST_ZONE);
         if (minNoticeMins > 0 && slotStartIst.isBefore(nowIst.plusMinutes(Math.max(0, minNoticeMins - 1)))) {
             throw new IllegalArgumentException("Selected slot must be at least " + minNoticeMins + " minutes in the future.");
@@ -401,11 +407,24 @@ public class SlotHoldService {
     }
 
     private void invalidateCaches(UUID serviceId, LocalDate date) {
-        if (serviceId != null && date != null) {
-            invalidateSlotCachePrefix(String.format("cache:slots:%s:*:%s*", serviceId, date));
-        }
-        if (workerAvailabilityService != null) {
-            workerAvailabilityService.invalidateCalendarCache();
+        Runnable run = () -> {
+            if (serviceId != null && date != null) {
+                invalidateSlotCachePrefix(String.format("cache:slots:%s:*:%s*", serviceId, date));
+            }
+            if (workerAvailabilityService != null) {
+                workerAvailabilityService.invalidateCalendarCache();
+            }
+        };
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            run.run();
+                        }
+                    });
+        } else {
+            run.run();
         }
     }
 

@@ -265,10 +265,18 @@ public class ScheduledBookingService {
 
             Instant nowTs = Instant.now();
 
-            // 6b. Validate temporary slot hold (holdId + lockToken + ownership + expiry + service/date/time match)
+            // 6b. Validate temporary slot hold (holdId + lockToken + ownership + expiry + service/date/time/duration match)
             BookingSlot heldSlot = validateAndLoadHold(
                     request.getHoldId(), request.getLockToken(), userId,
                     service.getServiceId(), scheduledDate, slotStartTime, nowTs);
+            if (heldSlot != null && heldSlot.getStartTimestamp() != null && heldSlot.getEndTimestamp() != null) {
+                long heldMins = ChronoUnit.MINUTES.between(heldSlot.getStartTimestamp(), heldSlot.getEndTimestamp());
+                if (totalEstimatedMins > heldMins) {
+                    // Caller expanded duration beyond held window; re-check full window cleanly below.
+                    logger.info("Scheduled booking duration {}m exceeds held slot window {}m; revalidating full window",
+                            totalEstimatedMins, heldMins);
+                }
+            }
             UUID excludeHoldId = heldSlot != null ? heldSlot.getSlotId() : null;
 
             // 7. Assign held worker only if still eligible, matching customer PIN code, and free;
@@ -448,7 +456,11 @@ public class ScheduledBookingService {
 
             return mapToResponse(booking);
         } catch (RuntimeException ex) {
-            if (request.getHoldId() != null) {
+            boolean isRecoverableValidationError =
+                    ex instanceof IllegalArgumentException
+                    || (ex instanceof ResponseStatusException rse
+                            && rse.getStatusCode() == HttpStatus.BAD_REQUEST);
+            if (request.getHoldId() != null && !isRecoverableValidationError) {
                 releaseHoldIfOwnedInNewTx(request.getHoldId(), request.getLockToken(), userId);
             }
             throw ex;
@@ -737,10 +749,14 @@ public class ScheduledBookingService {
     }
 
     private LocalTime parseSlotStartTime(String timeSlot) {
-        if (timeSlot == null || timeSlot.isBlank()) return LocalTime.of(9, 0);
+        if (timeSlot == null || timeSlot.isBlank()) {
+            throw new IllegalArgumentException("A valid scheduled time slot is required.");
+        }
 
-        // Matches e.g. "09:00 AM" or "9:00 AM" or "09:00"
-        String startPart = timeSlot.contains("-") ? timeSlot.split("-")[0].trim() : timeSlot.trim();
+        // Matches e.g. "09:00 AM - 10:00 AM", "09:00 AM – 10:00 AM", "9:00 AM" or "09:00"
+        String startPart = timeSlot.contains("–")
+                ? timeSlot.split("–")[0].trim()
+                : (timeSlot.contains("-") ? timeSlot.split("-")[0].trim() : timeSlot.trim());
         Matcher matcher = Pattern.compile("(\\d{1,2}):(\\d{2})\\s*(AM|PM)?", Pattern.CASE_INSENSITIVE).matcher(startPart);
         if (matcher.find()) {
             int hrs = Integer.parseInt(matcher.group(1));
@@ -750,9 +766,11 @@ public class ScheduledBookingService {
                 if ("PM".equalsIgnoreCase(mod) && hrs < 12) hrs += 12;
                 if ("AM".equalsIgnoreCase(mod) && hrs == 12) hrs = 0;
             }
-            return LocalTime.of(hrs, mins);
+            if (hrs >= 0 && hrs <= 23 && mins >= 0 && mins <= 59) {
+                return LocalTime.of(hrs, mins);
+            }
         }
-        return LocalTime.of(9, 0);
+        throw new IllegalArgumentException("Invalid time slot format: " + timeSlot);
     }
 
     public BookingResponse mapToResponse(Booking b) {
