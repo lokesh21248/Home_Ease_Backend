@@ -179,13 +179,6 @@ class DynamicDurationPricingAndExtensionTest {
         return worker;
     }
 
-    // The application defaults to closed on Sunday. Duration/extension tests
-    // need a normally open business day regardless of when CI is executed.
-    private static LocalDate nextOpenTestDay() {
-        LocalDate date = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(2);
-        return date.getDayOfWeek() == java.time.DayOfWeek.SUNDAY ? date.plusDays(1) : date;
-    }
-
     private JsonNode json(org.springframework.test.web.servlet.ResultActions result) throws Exception {
         String body = result.andReturn().getResponse().getContentAsString();
         return body.isBlank() ? objectMapper.nullNode() : objectMapper.readTree(body);
@@ -256,7 +249,7 @@ class DynamicDurationPricingAndExtensionTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"minutes\":0,\"price\":20}"))
                 .andExpect(status().isBadRequest());
-        LocalDate day = nextOpenTestDay();
+        LocalDate day = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(2);
         mockMvc.perform(as(customer, post("/api/v1/bookings/validate"))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
@@ -379,7 +372,7 @@ class DynamicDurationPricingAndExtensionTest {
         int pricingVersionBeforeUpdate = detail.get("pricingVersion").asInt();
 
         // 6. Validate booking at 14:00 for 90 mins (succeeds)
-        LocalDate tomorrow = nextOpenTestDay();
+        LocalDate tomorrow = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(2);
         mockMvc.perform(as(customer, post("/api/v1/bookings/validate"))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""

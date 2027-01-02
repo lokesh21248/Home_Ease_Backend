@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** Uses the existing private TLS Redis CI job; never sends a real WhatsApp message. */
-class WhatsAppLoginRedisLiveTest {
+class WhatsAppOtpRedisLiveTest {
     private static final String URL = System.getenv("REDIS_URL");
     private static final String DIGEST = "a".repeat(64);
     private static final String WRONG = "b".repeat(64);
@@ -30,16 +30,16 @@ class WhatsAppLoginRedisLiveTest {
                     assertThat(ctx).hasNotFailed();
                     StringRedisTemplate t = ctx.getBean(StringRedisTemplate.class);
                     String prefix = "test:whatsapp:{" + UUID.randomUUID() + "}:";
-                    var f = new Fixture(t, List.of(prefix + "cooldown", prefix + "challenge", prefix + "hour"));
+                    var f = new Fixture(t, List.of(prefix + "cooldown", prefix + "challenge"));
                     try { test.accept(f); } finally { t.delete(f.keys); }
                 });
     }
 
     record Fixture(StringRedisTemplate redis, List<String> keys) {
-        long reserve(String id) { return redis.execute(WhatsAppLoginService.RESERVE, keys, id, "60"); }
-        long commit(String id) { return redis.execute(WhatsAppLoginService.COMMIT, keys.subList(0, 2), id, DIGEST, "300"); }
-        long verify(String id, String digest) {
-            return redis.execute(WhatsAppLoginService.VERIFY, List.of(keys.get(1)), id, digest, "5");
+        long reserve(String id) { return redis.execute(AdminWhatsAppOtpService.RESERVE, keys, id, "60"); }
+        long commit(String id) { return redis.execute(AdminWhatsAppOtpService.COMMIT, keys, id, "owner", DIGEST, "300"); }
+        long verify(String id, String owner, String digest) {
+            return redis.execute(AdminWhatsAppOtpService.VERIFY, List.of(keys.get(1)), id, owner, digest, "5");
         }
     }
 
@@ -48,9 +48,9 @@ class WhatsAppLoginRedisLiveTest {
             assertThat(f.reserve("id")).isEqualTo(1);
             assertThat(f.commit("id")).isEqualTo(1);
             assertThat(f.redis.getExpire(f.keys.get(1))).isBetween(1L, 300L);
-            assertThat(f.verify("other-id", DIGEST)).isZero();
-            var a = CompletableFuture.supplyAsync(() -> f.verify("id", DIGEST));
-            var b = CompletableFuture.supplyAsync(() -> f.verify("id", DIGEST));
+            assertThat(f.verify("id", "other-admin", DIGEST)).isZero();
+            var a = CompletableFuture.supplyAsync(() -> f.verify("id", "owner", DIGEST));
+            var b = CompletableFuture.supplyAsync(() -> f.verify("id", "owner", DIGEST));
             assertThat(List.of(a.join(), b.join())).containsExactlyInAnyOrder(0L, 1L);
         });
     }
@@ -59,9 +59,9 @@ class WhatsAppLoginRedisLiveTest {
         withKeys(f -> {
             assertThat(f.reserve("id")).isEqualTo(1);
             assertThat(f.commit("id")).isEqualTo(1);
-            for (int i = 0; i < 4; i++) assertThat(f.verify("id", WRONG)).isEqualTo(-1);
-            assertThat(f.verify("id", WRONG)).isEqualTo(-2);
-            assertThat(f.verify("id", DIGEST)).isZero();
+            for (int i = 0; i < 4; i++) assertThat(f.verify("id", "owner", WRONG)).isEqualTo(-1);
+            assertThat(f.verify("id", "owner", WRONG)).isEqualTo(-2);
+            assertThat(f.verify("id", "owner", DIGEST)).isZero();
         });
     }
 
@@ -72,10 +72,10 @@ class WhatsAppLoginRedisLiveTest {
             assertThat(f.reserve("replacement")).isZero();
             f.redis.delete(f.keys.get(0)); // simulate cooldown having elapsed
             assertThat(f.reserve("replacement")).isEqualTo(1);
-            assertThat(f.verify("first", DIGEST)).isZero();
+            assertThat(f.verify("first", "owner", DIGEST)).isZero();
             assertThat(f.commit("first")).isZero(); // stale provider response cannot overwrite new challenge
             assertThat(f.commit("replacement")).isEqualTo(1);
-            assertThat(f.verify("replacement", DIGEST)).isEqualTo(1);
+            assertThat(f.verify("replacement", "owner", DIGEST)).isEqualTo(1);
         });
     }
 
@@ -85,17 +85,7 @@ class WhatsAppLoginRedisLiveTest {
             assertThat(f.commit("id")).isEqualTo(1);
             f.redis.expire(f.keys.get(1), Duration.ofMillis(1));
             awaitExpiry(f);
-            assertThat(f.verify("id", DIGEST)).isZero();
-        });
-    }
-
-    @Test void sixthSendWithinHourIsRejected() {
-        withKeys(f -> {
-            for (int i = 0; i < 5; i++) {
-                assertThat(f.reserve("id-" + i)).isEqualTo(1);
-                f.redis.delete(f.keys.get(0));
-            }
-            assertThat(f.reserve("sixth")).isZero();
+            assertThat(f.verify("id", "owner", DIGEST)).isZero();
         });
     }
 
