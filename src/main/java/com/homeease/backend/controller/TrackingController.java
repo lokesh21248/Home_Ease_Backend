@@ -4,6 +4,7 @@ import com.homeease.backend.dto.BookingRouteResponse;
 import com.homeease.backend.dto.TrackingDto.*;
 import com.homeease.backend.dto.WorkerDto.LocationUpdateRequest;
 import com.homeease.backend.exception.RoutingException;
+import com.homeease.backend.exception.TrackingApiException;
 import com.homeease.backend.routing.BookingRouteService;
 import com.homeease.backend.routing.RouteRefreshReason;
 import com.homeease.backend.security.JwtService;
@@ -102,6 +103,10 @@ public class TrackingController {
         }
         VerifiedCaller caller = VerifiedCaller.current();
         var facts = snapshotService.requireAssignedWorker(bookingId, caller);
+        if (facts != null && facts.bookingType() == com.homeease.backend.model.enums.BookingType.SCHEDULED) {
+            throw new TrackingApiException(TrackingApiException.Code.INVALID_BOOKING_STATE,
+                    "Live tracking is disabled for scheduled bookings.");
+        }
         DeviceGpsState state;
         try {
             state = DeviceGpsState.valueOf(
@@ -264,7 +269,11 @@ public class TrackingController {
             @PathVariable("bookingId") UUID bookingId,
             @RequestParam(value = "reason", defaultValue = "STOPPED") String reason) {
         if (snapshotService != null) {
-            snapshotService.requireAssignedWorker(bookingId, VerifiedCaller.current());
+            var facts = snapshotService.requireAssignedWorker(bookingId, VerifiedCaller.current());
+            if (facts != null && facts.bookingType() == com.homeease.backend.model.enums.BookingType.SCHEDULED) {
+                throw new TrackingApiException(TrackingApiException.Code.INVALID_BOOKING_STATE,
+                        "Live tracking is disabled for scheduled bookings.");
+            }
         }
         TrackingSessionDto session = trackingService.stopTracking(bookingId, reason);
         return ResponseEntity.ok(session);
@@ -369,7 +378,10 @@ public class TrackingController {
     @GetMapping("/session/{bookingId}")
     public ResponseEntity<TrackingSessionDto> getSession(
             @PathVariable("bookingId") UUID bookingId) {
-        requireParticipant(bookingId);
+        var facts = requireParticipantFacts(bookingId);
+        if (facts != null && facts.bookingType() == com.homeease.backend.model.enums.BookingType.SCHEDULED) {
+            return ResponseEntity.notFound().build();
+        }
         TrackingSessionDto session = trackingService.getSession(bookingId);
         if (session == null) {
             return ResponseEntity.notFound().build();
@@ -379,11 +391,15 @@ public class TrackingController {
 
     /** The booking's customer, its assigned partner or an admin, on a signed token. Fails closed. */
     private void requireParticipant(UUID bookingId) {
+        requireParticipantFacts(bookingId);
+    }
+
+    private com.homeease.backend.tracking.TrackingBookingLoader.BookingFacts requireParticipantFacts(UUID bookingId) {
         VerifiedCaller caller = VerifiedCaller.current();
         if (snapshotService == null) {
             throw new SecurityException("Tracking access cannot be checked.");
         }
-        snapshotService.requireParticipant(bookingId, caller);
+        return snapshotService.requireParticipant(bookingId, caller);
     }
 
     private UUID resolveUserId(String authHeader, String headerUserId, UUID queryUserId) {

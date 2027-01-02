@@ -181,7 +181,7 @@ public class BookingCancellationService {
             redisTemplate.delete("tracking:device:" + bookingId);
         } catch (Exception ignored) {}
 
-        if (trackingService != null) {
+        if (trackingService != null && booking.getBookingType() != com.homeease.backend.model.enums.BookingType.SCHEDULED) {
             try {
                 trackingService.stopTracking(bookingId, "CANCELLED");
             } catch (Exception e) {
