@@ -86,12 +86,12 @@ class WorkerDateAvailabilityTest {
                 .thenReturn(Collections.emptyList());
         lenient().when(bookingRepository.findActiveBookingsForWorkerConflictCheck(eq(workerId), anyList()))
                 .thenReturn(Collections.emptyList());
-        lenient().when(bookingRepository.findActiveBookingsForWorkersInRange(anyCollection(), any(), any(), anyList()))
+        lenient().when(bookingRepository.findActiveBookingsForWorkersConflictCheck(anyCollection(), anyCollection()))
                 .thenReturn(Collections.emptyList());
         lenient().when(bookingRepository.countOverlappingBookings(eq(workerId), any(), any(), anyList())).thenReturn(0L);
         lenient().when(slotRepository.findActiveHoldsForWorkersOnDate(anyList(), any(), any()))
                 .thenReturn(Collections.emptyList());
-        lenient().when(slotRepository.findActiveHoldsForWorkersInDateRange(anyCollection(), any(), any(), any()))
+        lenient().when(slotRepository.findActiveHoldsForWorkersInDateRange(anyList(), any(), any(), any()))
                 .thenReturn(Collections.emptyList());
         lenient().when(slotRepository.findOverlappingActiveHoldsForWorker(any(), any(), any(), any()))
                 .thenReturn(Collections.emptyList());

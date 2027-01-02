@@ -86,6 +86,7 @@ class ScheduledWorkerLifecycleTest {
         lenient().when(userRepository.findById(worker1User.getUserId())).thenReturn(Optional.of(worker1User));
         lenient().when(userRepository.findById(worker2User.getUserId())).thenReturn(Optional.of(worker2User));
         lenient().when(bookingRepository.saveAndFlush(any(Booking.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(workerAvailabilityService.getEffectiveBufferDurationMinutes(any())).thenReturn(15);
     }
 
     @Test
