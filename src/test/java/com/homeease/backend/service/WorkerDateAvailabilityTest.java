@@ -214,8 +214,8 @@ class WorkerDateAvailabilityTest {
                         .isAvailable(true)
                         .startTime("09:00")
                         .endTime("18:00")
-                        .breakStartTime("00:00")
-                        .breakEndTime("00:00")
+                        .breakStartTime("13:00")
+                        .breakEndTime("14:00")
                         .slotDurationMins(60)
                         .build()
         ));
