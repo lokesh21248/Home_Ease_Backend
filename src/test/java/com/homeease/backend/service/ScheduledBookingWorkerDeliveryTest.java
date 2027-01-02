@@ -11,7 +11,7 @@ import com.homeease.backend.model.entity.Worker;
 import com.homeease.backend.model.enums.BookingStage;
 import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.model.enums.NotifyStatus;
-import com.homeease.backend.model.enums.PaymentMethod;
+import com.homeease.backend.model.enums.PaymentMode;
 import com.homeease.backend.repository.BookingRepository;
 import com.homeease.backend.repository.NotificationRepository;
 import com.homeease.backend.repository.ReassignmentTriggerLogRepository;
@@ -83,7 +83,7 @@ class ScheduledBookingWorkerDeliveryTest {
                 .workerPayoutSnapshot(new BigDecimal("400.00"))
                 .totalAmount(new BigDecimal("499.00"))
                 .servicePincode("500072")
-                .paymentMethod(PaymentMethod.COD)
+                .paymentMethod(PaymentMode.COD)
                 .recipientAddress("Kukatpally, Hyderabad")
                 .build();
     }
