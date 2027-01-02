@@ -321,35 +321,33 @@ public class BookingStateMachine {
                 "Worker " + booking.getWorker().getUser().getFullName() + " verified the PIN and started your service."
         );
 
-        // Update tracking assignment in Redis to IN_PROGRESS (INSTANT bookings only)
-        if (booking.getBookingType() != com.homeease.backend.model.enums.BookingType.SCHEDULED) {
-            try {
-                String assignmentKey = "tracking:assignment:" + bookingId;
-                String existingJson = redisTemplate.opsForValue().get(assignmentKey);
-                java.util.Map<String, Object> map = new java.util.HashMap<>();
-                if (existingJson != null && !existingJson.isBlank()) {
-                    map = objectMapper.readValue(existingJson, new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {});
-                }
-                map.put("bookingId", bookingId.toString());
-                map.put("status", "IN_PROGRESS");
-                map.put("trackingActive", false);
-                map.put("startedAt", Instant.now().toString());
-                redisTemplate.opsForValue().set(assignmentKey, objectMapper.writeValueAsString(map), java.time.Duration.ofHours(24));
-
-                java.util.Map<String, Object> event = new java.util.HashMap<>();
-                event.put("bookingId", bookingId.toString());
-                event.put("status", "IN_PROGRESS");
-                event.put("trackingActive", false);
-                event.put("message", "Worker verified PIN and started service.");
-                messagingTemplate.convertAndSend("/topic/track/" + bookingId, event);
-                messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, event);
-            } catch (Exception ignored) {}
-
-            if (trackingService != null) {
-                try {
-                    trackingService.stopTracking(bookingId, "IN_PROGRESS");
-                } catch (Exception ignored) {}
+        // Update tracking assignment in Redis to IN_PROGRESS
+        try {
+            String assignmentKey = "tracking:assignment:" + bookingId;
+            String existingJson = redisTemplate.opsForValue().get(assignmentKey);
+            java.util.Map<String, Object> map = new java.util.HashMap<>();
+            if (existingJson != null && !existingJson.isBlank()) {
+                map = objectMapper.readValue(existingJson, new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {});
             }
+            map.put("bookingId", bookingId.toString());
+            map.put("status", "IN_PROGRESS");
+            map.put("trackingActive", false);
+            map.put("startedAt", Instant.now().toString());
+            redisTemplate.opsForValue().set(assignmentKey, objectMapper.writeValueAsString(map), java.time.Duration.ofHours(24));
+
+            java.util.Map<String, Object> event = new java.util.HashMap<>();
+            event.put("bookingId", bookingId.toString());
+            event.put("status", "IN_PROGRESS");
+            event.put("trackingActive", false);
+            event.put("message", "Worker verified PIN and started service.");
+            messagingTemplate.convertAndSend("/topic/track/" + bookingId, event);
+            messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, event);
+        } catch (Exception ignored) {}
+
+        if (trackingService != null) {
+            try {
+                trackingService.stopTracking(bookingId, "IN_PROGRESS");
+            } catch (Exception ignored) {}
         }
 
         return mapToBookingResponse(booking);
@@ -455,33 +453,31 @@ public class BookingStateMachine {
                 "Your service is completed. Total Amount: ₹" + booking.getTotalAmount() + ". Please rate your experience!"
         );
 
-        // Stop live tracking: evict coordinates from Redis and broadcast completion event (INSTANT only)
-        if (booking.getBookingType() != com.homeease.backend.model.enums.BookingType.SCHEDULED) {
+        // Stop live tracking: evict coordinates from Redis and broadcast completion event
+        try {
+            redisTemplate.delete("tracking:booking:" + bookingId);
+
+            String assignmentKey = "tracking:assignment:" + bookingId;
+            java.util.Map<String, Object> map = new java.util.HashMap<>();
+            map.put("bookingId", bookingId.toString());
+            map.put("status", "COMPLETED");
+            map.put("trackingActive", false);
+            map.put("completedAt", Instant.now().toString());
+            redisTemplate.opsForValue().set(assignmentKey, objectMapper.writeValueAsString(map), java.time.Duration.ofHours(1));
+
+            java.util.Map<String, Object> event = new java.util.HashMap<>();
+            event.put("bookingId", bookingId.toString());
+            event.put("status", "COMPLETED");
+            event.put("trackingActive", false);
+            event.put("message", "Job completed. Live tracking has ended.");
+            messagingTemplate.convertAndSend("/topic/track/" + bookingId, event);
+            messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, event);
+        } catch (Exception ignored) {}
+
+        if (trackingService != null) {
             try {
-                redisTemplate.delete("tracking:booking:" + bookingId);
-
-                String assignmentKey = "tracking:assignment:" + bookingId;
-                java.util.Map<String, Object> map = new java.util.HashMap<>();
-                map.put("bookingId", bookingId.toString());
-                map.put("status", "COMPLETED");
-                map.put("trackingActive", false);
-                map.put("completedAt", Instant.now().toString());
-                redisTemplate.opsForValue().set(assignmentKey, objectMapper.writeValueAsString(map), java.time.Duration.ofHours(1));
-
-                java.util.Map<String, Object> event = new java.util.HashMap<>();
-                event.put("bookingId", bookingId.toString());
-                event.put("status", "COMPLETED");
-                event.put("trackingActive", false);
-                event.put("message", "Job completed. Live tracking has ended.");
-                messagingTemplate.convertAndSend("/topic/track/" + bookingId, event);
-                messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, event);
+                trackingService.stopTracking(bookingId, "COMPLETED");
             } catch (Exception ignored) {}
-
-            if (trackingService != null) {
-                try {
-                    trackingService.stopTracking(bookingId, "COMPLETED");
-                } catch (Exception ignored) {}
-            }
         }
 
         return mapToBookingResponse(booking);
@@ -522,36 +518,30 @@ public class BookingStateMachine {
                 userId
         );
 
-        // Stop live tracking (INSTANT only) and notify assigned worker/customer on cancellation
-        boolean isScheduled = booking.getBookingType() == com.homeease.backend.model.enums.BookingType.SCHEDULED;
+        // Stop live tracking: evict coordinates from Redis and broadcast cancellation event
         try {
+            redisTemplate.delete("tracking:booking:" + bookingId);
+
+            String assignmentKey = "tracking:assignment:" + bookingId;
+            java.util.Map<String, Object> map = new java.util.HashMap<>();
+            map.put("bookingId", bookingId.toString());
+            map.put("status", "CANCELLED");
+            map.put("trackingActive", false);
+            map.put("reason", reason != null ? reason : "Cancelled by user");
+            map.put("cancelledAt", Instant.now().toString());
+            redisTemplate.opsForValue().set(assignmentKey, objectMapper.writeValueAsString(map), java.time.Duration.ofHours(1));
+
             java.util.Map<String, Object> event = new java.util.HashMap<>();
             event.put("bookingId", bookingId.toString());
             event.put("status", "CANCELLED");
             event.put("type", "BOOKING_CANCELLED");
             event.put("trackingActive", false);
             event.put("reason", reason != null ? reason : "Cancelled by user");
-            event.put("message", isScheduled
-                    ? "Scheduled booking has been cancelled."
-                    : "Booking has been cancelled. Live tracking ended.");
+            event.put("message", "Booking has been cancelled. Live tracking ended.");
+            messagingTemplate.convertAndSend("/topic/track/" + bookingId, event);
+            messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, event);
 
-            if (!isScheduled) {
-                redisTemplate.delete("tracking:booking:" + bookingId);
-
-                String assignmentKey = "tracking:assignment:" + bookingId;
-                java.util.Map<String, Object> map = new java.util.HashMap<>();
-                map.put("bookingId", bookingId.toString());
-                map.put("status", "CANCELLED");
-                map.put("trackingActive", false);
-                map.put("reason", reason != null ? reason : "Cancelled by user");
-                map.put("cancelledAt", Instant.now().toString());
-                redisTemplate.opsForValue().set(assignmentKey, objectMapper.writeValueAsString(map), java.time.Duration.ofHours(1));
-
-                messagingTemplate.convertAndSend("/topic/track/" + bookingId, event);
-                messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, event);
-            }
-
-            // EDGE-02: Cancellation alert directly to assigned worker
+            // EDGE-02: Mid-transit cancellation alert directly to assigned worker
             if (booking.getWorker() != null) {
                 UUID wId = booking.getWorker().getWorkerId();
                 messagingTemplate.convertAndSend("/topic/workers/" + wId + "/bookings", event);
@@ -562,9 +552,7 @@ public class BookingStateMachine {
                         fcmNotificationService.sendPushNotification(
                                 booking.getWorker().getUser().getUserId(),
                                 "Booking Cancelled",
-                                isScheduled
-                                        ? "Scheduled booking " + bookingId + " has been cancelled."
-                                        : "Booking " + bookingId + " has been cancelled. Please stop travel."
+                                "Booking " + bookingId + " has been cancelled. Please stop travel."
                         );
                     } catch (Exception ignored) {}
                 }
@@ -582,7 +570,7 @@ public class BookingStateMachine {
             }
         } catch (Exception ignored) {}
 
-        if (trackingService != null && !isScheduled) {
+        if (trackingService != null) {
             try {
                 trackingService.stopTracking(bookingId, "CANCELLED");
             } catch (Exception ignored) {}

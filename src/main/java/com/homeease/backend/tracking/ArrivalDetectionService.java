@@ -103,8 +103,7 @@ public class ArrivalDetectionService {
             return Optional.empty();
         }
         RouteContext ctx = context(bookingId);
-        if (ctx == null || ctx.bookingType() == com.homeease.backend.model.enums.BookingType.SCHEDULED
-                || ctx.status() != BookingStage.ON_THE_WAY
+        if (ctx == null || ctx.status() != BookingStage.ON_THE_WAY
                 || !GeoMath.isUsableCoordinate(ctx.destLat(), ctx.destLng())) {
             return Optional.empty();
         }

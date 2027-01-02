@@ -963,15 +963,6 @@ public class BookingController {
             throw new SecurityException("Unauthorized: Only the booking's customer can retry partner matching.");
         }
 
-        // Scheduled bookings are confirmed directly against scheduled worker availability — never re-dispatch via instant matching.
-        if (booking.getBookingType() == com.homeease.backend.model.enums.BookingType.SCHEDULED) {
-            Map<String, String> resp = new LinkedHashMap<>();
-            resp.put("status", "SKIPPED");
-            resp.put("bookingId", bookingId.toString());
-            resp.put("message", "Instant dispatch retry is disabled for scheduled bookings.");
-            return ResponseEntity.ok(resp);
-        }
-
         // Only retry if in a retryable state
         if (booking.getStatus() != BookingStage.WORKER_NOT_FOUND &&
             booking.getStatus() != BookingStage.SEARCHING &&

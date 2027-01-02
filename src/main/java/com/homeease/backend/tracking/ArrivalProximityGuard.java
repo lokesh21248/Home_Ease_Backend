@@ -4,7 +4,6 @@ import com.homeease.backend.exception.TrackingApiException;
 import com.homeease.backend.exception.TrackingApiException.Code;
 import com.homeease.backend.model.entity.Booking;
 import com.homeease.backend.model.enums.BookingStage;
-import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.routing.GeoMath;
 import com.homeease.backend.tracking.LatestFixReader.LatestFix;
 import org.slf4j.Logger;
@@ -56,9 +55,6 @@ public class ArrivalProximityGuard {
     public void checkManualArrival(Booking booking) {
         if (!enabled || booking == null) {
             return;
-        }
-        if (booking.getBookingType() == BookingType.SCHEDULED) {
-            return; // Scheduled bookings do not run live GPS tracking; manual arrival does not require a live fix.
         }
         BookingStage s = booking.getStatus();
         if (s == BookingStage.ARRIVED || s == BookingStage.IN_PROGRESS || s == BookingStage.COMPLETED) {
