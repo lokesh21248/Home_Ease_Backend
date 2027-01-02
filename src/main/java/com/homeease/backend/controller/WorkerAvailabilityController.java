@@ -155,7 +155,7 @@ public class WorkerAvailabilityController {
             @RequestParam(value = "userId", required = false) UUID queryUserId,
             @PathVariable("date")
             @org.springframework.format.annotation.DateTimeFormat(iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate date,
-            @RequestBody SaveDateAvailabilityRequest request) {
+            @RequestBody(required = false) SaveDateAvailabilityRequest request) {
         UUID workerId = resolveOrEnsureWorkerId(headerUserId, queryUserId);
         DateAvailabilityResponse saved = availabilityService.saveWorkerDateAvailability(
                 workerId,

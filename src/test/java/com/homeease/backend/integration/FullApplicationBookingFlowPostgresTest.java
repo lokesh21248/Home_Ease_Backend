@@ -3,6 +3,7 @@ package com.homeease.backend.integration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -746,6 +747,119 @@ class FullApplicationBookingFlowPostgresTest {
         int accept = mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/accept"))).andReturn().getResponse().getStatus();
         assertThat(accept).as("accepting a cancelled booking is refused (HTTP " + accept + ")").isBetween(400, 499);
         assertThat(bookingStatus(bookingId)).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    @DisplayName("Scheduled E2E: V36 per-date worker slots -> customer slots -> immediate assign -> worker accept -> mandatory-reason cancel")
+    void scheduledPerDateAvailabilityAcceptAndWorkerCancelFlow() throws Exception {
+        Fixture f = fixture("sched-v36");
+        java.time.LocalDate rawDay = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")).plusDays(3);
+        java.time.LocalDate day = rawDay.getDayOfWeek() == java.time.DayOfWeek.SUNDAY ? rawDay.plusDays(1) : rawDay;
+
+        // 1. Worker saves exact per-date slot availability (ONLY 10:00 - 12:00) via V36 endpoint
+        mockMvc.perform(as(f.workerUser(), put("/api/v1/workers/availability/dates/" + day))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"date\":\"" + day + "\",\"timezone\":\"Asia/Kolkata\",\"slots\":[{\"startTime\":\"10:00\",\"endTime\":\"12:00\"}]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.date").value(day.toString()))
+                .andExpect(jsonPath("$.data.isExplicitlyCleared").value(false))
+                .andExpect(jsonPath("$.data.slots[0].startTime").value("10:00"));
+
+        mockMvc.perform(as(f.workerUser(), get("/api/v1/workers/availability/dates"))
+                        .param("startDate", day.toString())
+                        .param("endDate", day.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].date").value(day.toString()));
+
+        // 2. Customer fetches available time slots -> 10:00 is available, 15:00 is NOT
+        JsonNode slotsJson = json(mockMvc.perform(get("/api/v1/bookings/available-slots")
+                        .param("date", day.toString())
+                        .param("serviceId", f.service().getServiceId().toString()))
+                .andExpect(status().isOk()));
+        JsonNode slotRows = slotsJson.has("data") ? slotsJson.get("data") : slotsJson;
+        boolean has10Open = false;
+        boolean has15Open = false;
+        for (JsonNode row : slotRows) {
+            String start = row.path("startTime").asText("");
+            boolean avail = row.path("available").asBoolean(false);
+            if ("10:00".equals(start) && avail) has10Open = true;
+            if ("15:00".equals(start) && avail) has15Open = true;
+        }
+        assertThat(has10Open).as("10:00 slot inside worker per-date window must be available").isTrue();
+        assertThat(has15Open).as("15:00 slot outside worker per-date window must not be available").isFalse();
+
+        // 3. Booking outside worker's per-date window is rejected with 409 Conflict
+        String outsideBody = """
+                {
+                  "serviceId": "%s",
+                  "scheduledDate": "%s",
+                  "timeSlot": "15:00",
+                  "userLat": %s,
+                  "userLng": %s,
+                  "pincode": "%s",
+                  "paymentMethod": "COD"
+                }
+                """.formatted(f.service().getServiceId(), day, CUSTOMER_LAT, CUSTOMER_LNG, PINCODE);
+        mockMvc.perform(as(f.customer(), post("/api/v1/bookings/scheduled"))
+                        .header("X-Idempotency-Key", UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(outsideBody))
+                .andExpect(status().isConflict());
+
+        // 4. Booking inside worker's per-date window succeeds immediately, assigns worker, disables live tracking
+        String insideBody = """
+                {
+                  "serviceId": "%s",
+                  "scheduledDate": "%s",
+                  "timeSlot": "10:00",
+                  "userLat": %s,
+                  "userLng": %s,
+                  "pincode": "%s",
+                  "paymentMethod": "COD"
+                }
+                """.formatted(f.service().getServiceId(), day, CUSTOMER_LAT, CUSTOMER_LNG, PINCODE);
+        JsonNode booked = json(mockMvc.perform(as(f.customer(), post("/api/v1/bookings/scheduled"))
+                        .header("X-Idempotency-Key", UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(insideBody))
+                .andExpect(status().isOk()));
+        UUID bookingId = UUID.fromString(booked.get("bookingId").asText());
+        assertThat(booked.get("bookingType").asText()).isEqualTo("SCHEDULED");
+        assertThat(booked.get("status").asText()).isEqualTo("CONFIRMED");
+        assertThat(booked.get("workerId").asText()).isEqualTo(f.worker().getWorkerId().toString());
+
+        mockMvc.perform(as(f.customer(), get("/api/v1/bookings/" + bookingId + "/status")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.bookingType").value("SCHEDULED"))
+                .andExpect(jsonPath("$.trackingActive").value(false))
+                .andExpect(jsonPath("$.trackingDisabledReason").value("SCHEDULED_BOOKING"));
+
+        // 5. Assigned worker explicitly accepts scheduled booking (CONFIRMED -> ACCEPTED, idempotent on retry)
+        JsonNode accepted = json(mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/bookings/" + bookingId + "/accept")))
+                .andExpect(status().isOk()));
+        assertThat(accepted.get("status").asText()).isEqualTo("ACCEPTED");
+        JsonNode acceptedAgain = json(mockMvc.perform(as(f.workerUser(), post("/api/v1/workers/bookings/" + bookingId + "/accept")))
+                .andExpect(status().isOk()));
+        assertThat(acceptedAgain.get("status").asText()).isEqualTo("ACCEPTED");
+
+        // 6. Worker cancel with blank reason is rejected (400), valid reason cancels cleanly when no other worker exists
+        mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/cancel"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"   \"}"))
+                .andExpect(status().isBadRequest());
+
+        JsonNode cancelled = json(mockMvc.perform(as(f.workerUser(), post("/api/v1/bookings/" + bookingId + "/cancel"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Vehicle breakdown\"}"))
+                .andExpect(status().isOk()));
+        assertThat(cancelled.get("status").asText()).isEqualTo("CANCELLED");
+
+        // 7. Unauthorized third-party cancel on an already-cancelled booking is refused (403)
+        Fixture stranger = fixture("sched-stranger");
+        mockMvc.perform(as(stranger.customer(), post("/api/v1/bookings/" + bookingId + "/cancel"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"spoof\"}"))
+                .andExpect(status().isForbidden());
     }
 
     @Test

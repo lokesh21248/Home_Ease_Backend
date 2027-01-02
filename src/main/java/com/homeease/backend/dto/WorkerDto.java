@@ -617,10 +617,12 @@ public class WorkerDto {
     @Builder
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class DateAvailabilityResponse {
+        private UUID dateAvailabilityId;
         private String date; // "YYYY-MM-DD"
         private UUID serviceId;
         private String timezone;
         private Boolean isExplicitlyCleared;
         private List<TimeWindowDto> slots;
+        private Instant updatedAt;
     }
 }

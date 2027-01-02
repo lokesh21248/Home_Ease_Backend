@@ -971,6 +971,47 @@ public class BookingAssignmentService {
                     && ((held.getUser() != null && workerUserId.equals(held.getUser().getUserId()))
                     || workerUserId.equals(held.getWorkerId()));
             if (heldByCaller) {
+                // For auto-assigned SCHEDULED bookings in CONFIRMED state, allow the assigned worker
+                // to explicitly transition CONFIRMED -> ACCEPTED once and notify the customer without
+                // ever initializing live GPS tracking.
+                if (booking.getBookingType() == BookingType.SCHEDULED && current == BookingStage.CONFIRMED) {
+                    booking.setStatus(BookingStage.ACCEPTED);
+                    booking = bookingRepository.save(booking);
+                    logger.info("[SCHEDULED_WORKER_ACCEPTED] bookingId={}, workerId={}", bookingId, held.getWorkerId());
+                    try {
+                        domainEventService.recordEvent(
+                                booking,
+                                BookingEventType.PARTNER_ACCEPTED,
+                                BookingStage.CONFIRMED,
+                                BookingStage.ACCEPTED,
+                                BookingActorType.WORKER,
+                                workerUserId
+                        );
+                    } catch (Exception e) {
+                        logger.warn("Failed to record PARTNER_ACCEPTED event for scheduled booking {}: {}", bookingId, e.getMessage());
+                    }
+                    final Booking acceptedScheduled = booking;
+                    final Worker acceptedWorker = held;
+                    Runnable notify = () -> {
+                        try {
+                            notifyCustomerWorkerAssigned(acceptedScheduled, acceptedWorker);
+                        } catch (Exception e) {
+                            logger.warn("Failed to notify customer of scheduled acceptance for {}: {}", bookingId, e.getMessage());
+                        }
+                    };
+                    if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+                        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                                new org.springframework.transaction.support.TransactionSynchronization() {
+                                    @Override
+                                    public void afterCommit() {
+                                        notify.run();
+                                    }
+                                });
+                    } else {
+                        notify.run();
+                    }
+                    return booking;
+                }
                 // Idempotent retry by the partner who already holds the booking (double tap, retried request,
                 // lost response): return the existing assignment. Nothing new is created - no second PIN,
                 // event, tracking session or notification.

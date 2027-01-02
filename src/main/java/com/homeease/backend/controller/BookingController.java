@@ -688,11 +688,14 @@ public class BookingController {
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
                 return ResponseEntity.ok(cancellationService.cancelBooking(bookingId, userId, finalReason));
+            } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
+                throw e;
             } catch (Exception e) {
-                // If the booking is already cancelled in the database, return idempotent 200 OK
+                // If the booking is already cancelled in the database, re-run through cancellationService
+                // so caller authorization is still enforced before returning an idempotent 200 OK.
                 Booking current = bookingRepository.findById(bookingId).orElse(null);
                 if (current != null && current.getStatus() == BookingStage.CANCELLED) {
-                    return ResponseEntity.ok(cancellationService.mapToResponse(current));
+                    return ResponseEntity.ok(cancellationService.cancelBooking(bookingId, userId, finalReason));
                 }
                 if (attempt == 3 || !isOptimisticLockException(e)) {
                     throw e;

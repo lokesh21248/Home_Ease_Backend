@@ -71,6 +71,10 @@ public class WorkerAvailabilityService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ObjectMapper objectMapper;
 
+    public void setDateSlotRepository(WorkerDateAvailabilitySlotRepository dateSlotRepository) {
+        this.dateSlotRepository = dateSlotRepository;
+    }
+
     @org.springframework.beans.factory.annotation.Autowired
     public WorkerAvailabilityService(WorkerAvailabilityRepository availabilityRepository,
                                      WorkerTimeOffRepository timeOffRepository,
@@ -250,11 +254,13 @@ public class WorkerAvailabilityService {
                     .toList();
             WorkerDateAvailabilitySlot first = dateRows.get(0);
             result.add(DateAvailabilityResponse.builder()
+                    .dateAvailabilityId(first.getSlotAvailId())
                     .date(entry.getKey().toString())
                     .serviceId(first.getServiceId())
                     .timezone(first.getTimezone() != null ? first.getTimezone() : IST_ZONE.getId())
                     .isExplicitlyCleared(activeSlots.isEmpty())
                     .slots(activeSlots)
+                    .updatedAt(first.getUpdatedAt())
                     .build());
         }
         return result;
@@ -351,9 +357,10 @@ public class WorkerAvailabilityService {
         dateSlotRepository.deleteByWorkerIdAndSlotDate(workerId, date);
         dateSlotRepository.flush();
 
+        WorkerDateAvailabilitySlot firstSaved = null;
         if (ordered.isEmpty()) {
             // Sentinel row marks this date explicitly cleared (0 slots) instead of falling back to weekly hours
-            dateSlotRepository.save(WorkerDateAvailabilitySlot.builder()
+            firstSaved = dateSlotRepository.save(WorkerDateAvailabilitySlot.builder()
                     .worker(worker)
                     .serviceId(serviceId)
                     .slotDate(date)
@@ -368,7 +375,7 @@ public class WorkerAvailabilityService {
             for (LocalTime[] pair : ordered) {
                 int startMin = pair[0].getHour() * 60 + pair[0].getMinute();
                 int endMin = pair[1].getHour() * 60 + pair[1].getMinute();
-                dateSlotRepository.save(WorkerDateAvailabilitySlot.builder()
+                WorkerDateAvailabilitySlot savedRow = dateSlotRepository.save(WorkerDateAvailabilitySlot.builder()
                         .worker(worker)
                         .serviceId(serviceId)
                         .slotDate(date)
@@ -379,6 +386,9 @@ public class WorkerAvailabilityService {
                         .timezone(effectiveTz)
                         .isAvailable(true)
                         .build());
+                if (firstSaved == null && savedRow != null) {
+                    firstSaved = savedRow;
+                }
             }
         }
 
@@ -391,11 +401,13 @@ public class WorkerAvailabilityService {
                         .build())
                 .toList();
         return DateAvailabilityResponse.builder()
+                .dateAvailabilityId(firstSaved != null ? firstSaved.getSlotAvailId() : null)
                 .date(date.toString())
                 .serviceId(serviceId)
                 .timezone(effectiveTz)
                 .isExplicitlyCleared(savedDtos.isEmpty())
                 .slots(savedDtos)
+                .updatedAt(firstSaved != null && firstSaved.getUpdatedAt() != null ? firstSaved.getUpdatedAt() : Instant.now())
                 .build();
     }
 
@@ -467,7 +479,7 @@ public class WorkerAvailabilityService {
                 .build();
 
         timeOff = timeOffRepository.save(timeOff);
-        invalidateCalendarCache();
+        scheduleCalendarCacheInvalidation();
 
         return TimeOffResponse.builder()
                 .timeOffId(timeOff.getTimeOffId())
@@ -489,7 +501,7 @@ public class WorkerAvailabilityService {
             throw new SecurityException("Cannot delete time-off of another worker");
         }
         timeOffRepository.delete(timeOff);
-        invalidateCalendarCache();
+        scheduleCalendarCacheInvalidation();
     }
 
     public BookingSettings getEffectiveSettings(UUID serviceId) {
