@@ -61,6 +61,17 @@ public interface BookingSlotRepository extends JpaRepository<BookingSlot, UUID> 
             @Param("now") Instant now);
 
     @Query("SELECT bs FROM BookingSlot bs " +
+           "WHERE bs.worker.workerId IN :workerIds " +
+           "AND bs.status = 'RESERVED' " +
+           "AND (bs.lockedUntil IS NULL OR bs.lockedUntil > :now) " +
+           "AND bs.slotDate BETWEEN :startDate AND :endDate")
+    List<BookingSlot> findActiveHoldsForWorkersInDateRange(
+            @Param("workerIds") List<UUID> workerIds,
+            @Param("startDate") LocalDate startDate,
+            @Param("endDate") LocalDate endDate,
+            @Param("now") Instant now);
+
+    @Query("SELECT bs FROM BookingSlot bs " +
            "WHERE bs.holderUserId = :holderUserId " +
            "AND bs.status = 'RESERVED' " +
            "AND (bs.serviceId = :serviceId OR :serviceId IS NULL) " +

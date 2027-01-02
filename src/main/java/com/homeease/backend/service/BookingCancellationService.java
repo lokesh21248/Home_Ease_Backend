@@ -181,7 +181,6 @@ public class BookingCancellationService {
                 }
             }
         }
-
         // Clean tracking caches in Redis and stop tracking session immediately
         try {
             redisTemplate.delete("tracking:assignment:" + bookingId);
@@ -243,7 +242,10 @@ public class BookingCancellationService {
                 ? booking.getWorkerBufferMinutesSnapshot()
                 : workerAvailabilityService.getEffectiveBufferDurationMinutes(serviceId);
 
-        java.util.List<Worker> eligible = workerAvailabilityService.findEligibleWorkersForScheduledSlot(serviceId, subServiceId);
+        String cleanPin = PincodeUtils.normalize(booking.getServicePincode());
+        java.util.List<Worker> eligible = cleanPin != null
+                ? workerAvailabilityService.findEligibleWorkersForScheduledSlot(serviceId, subServiceId, cleanPin)
+                : workerAvailabilityService.findEligibleWorkersForScheduledSlot(serviceId, subServiceId);
         if (eligible == null || eligible.isEmpty()) {
             return null;
         }
@@ -279,6 +281,7 @@ public class BookingCancellationService {
                 slot.setStatus("CONFIRMED");
                 slotRepository.save(slot);
                 movedSlotIds.add(slot.getSlotId());
+                invalidateSlotCache(slot.getServiceId(), slot.getSlotDate());
             });
         }
         java.util.List<BookingSlot> linkedSlots = slotRepository.findByBooking_BookingId(saved.getBookingId());
@@ -289,6 +292,7 @@ public class BookingCancellationService {
                     slot.setWorker(newWorker);
                     slot.setStatus("CONFIRMED");
                     slotRepository.save(slot);
+                    invalidateSlotCache(slot.getServiceId(), slot.getSlotDate());
                 }
             }
         }

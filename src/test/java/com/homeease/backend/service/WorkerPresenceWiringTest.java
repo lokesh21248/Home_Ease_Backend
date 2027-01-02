@@ -266,12 +266,12 @@ class WorkerPresenceWiringTest {
         assignment.setPresenceService(presence);
 
         worker.setIsOnline(true);
+        worker.setWorkingPincodes("500081");
         worker.setLastLocationUpdatedAt(Instant.now());
         when(presence.isDispatchable(worker)).thenReturn(true);
 
         Map<String, String> reasons = new HashMap<>();
-        // no service/pincode constraints supplied, no active bookings (mocked repos return empty)
-        assertThat(assignment.isCandidateEligible(worker, null, null, null, reasons)).isTrue();
+        assertThat(assignment.isCandidateEligible(worker, null, null, "500081", reasons)).isTrue();
         assertThat(reasons).doesNotContainKey(workerId.toString());
     }
 }

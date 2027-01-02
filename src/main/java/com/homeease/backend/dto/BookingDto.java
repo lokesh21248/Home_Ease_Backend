@@ -437,6 +437,8 @@ public class BookingDto {
         private Integer expectedPricingVersion;
         private Boolean quoteConfirmed;
         private BigDecimal confirmedQuoteAmount;
+        private UUID holdId;
+        private String lockToken;
     }
 
     @Getter

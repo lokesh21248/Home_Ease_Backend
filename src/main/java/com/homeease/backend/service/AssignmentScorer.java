@@ -89,6 +89,10 @@ public class AssignmentScorer {
                 (worker.getCurrentLat() == 0.0 && worker.getCurrentLng() == 0.0)) {
             return "LOCATION_INVALID";
         }
+        if (worker.getLastLocationUpdatedAt() != null
+                && worker.getLastLocationUpdatedAt().isBefore(Instant.now().minus(30, java.time.temporal.ChronoUnit.MINUTES))) {
+            return "LOCATION_STALE";
+        }
 
         // 5. V29 Service Qualification, Approval Status, Gender Preference & Pincode filter
         ServiceEntity targetService = booking.getService();
@@ -130,8 +134,10 @@ public class AssignmentScorer {
             return "GENDER_PREFERENCE_MISMATCH";
         }
 
-        // Working pincodes are optional preferences only; cross-pincode eligibility is
-        // governed by distance, skills, gender preference, and active-job conflict checks.
+        // Strict working PIN code match: cross-PIN assignment is never permitted.
+        if (!PincodeUtils.matchesWorkingPincode(worker.getWorkingPincodes(), booking.getServicePincode())) {
+            return "PINCODE_MISMATCH";
+        }
 
         // 6. Active job conflict filter (for instant: any active stage; for slot:
         // overlapping scheduled time)

@@ -37,6 +37,15 @@ public interface WorkerServiceLinkRepository extends JpaRepository<WorkerService
     """)
     boolean existsByWorkerIdAndServiceId(@Param("workerId") UUID workerId, @Param("serviceId") UUID serviceId);
 
+    @Query("""
+        SELECT DISTINCT wsl.id.workerId FROM WorkerServiceLink wsl
+        WHERE (
+            wsl.subService.service.serviceId = :serviceId
+            OR wsl.id.subServiceId = :serviceId
+        )
+    """)
+    List<UUID> findWorkerIdsByServiceId(@Param("serviceId") UUID serviceId);
+
     @Modifying
     @Query("DELETE FROM WorkerServiceLink wsl WHERE wsl.id.workerId = :workerId")
     void deleteByWorkerId(@Param("workerId") UUID workerId);

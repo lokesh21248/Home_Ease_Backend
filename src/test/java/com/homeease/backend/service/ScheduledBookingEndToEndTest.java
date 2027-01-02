@@ -125,7 +125,7 @@ class ScheduledBookingEndToEndTest {
                 .user(workerUser)
                 .isVerified(true)
                 .isOnline(false) // Offline right now, but eligible for future scheduled slot!
-                .workingPincodes("500072") // Kukatpally (intentionally DIFFERENT from customer 500085 KPHB)
+                .workingPincodes("500072") // Kukatpally worker; must only be assigned to 500072
                 .currentLat(17.4948)
                 .currentLng(78.3996)
                 .build();
@@ -185,6 +185,23 @@ class ScheduledBookingEndToEndTest {
         when(workerRepository.findVerifiedActiveWorkersForService(eq(serviceId), any(Instant.class)))
                 .thenReturn(List.of(worker));
         when(workerServiceLinkRepository.existsByWorkerIdAndServiceId(workerId, serviceId)).thenReturn(true);
+        when(workerServiceLinkRepository.findWorkerIdsByServiceId(serviceId)).thenReturn(List.of(workerId));
+        when(availabilityRepository.findByWorker_WorkerIdIn(anyCollection())).thenAnswer(inv -> {
+            List<WorkerAvailability> list = new java.util.ArrayList<>();
+            for (int dow = 1; dow <= 7; dow++) {
+                list.add(WorkerAvailability.builder()
+                        .worker(worker)
+                        .dayOfWeek(dow)
+                        .isAvailable(true)
+                        .startTime(LocalTime.of(8, 0))
+                        .endTime(LocalTime.of(20, 0))
+                        .breakStartTime(LocalTime.of(13, 0))
+                        .breakEndTime(LocalTime.of(14, 0))
+                        .slotDurationMins(60)
+                        .build());
+            }
+            return list;
+        });
         when(availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(eq(workerId), anyInt()))
                 .thenAnswer(inv -> Optional.of(WorkerAvailability.builder()
                         .worker(worker)
@@ -197,8 +214,13 @@ class ScheduledBookingEndToEndTest {
                         .slotDurationMins(60)
                         .build()));
         when(timeOffRepository.findByWorkerAndDate(eq(workerId), any(LocalDate.class))).thenReturn(List.of());
+        when(timeOffRepository.findOverlappingForWorkers(anyCollection(), any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of());
         when(bookingRepository.findActiveBookingsForWorkerConflictCheck(eq(workerId), anyList())).thenReturn(List.of());
+        when(bookingRepository.findActiveBookingsForWorkersConflictCheck(anyCollection(), anyCollection())).thenReturn(List.of());
         when(slotRepository.findActiveHoldsForWorkersOnDate(anyList(), any(LocalDate.class), any(Instant.class)))
+                .thenReturn(List.of());
+        when(slotRepository.findActiveHoldsForWorkersInDateRange(anyList(), any(LocalDate.class), any(LocalDate.class), any(Instant.class)))
                 .thenReturn(List.of());
         when(slotRepository.findOverlappingActiveHoldsForWorker(eq(workerId), any(), any(), any()))
                 .thenReturn(List.of());
@@ -259,8 +281,8 @@ class ScheduledBookingEndToEndTest {
         when(slotRepository.findOverlappingActiveHoldsForWorker(eq(workerId), any(), any(), any()))
                 .thenReturn(List.of(savedHold));
 
-        // 2. Customer from DIFFERENT pincode (500085 KPHB vs worker 500072 Kukatpally) confirms using hold
-        ScheduledBookingRequest req = ScheduledBookingRequest.builder()
+        // 2. Customer from SAME pincode (500072 Kukatpally) confirms using hold; cross-PIN 500085 is rejected
+        ScheduledBookingRequest crossPinReq = ScheduledBookingRequest.builder()
                 .serviceId(serviceId)
                 .scheduledDate(tomorrow)
                 .timeSlot("10:00 AM - 11:00 AM")
@@ -274,7 +296,29 @@ class ScheduledBookingEndToEndTest {
                 .requestedDurationMinutes(60)
                 .build();
 
-        BookingResponse resp = scheduledBookingService.createScheduledBooking(customerId, req, "idem-cross-pin-1");
+        assertThatThrownBy(() -> scheduledBookingService.createScheduledBooking(customerId, crossPinReq, "idem-cross-pin-reject"))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+                .hasMessageContaining("409");
+
+        // Restore hold status since failed confirm releases it
+        savedHold.setStatus("RESERVED");
+        savedHold.setLockedUntil(Instant.now().plus(Duration.ofMinutes(10)));
+
+        ScheduledBookingRequest req = ScheduledBookingRequest.builder()
+                .serviceId(serviceId)
+                .scheduledDate(tomorrow)
+                .timeSlot("10:00 AM - 11:00 AM")
+                .userLat(17.4948)
+                .userLng(78.3996)
+                .pincode("500072")
+                .recipientAddress("Flat 401, Kukatpally, Hyderabad")
+                .paymentMethod(PaymentMode.COD)
+                .holdId(hold.getHoldId())
+                .lockToken(hold.getLockToken())
+                .requestedDurationMinutes(60)
+                .build();
+
+        BookingResponse resp = scheduledBookingService.createScheduledBooking(customerId, req, "idem-same-pin-1");
 
         assertThat(resp.getBookingType()).isEqualTo(BookingType.SCHEDULED);
         assertThat(resp.getStatus()).isEqualTo(BookingStage.CONFIRMED);
@@ -311,6 +355,8 @@ class ScheduledBookingEndToEndTest {
                 .build();
 
         when(slotRepository.findActiveHoldsForWorkersOnDate(anyList(), eq(tomorrow), any(Instant.class)))
+                .thenReturn(List.of(existingHold));
+        when(slotRepository.findActiveHoldsForWorkersInDateRange(anyList(), eq(tomorrow), eq(tomorrow), any(Instant.class)))
                 .thenReturn(List.of(existingHold));
         when(slotRepository.findOverlappingActiveHoldsForWorker(eq(workerId), any(), any(), any()))
                 .thenReturn(List.of(existingHold));

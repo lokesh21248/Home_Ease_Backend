@@ -497,7 +497,8 @@ class ServicesOnlyArchitecturePostgresTest {
                 instantBookingId, unrelatedWorker.getWorkerId())).as("Unqualified worker must never receive offer").isZero();
 
         // Scheduled booking for STARTING_FROM tapServiceId WITHOUT quoteConfirmed must reject with 400
-        LocalDate tomorrow = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(2);
+        LocalDate rawTomorrow = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(2);
+        LocalDate tomorrow = rawTomorrow.getDayOfWeek() == java.time.DayOfWeek.SUNDAY ? rawTomorrow.plusDays(1) : rawTomorrow;
         mockMvc.perform(as(customer, post("/api/v1/bookings/scheduled"))
                         .header("X-Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)

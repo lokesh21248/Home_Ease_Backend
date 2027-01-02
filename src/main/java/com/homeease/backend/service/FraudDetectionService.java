@@ -96,10 +96,27 @@ public class FraudDetectionService {
         }
 
         // Cache valid ping for next comparison (TTL 10 minutes)
-        String currentData = lat + ":" + lng + ":" + timestampMs;
-        redisTemplate.opsForValue().set(key, currentData, Duration.ofMinutes(10));
+        seedConfirmedLocation(workerId, lat, lng, timestampMs);
 
         return new TelemetryValidationResult(true, "OK", calculatedSpeed);
+    }
+
+    /**
+     * Seeds or resets the baseline coordinate for a worker after an authenticated
+     * online toggle or duty location update so legitimate travel while offline does
+     * not trigger false IMPOSSIBLE_VELOCITY rejections on subsequent stream pings.
+     */
+    public void seedConfirmedLocation(UUID workerId, double lat, double lng, long timestampMs) {
+        if (workerId == null || !WorkerPresenceService.isUsableCoordinate(lat, lng)) {
+            return;
+        }
+        try {
+            String key = "worker:last_geo:" + workerId;
+            long effectiveTs = timestampMs > 0 ? timestampMs : System.currentTimeMillis();
+            redisTemplate.opsForValue().set(key, lat + ":" + lng + ":" + effectiveTs, Duration.ofMinutes(10));
+        } catch (Exception e) {
+            logger.debug("Skipping fraud baseline seed for worker {}: {}", workerId, e.getClass().getSimpleName());
+        }
     }
 
     /**

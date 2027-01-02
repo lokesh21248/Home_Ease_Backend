@@ -13,6 +13,7 @@ import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.SetOperations;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -38,9 +39,10 @@ class WorkerDateAvailabilityTest {
     @Mock private BookingRepository bookingRepository;
     @Mock private WorkerRepository workerRepository;
     @Mock private WorkerServiceLinkRepository workerServiceLinkRepository;
-    @Mock private WorkerDateAvailabilityRepository dateAvailabilityRepository;
+    @Mock private WorkerDateAvailabilitySlotRepository dateSlotRepository;
     @Mock private RedisTemplate<String, String> redisTemplate;
     @Mock private SetOperations<String, String> setOperations;
+    @Mock private ValueOperations<String, String> valueOperations;
 
     private WorkerAvailabilityService service;
     private UUID workerId;
@@ -61,7 +63,7 @@ class WorkerDateAvailabilityTest {
                 null,
                 redisTemplate
         );
-        service.setDateAvailabilityRepository(dateAvailabilityRepository);
+        service.setDateSlotRepository(dateSlotRepository);
 
         workerId = UUID.randomUUID();
         worker = Worker.builder()
@@ -73,15 +75,23 @@ class WorkerDateAvailabilityTest {
         targetDate = candidate.getDayOfWeek().getValue() == 7 ? candidate.plusDays(1) : candidate;
 
         lenient().when(redisTemplate.opsForSet()).thenReturn(setOperations);
+        lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        lenient().when(valueOperations.get(anyString())).thenReturn(null);
         lenient().when(setOperations.members("calendar:index:keys")).thenReturn(Collections.emptySet());
         lenient().when(redisTemplate.scan(any(ScanOptions.class))).thenReturn(mock(Cursor.class));
         lenient().when(workerRepository.findById(workerId)).thenReturn(Optional.of(worker));
         lenient().when(workerRepository.findByIsVerifiedTrue()).thenReturn(List.of(worker));
         lenient().when(timeOffRepository.findByWorkerAndDate(eq(workerId), any())).thenReturn(Collections.emptyList());
+        lenient().when(timeOffRepository.findOverlappingForWorkers(anyCollection(), any(), any()))
+                .thenReturn(Collections.emptyList());
         lenient().when(bookingRepository.findActiveBookingsForWorkerConflictCheck(eq(workerId), anyList()))
+                .thenReturn(Collections.emptyList());
+        lenient().when(bookingRepository.findActiveBookingsForWorkersInRange(anyCollection(), any(), any(), anyList()))
                 .thenReturn(Collections.emptyList());
         lenient().when(bookingRepository.countOverlappingBookings(eq(workerId), any(), any(), anyList())).thenReturn(0L);
         lenient().when(slotRepository.findActiveHoldsForWorkersOnDate(anyList(), any(), any()))
+                .thenReturn(Collections.emptyList());
+        lenient().when(slotRepository.findActiveHoldsForWorkersInDateRange(anyCollection(), any(), any(), any()))
                 .thenReturn(Collections.emptyList());
         lenient().when(slotRepository.findOverlappingActiveHoldsForWorker(any(), any(), any(), any()))
                 .thenReturn(Collections.emptyList());
@@ -89,11 +99,10 @@ class WorkerDateAvailabilityTest {
 
     @Test
     void saveWorkerDateAvailabilityPersistsSortedWindowsAndInvalidatesCacheAfterCommit() {
-        when(dateAvailabilityRepository.findByWorker_WorkerIdAndAvailabilityDate(workerId, targetDate))
-                .thenReturn(Optional.empty());
-        when(dateAvailabilityRepository.save(any(WorkerDateAvailability.class))).thenAnswer(inv -> {
-            WorkerDateAvailability saved = inv.getArgument(0);
-            saved.setDateAvailabilityId(UUID.randomUUID());
+        when(dateSlotRepository.save(any(WorkerDateAvailabilitySlot.class))).thenAnswer(inv -> {
+            WorkerDateAvailabilitySlot saved = inv.getArgument(0);
+            saved.setSlotAvailId(UUID.randomUUID());
+            saved.setUpdatedAt(Instant.now());
             return saved;
         });
 
@@ -102,18 +111,18 @@ class WorkerDateAvailabilityTest {
             DateAvailabilityResponse res = service.saveWorkerDateAvailability(
                     workerId,
                     targetDate,
-                    DateAvailabilityRequest.builder()
-                            .date(targetDate.toString())
-                            .slots(List.of(
-                                    DateSlotWindowDto.builder().startTime("14:00").endTime("16:00").build(),
-                                    DateSlotWindowDto.builder().startTime("08:00").endTime("10:00").build()
-                            ))
-                            .build()
+                    null,
+                    "Asia/Kolkata",
+                    List.of(
+                            TimeWindowDto.builder().startTime("14:00").endTime("16:00").build(),
+                            TimeWindowDto.builder().startTime("08:00").endTime("10:00").build()
+                    )
             );
 
             assertThat(res.getDate()).isEqualTo(targetDate.toString());
             assertThat(res.getIsExplicitlyCleared()).isFalse();
-            assertThat(res.getSlots()).extracting(DateSlotWindowDto::getStartTime)
+            assertThat(res.getDateAvailabilityId()).isNotNull();
+            assertThat(res.getSlots()).extracting(TimeWindowDto::getStartTime)
                     .containsExactly("08:00", "14:00");
 
             // Cache must NOT be touched inside active transaction
@@ -134,9 +143,9 @@ class WorkerDateAvailabilityTest {
         assertThatThrownBy(() -> service.saveWorkerDateAvailability(
                 workerId,
                 targetDate,
-                DateAvailabilityRequest.builder()
-                        .slots(List.of(DateSlotWindowDto.builder().startTime("14:00").endTime("12:00").build()))
-                        .build()
+                null,
+                "Asia/Kolkata",
+                List.of(TimeWindowDto.builder().startTime("14:00").endTime("12:00").build())
         )).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("startTime");
     }
@@ -144,16 +153,19 @@ class WorkerDateAvailabilityTest {
     @Test
     void availableSlotsAndConflictCheckHonorPerDateOverrideAndClearedDate() {
         // Override worker to ONLY 10:00-12:00 on targetDate (even though recurring weekly shift is 08:00-20:00)
-        WorkerDateAvailability onlyMorning = WorkerDateAvailability.builder()
+        WorkerDateAvailabilitySlot onlyMorning = WorkerDateAvailabilitySlot.builder()
                 .worker(worker)
-                .availabilityDate(targetDate)
-                .isExplicitlyCleared(false)
-                .slotsJson("[{\"startTime\":\"10:00\",\"endTime\":\"12:00\"}]")
+                .slotDate(targetDate)
+                .startTime(LocalTime.of(10, 0))
+                .endTime(LocalTime.of(12, 0))
+                .startMinute(600)
+                .endMinute(720)
+                .isAvailable(true)
                 .build();
-        when(dateAvailabilityRepository.findByWorker_WorkerIdInAndAvailabilityDate(anyList(), eq(targetDate)))
+        when(dateSlotRepository.findForWorkersInDateRange(anyCollection(), eq(targetDate), eq(targetDate)))
                 .thenReturn(List.of(onlyMorning));
-        when(dateAvailabilityRepository.findByWorker_WorkerIdAndAvailabilityDate(workerId, targetDate))
-                .thenReturn(Optional.of(onlyMorning));
+        when(dateSlotRepository.findByWorker_WorkerIdAndSlotDateOrderByStartTimeAsc(workerId, targetDate))
+                .thenReturn(List.of(onlyMorning));
 
         List<AvailableSlotDto> slots = service.getAvailableTimeSlots(targetDate, null, null);
         List<AvailableSlotDto> openSlots = slots.stream()
@@ -172,17 +184,20 @@ class WorkerDateAvailabilityTest {
         Instant badEnd = targetDate.atTime(LocalTime.of(16, 0)).atZone(IST).toInstant();
         assertThat(service.explainWorkerConflict(workerId, badStart, badEnd, 0, null)).isPresent();
 
-        // Cleared date -> 0 slots & rejected
-        WorkerDateAvailability cleared = WorkerDateAvailability.builder()
+        // Cleared date (sentinel row with isAvailable = false) -> 0 slots & rejected
+        WorkerDateAvailabilitySlot cleared = WorkerDateAvailabilitySlot.builder()
                 .worker(worker)
-                .availabilityDate(targetDate)
-                .isExplicitlyCleared(true)
-                .slotsJson("[]")
+                .slotDate(targetDate)
+                .startTime(LocalTime.of(0, 0))
+                .endTime(LocalTime.of(23, 59))
+                .startMinute(0)
+                .endMinute(1439)
+                .isAvailable(false)
                 .build();
-        when(dateAvailabilityRepository.findByWorker_WorkerIdInAndAvailabilityDate(anyList(), eq(targetDate)))
+        when(dateSlotRepository.findForWorkersInDateRange(anyCollection(), eq(targetDate), eq(targetDate)))
                 .thenReturn(List.of(cleared));
-        when(dateAvailabilityRepository.findByWorker_WorkerIdAndAvailabilityDate(workerId, targetDate))
-                .thenReturn(Optional.of(cleared));
+        when(dateSlotRepository.findByWorker_WorkerIdAndSlotDateOrderByStartTimeAsc(workerId, targetDate))
+                .thenReturn(List.of(cleared));
 
         assertThat(service.getAvailableTimeSlots(targetDate, null, null)).isEmpty();
         assertThat(service.explainWorkerConflict(workerId, okStart, okEnd, 0, null)).isPresent();

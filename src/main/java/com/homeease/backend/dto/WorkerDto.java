@@ -593,11 +593,9 @@ public class WorkerDto {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
-    public static class DateSlotWindowDto {
-        @NotBlank(message = "startTime is required")
-        private String startTime;
-        @NotBlank(message = "endTime is required")
-        private String endTime;
+    public static class TimeWindowDto {
+        private String startTime; // "HH:mm"
+        private String endTime;   // "HH:mm"
     }
 
     @Getter
@@ -605,11 +603,11 @@ public class WorkerDto {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
-    public static class DateAvailabilityRequest {
-        private String date;
+    public static class SaveDateAvailabilityRequest {
+        private LocalDate date;
         private UUID serviceId;
         private String timezone;
-        private List<DateSlotWindowDto> slots;
+        private List<TimeWindowDto> slots;
     }
 
     @Getter
@@ -620,11 +618,11 @@ public class WorkerDto {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class DateAvailabilityResponse {
         private UUID dateAvailabilityId;
-        private String date;
+        private String date; // "YYYY-MM-DD"
         private UUID serviceId;
         private String timezone;
         private Boolean isExplicitlyCleared;
-        private List<DateSlotWindowDto> slots;
+        private List<TimeWindowDto> slots;
         private Instant updatedAt;
     }
 }

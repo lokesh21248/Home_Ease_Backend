@@ -80,6 +80,7 @@ public class DualBookingSystemTest {
                 .user(User.builder().userId(UUID.randomUUID()).fullName("Vikram Singh").role(UserRole.WORKER).build())
                 .isOnline(true)
                 .isVerified(true)
+                .workingPincodes("500072")
                 .currentLat(17.4485)
                 .currentLng(78.3748)
                 .build();
@@ -152,7 +153,7 @@ public class DualBookingSystemTest {
         LocalDate testDate = futureNonSunday(2); // In future
         when(workerRepository.findVerifiedActiveWorkersForService(eq(serviceId), any(Instant.class)))
                 .thenReturn(List.of(testWorker));
-        when(workerServiceLinkRepository.existsByWorkerIdAndServiceId(workerId, serviceId)).thenReturn(true);
+        when(workerServiceLinkRepository.findWorkerIdsByServiceId(serviceId)).thenReturn(List.of(workerId));
 
         WorkerAvailability wa = WorkerAvailability.builder()
                 .worker(testWorker)
@@ -165,12 +166,12 @@ public class DualBookingSystemTest {
                 .slotDurationMins(60)
                 .build();
 
-        when(availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(eq(workerId), anyInt()))
-                .thenReturn(Optional.of(wa));
-        when(timeOffRepository.findByWorkerAndDate(eq(workerId), eq(testDate)))
+        when(availabilityRepository.findByWorker_WorkerIdIn(anyCollection()))
+                .thenReturn(List.of(wa));
+        when(timeOffRepository.findOverlappingForWorkers(anyCollection(), eq(testDate), eq(testDate)))
                 .thenReturn(Collections.emptyList());
-        when(bookingRepository.countOverlappingBookings(eq(workerId), any(), any(), any()))
-                .thenReturn(0L);
+        when(bookingRepository.findActiveBookingsForWorkersConflictCheck(anyCollection(), anyCollection()))
+                .thenReturn(Collections.emptyList());
 
         List<AvailableSlotDto> slots = availabilityService.getAvailableTimeSlots(testDate, serviceId, null);
 
@@ -198,7 +199,7 @@ public class DualBookingSystemTest {
         LocalDate testDate = futureNonSunday(1);
         when(workerRepository.findVerifiedActiveWorkersForService(eq(serviceId), any(Instant.class)))
                 .thenReturn(List.of(testWorker));
-        when(workerServiceLinkRepository.existsByWorkerIdAndServiceId(workerId, serviceId)).thenReturn(true);
+        when(workerServiceLinkRepository.findWorkerIdsByServiceId(serviceId)).thenReturn(List.of(workerId));
 
         WorkerAvailability wa = WorkerAvailability.builder()
                 .worker(testWorker)
@@ -209,18 +210,22 @@ public class DualBookingSystemTest {
                 .slotDurationMins(60)
                 .build();
 
-        when(availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(eq(workerId), anyInt()))
-                .thenReturn(Optional.of(wa));
-        when(timeOffRepository.findByWorkerAndDate(eq(workerId), eq(testDate)))
+        when(availabilityRepository.findByWorker_WorkerIdIn(anyCollection()))
+                .thenReturn(List.of(wa));
+        when(timeOffRepository.findOverlappingForWorkers(anyCollection(), eq(testDate), eq(testDate)))
                 .thenReturn(Collections.emptyList());
 
         // Simulate that 10:00 - 11:00 has an active overlapping booking in database
-        when(bookingRepository.countOverlappingBookings(eq(workerId), any(), any(), any()))
-                .thenAnswer(inv -> {
-                    Instant start = inv.getArgument(1);
-                    ZonedDateTime zdt = start.atZone(WorkerAvailabilityService.IST_ZONE);
-                    return (zdt.getHour() == 10) ? 1L : 0L;
-                });
+        Instant conflictStart = testDate.atTime(10, 0).atZone(WorkerAvailabilityService.IST_ZONE).toInstant();
+        Instant conflictEnd = testDate.atTime(11, 0).atZone(WorkerAvailabilityService.IST_ZONE).toInstant();
+        when(bookingRepository.findActiveBookingsForWorkersConflictCheck(anyCollection(), anyCollection()))
+                .thenReturn(List.of(Booking.builder()
+                        .bookingId(UUID.randomUUID())
+                        .worker(testWorker)
+                        .status(BookingStage.CONFIRMED)
+                        .scheduledAt(conflictStart)
+                        .scheduledEndAt(conflictEnd)
+                        .build()));
 
         List<AvailableSlotDto> slots = availabilityService.getAvailableTimeSlots(testDate, serviceId, null);
 
@@ -237,7 +242,7 @@ public class DualBookingSystemTest {
         LocalDate testDate = futureNonSunday(3);
         when(workerRepository.findVerifiedActiveWorkersForService(eq(serviceId), any(Instant.class)))
                 .thenReturn(List.of(testWorker));
-        when(workerServiceLinkRepository.existsByWorkerIdAndServiceId(workerId, serviceId)).thenReturn(true);
+        when(workerServiceLinkRepository.findWorkerIdsByServiceId(serviceId)).thenReturn(List.of(workerId));
 
         WorkerAvailability wa = WorkerAvailability.builder()
                 .worker(testWorker)
@@ -247,11 +252,11 @@ public class DualBookingSystemTest {
                 .endTime(LocalTime.of(18, 0))
                 .build();
 
-        when(availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(eq(workerId), anyInt()))
-                .thenReturn(Optional.of(wa));
+        when(availabilityRepository.findByWorker_WorkerIdIn(anyCollection()))
+                .thenReturn(List.of(wa));
 
         // Worker is on leave on testDate
-        when(timeOffRepository.findByWorkerAndDate(eq(workerId), eq(testDate)))
+        when(timeOffRepository.findOverlappingForWorkers(anyCollection(), eq(testDate), eq(testDate)))
                 .thenReturn(List.of(WorkerTimeOff.builder()
                         .worker(testWorker)
                         .startDate(testDate)

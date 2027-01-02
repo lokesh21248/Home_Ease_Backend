@@ -26,6 +26,12 @@ public class AdminService {
     private final FcmNotificationService fcmNotificationService;
     private final BookingDomainEventService domainEventService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ServiceAreaService serviceAreaService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerAvailabilityService workerAvailabilityService;
+
     public AdminService(UserRepository userRepository,
                         WorkerRepository workerRepository,
                         BookingRepository bookingRepository,
@@ -71,7 +77,11 @@ public class AdminService {
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         worker.setIsVerified(true);
         worker.setKycStatus("VERIFIED");
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
+        }
+        return saved;
     }
 
     @Transactional
@@ -80,7 +90,11 @@ public class AdminService {
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         worker.setIsVerified(false);
         worker.setKycStatus("REJECTED");
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
+        }
+        return saved;
     }
 
     @Transactional
@@ -89,7 +103,11 @@ public class AdminService {
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         worker.setBlockedUntil(Instant.now().plus(blockHours != null ? blockHours : 24, ChronoUnit.HOURS));
         worker.setIsOnline(false);
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
+        }
+        return saved;
     }
 
     @Transactional
@@ -97,7 +115,11 @@ public class AdminService {
         Worker worker = workerRepository.findById(workerId)
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         worker.setBlockedUntil(null);
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.scheduleCalendarCacheInvalidation();
+        }
+        return saved;
     }
 
     @Transactional
@@ -105,9 +127,19 @@ public class AdminService {
         Worker worker = workerRepository.findById(workerId)
                 .orElseThrow(() -> new RuntimeException("Worker not found"));
         if (workingPincodes != null) {
-            worker.setWorkingPincodes(workingPincodes);
+            List<String> validated = PincodeUtils.validateWorkingPincodeList(workingPincodes);
+            if (serviceAreaService != null) {
+                for (String pin : validated) {
+                    serviceAreaService.assertServiceable(pin);
+                }
+            }
+            worker.setWorkingPincodes(PincodeUtils.formatWorkingPincodes(validated));
         }
-        return workerRepository.save(worker);
+        Worker saved = workerRepository.save(worker);
+        if (workerAvailabilityService != null) {
+            workerAvailabilityService.invalidateCalendarCache();
+        }
+        return saved;
     }
 
     @Transactional(readOnly = true)

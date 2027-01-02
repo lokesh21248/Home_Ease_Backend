@@ -130,6 +130,7 @@ public class InstantBookingDispatchIntegrationTest {
                 .isOnline(true)
                 .isVerified(true)
                 .kycStatus("APPROVED")
+                .workingPincodes("500104")
                 .currentLat(17.4485)
                 .currentLng(78.3748)
                 .lastLocationUpdatedAt(Instant.now())
@@ -183,7 +184,7 @@ public class InstantBookingDispatchIntegrationTest {
 
         Map<String, String> rejectionReasons = new LinkedHashMap<>();
         List<Worker> found = assignmentService.findEligibleCandidateWorkers(
-                serviceId, subServiceId, booking.getUserLat(), booking.getUserLng(), 5000.0, rejectionReasons);
+                serviceId, subServiceId, booking.getUserLat(), booking.getUserLng(), 5000.0, "500104", rejectionReasons);
 
         assertNotNull(found);
         assertEquals(1, found.size());
@@ -258,7 +259,7 @@ public class InstantBookingDispatchIntegrationTest {
 
         Map<String, String> rejectionReasons = new LinkedHashMap<>();
         List<Worker> found = assignmentService.findEligibleCandidateWorkers(
-                serviceId, subServiceId, booking.getUserLat(), booking.getUserLng(), 5000.0, rejectionReasons);
+                serviceId, subServiceId, booking.getUserLat(), booking.getUserLng(), 5000.0, "500104", rejectionReasons);
 
         assertTrue(found.isEmpty());
         assertEquals("OUTSIDE_RADIUS", rejectionReasons.get(workerId.toString()));
@@ -452,7 +453,7 @@ public class InstantBookingDispatchIntegrationTest {
 
         Map<String, String> rejectionReasons = new LinkedHashMap<>();
         List<Worker> found = assignmentService.findEligibleCandidateWorkers(
-                serviceId, subServiceId, booking.getUserLat(), booking.getUserLng(), 5000.0, rejectionReasons);
+                serviceId, subServiceId, booking.getUserLat(), booking.getUserLng(), 5000.0, "500104", rejectionReasons);
 
         assertTrue(found.isEmpty());
         assertEquals("WORKER_OFFLINE", rejectionReasons.get(workerId.toString()));
@@ -473,7 +474,7 @@ public class InstantBookingDispatchIntegrationTest {
 
         Map<String, String> rejectionReasons = new LinkedHashMap<>();
         List<Worker> found = assignmentService.findEligibleCandidateWorkers(
-                serviceId, subServiceId, booking.getUserLat(), booking.getUserLng(), 5000.0, rejectionReasons);
+                serviceId, subServiceId, booking.getUserLat(), booking.getUserLng(), 5000.0, "500104", rejectionReasons);
 
         assertNotNull(found);
         assertEquals(1, found.size());

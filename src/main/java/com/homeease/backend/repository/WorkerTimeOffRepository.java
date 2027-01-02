@@ -7,6 +7,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.time.LocalDate;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -25,6 +26,14 @@ public interface WorkerTimeOffRepository extends JpaRepository<WorkerTimeOff, UU
     @Query("SELECT wto FROM WorkerTimeOff wto " +
            "WHERE wto.startDate <= :endDate AND wto.endDate >= :startDate")
     List<WorkerTimeOff> findOverlappingTimeOff(
+            @Param("startDate") LocalDate startDate,
+            @Param("endDate") LocalDate endDate);
+
+    @Query("SELECT wto FROM WorkerTimeOff wto " +
+           "WHERE wto.worker.workerId IN :workerIds " +
+           "AND wto.startDate <= :endDate AND wto.endDate >= :startDate")
+    List<WorkerTimeOff> findOverlappingForWorkers(
+            @Param("workerIds") Collection<UUID> workerIds,
             @Param("startDate") LocalDate startDate,
             @Param("endDate") LocalDate endDate);
 }

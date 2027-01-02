@@ -265,17 +265,27 @@ public class ScheduledBookingService {
 
             Instant nowTs = Instant.now();
 
-            // 6b. Validate temporary slot hold (holdId + lockToken + ownership + expiry + service/date/time match)
+            // 6b. Validate temporary slot hold (holdId + lockToken + ownership + expiry + service/date/time/duration match)
             BookingSlot heldSlot = validateAndLoadHold(
                     request.getHoldId(), request.getLockToken(), userId,
                     service.getServiceId(), scheduledDate, slotStartTime, nowTs);
+            if (heldSlot != null && heldSlot.getStartTimestamp() != null && heldSlot.getEndTimestamp() != null) {
+                long heldMins = ChronoUnit.MINUTES.between(heldSlot.getStartTimestamp(), heldSlot.getEndTimestamp());
+                if (totalEstimatedMins > heldMins) {
+                    // Caller expanded duration beyond held window; re-check full window cleanly below.
+                    logger.info("Scheduled booking duration {}m exceeds held slot window {}m; revalidating full window",
+                            totalEstimatedMins, heldMins);
+                }
+            }
             UUID excludeHoldId = heldSlot != null ? heldSlot.getSlotId() : null;
 
-            // 7. Assign held worker if still eligible & free; otherwise find an eligible free worker (NO pincode filtering/ranking)
+            // 7. Assign held worker only if still eligible, matching customer PIN code, and free;
+            // otherwise find an eligible free worker in that exact PIN code.
             Worker assignedWorker = null;
             if (heldSlot != null && heldSlot.getWorker() != null) {
                 Worker heldWorker = heldSlot.getWorker();
                 if (isWorkerEligibleForService(heldWorker, service, firstSubServiceId, nowTs)
+                        && PincodeUtils.matchesWorkingPincode(heldWorker.getWorkingPincodes(), resolvedPincode)
                         && availabilityService.isWorkerAvailableForWindow(
                                 heldWorker.getWorkerId(), scheduledStartInstant, scheduledEndInstant, bufferMins, excludeHoldId)) {
                     assignedWorker = heldWorker;
@@ -284,7 +294,7 @@ public class ScheduledBookingService {
             if (assignedWorker == null) {
                 assignedWorker = findBestAvailableWorkerForSlot(
                         service, firstSubServiceId, scheduledDate, scheduledStartInstant, scheduledEndInstant,
-                        bufferMins, excludeHoldId, resolvedLat, resolvedLng);
+                        bufferMins, excludeHoldId, resolvedLat, resolvedLng, resolvedPincode);
             }
 
             // Never create a falsely confirmed or unassigned REQUESTED scheduled booking when no eligible worker exists.
@@ -446,7 +456,11 @@ public class ScheduledBookingService {
 
             return mapToResponse(booking);
         } catch (RuntimeException ex) {
-            if (request.getHoldId() != null) {
+            boolean isRecoverableValidationError =
+                    ex instanceof IllegalArgumentException
+                    || (ex instanceof ResponseStatusException rse
+                            && rse.getStatusCode() == HttpStatus.BAD_REQUEST);
+            if (request.getHoldId() != null && !isRecoverableValidationError) {
                 releaseHoldIfOwnedInNewTx(request.getHoldId(), request.getLockToken(), userId);
             }
             throw ex;
@@ -633,7 +647,7 @@ public class ScheduledBookingService {
     private Worker findBestAvailableWorkerForSlot(ServiceEntity service, UUID subServiceId, LocalDate date,
                                                   Instant start, Instant end,
                                                   int bufferMins, UUID excludeHoldId,
-                                                  Double userLat, Double userLng) {
+                                                  Double userLat, Double userLng, String servicePincode) {
         Map<UUID, Worker> candidateMap = new LinkedHashMap<>();
         Instant now = Instant.now();
         UUID effectiveServiceId = service != null ? service.getServiceId() : null;
@@ -690,10 +704,11 @@ public class ScheduledBookingService {
         List<Worker> eligibleWorkers = new ArrayList<>(candidateMap.values());
         List<Worker> availableWorkers = new ArrayList<>();
 
-        // NO customer-pincode filtering or pincode-based ranking for scheduled workers.
-        // Eligibility is determined solely by KYC, service qualification, gender preference,
-        // schedule/breaks/time-off, and absence of overlapping bookings or active holds.
+        // Strict working PIN code enforcement: cross-PIN assignment is never permitted.
         for (Worker w : eligibleWorkers) {
+            if (!PincodeUtils.matchesWorkingPincode(w.getWorkingPincodes(), servicePincode)) {
+                continue;
+            }
             if (genderPref != GenderPreference.ANY) {
                 String wGender = w.getGender() != null ? w.getGender().trim() : "";
                 if (!genderPref.name().equalsIgnoreCase(wGender)) {
@@ -734,10 +749,14 @@ public class ScheduledBookingService {
     }
 
     private LocalTime parseSlotStartTime(String timeSlot) {
-        if (timeSlot == null || timeSlot.isBlank()) return LocalTime.of(9, 0);
+        if (timeSlot == null || timeSlot.isBlank()) {
+            throw new IllegalArgumentException("A valid scheduled time slot is required.");
+        }
 
-        // Matches e.g. "09:00 AM" or "9:00 AM" or "09:00"
-        String startPart = timeSlot.contains("-") ? timeSlot.split("-")[0].trim() : timeSlot.trim();
+        // Matches e.g. "09:00 AM - 10:00 AM", "09:00 AM – 10:00 AM", "9:00 AM" or "09:00"
+        String startPart = timeSlot.contains("–")
+                ? timeSlot.split("–")[0].trim()
+                : (timeSlot.contains("-") ? timeSlot.split("-")[0].trim() : timeSlot.trim());
         Matcher matcher = Pattern.compile("(\\d{1,2}):(\\d{2})\\s*(AM|PM)?", Pattern.CASE_INSENSITIVE).matcher(startPart);
         if (matcher.find()) {
             int hrs = Integer.parseInt(matcher.group(1));
@@ -747,9 +766,11 @@ public class ScheduledBookingService {
                 if ("PM".equalsIgnoreCase(mod) && hrs < 12) hrs += 12;
                 if ("AM".equalsIgnoreCase(mod) && hrs == 12) hrs = 0;
             }
-            return LocalTime.of(hrs, mins);
+            if (hrs >= 0 && hrs <= 23 && mins >= 0 && mins <= 59) {
+                return LocalTime.of(hrs, mins);
+            }
         }
-        return LocalTime.of(9, 0);
+        throw new IllegalArgumentException("Invalid time slot format: " + timeSlot);
     }
 
     public BookingResponse mapToResponse(Booking b) {
