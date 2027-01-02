@@ -5,9 +5,11 @@ import com.homeease.backend.exception.ResourceNotFoundException;
 import com.homeease.backend.model.entity.Booking;
 import com.homeease.backend.model.entity.BookingSlot;
 import com.homeease.backend.model.entity.User;
+import com.homeease.backend.model.entity.Worker;
 import com.homeease.backend.model.enums.BookingActorType;
 import com.homeease.backend.model.enums.BookingEventType;
 import com.homeease.backend.model.enums.BookingStage;
+import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.model.enums.UserRole;
 import com.homeease.backend.repository.BookingRepository;
 import com.homeease.backend.repository.BookingSlotRepository;
@@ -89,6 +91,18 @@ public class BookingCancellationService {
             throw new SecurityException("User " + callerUserId + " is not authorized to cancel booking " + bookingId);
         }
 
+        // Scheduled worker cancellation requires a mandatory reason and attempts controlled reassignment
+        // to another eligible worker before cancelling so scheduled bookings are never silently left unassigned.
+        if (isWorker && booking.getBookingType() == BookingType.SCHEDULED) {
+            if (reason == null || reason.isBlank()) {
+                throw new IllegalArgumentException("A cancellation reason is required when a partner cancels a scheduled booking.");
+            }
+            Booking reassigned = tryControlledScheduledReassignment(booking, callerUserId, reason.trim());
+            if (reassigned != null) {
+                return mapToResponse(reassigned);
+            }
+        }
+
         String roleLabel = isCustomer ? "Customer" : (isWorker ? "Partner" : "Support Admin");
         BookingActorType actorType = isCustomer ? BookingActorType.CUSTOMER : (isWorker ? BookingActorType.WORKER : BookingActorType.ADMIN);
 
@@ -167,9 +181,6 @@ public class BookingCancellationService {
                 }
             }
         }
-        if (workerAvailabilityService != null) {
-            workerAvailabilityService.invalidateCalendarCache();
-        }
 
         // Clean tracking caches in Redis and stop tracking session immediately
         try {
@@ -199,10 +210,124 @@ public class BookingCancellationService {
                 callerUserId
         );
 
-        // Push notifications
-        notificationService.notifyBookingCancelled(booking, booking.getCancellationReason(), roleLabel);
+        // Push notifications & invalidate calendar cache strictly after DB commit
+        final Booking cancelledBooking = booking;
+        final String finalReason = booking.getCancellationReason();
+        runAfterCommit(() -> {
+            if (workerAvailabilityService != null) {
+                workerAvailabilityService.invalidateCalendarCache();
+            }
+            notificationService.notifyBookingCancelled(cancelledBooking, finalReason, roleLabel);
+        });
 
         return mapToResponse(booking);
+    }
+
+    /**
+     * Controlled reassignment when an assigned partner cancels a SCHEDULED booking.
+     * Finds another verified, service-qualified, available worker for the exact window.
+     * Returns the reassigned booking if a replacement was found, or null to proceed with cancellation.
+     */
+    private Booking tryControlledScheduledReassignment(Booking booking, UUID callerUserId, String reason) {
+        if (workerAvailabilityService == null || booking.getScheduledAt() == null || booking.getWorker() == null) {
+            return null;
+        }
+        UUID cancellingWorkerId = booking.getWorker().getWorkerId();
+        UUID serviceId = booking.getService() != null ? booking.getService().getServiceId() : null;
+        UUID subServiceId = null;
+        Instant start = booking.getScheduledAt();
+        Instant end = booking.getScheduledEndAt() != null
+                ? booking.getScheduledEndAt()
+                : start.plusSeconds(Math.max(1, booking.getDurationMinutes() != null ? booking.getDurationMinutes() : 60) * 60L);
+        int bufferMins = booking.getWorkerBufferMinutesSnapshot() != null
+                ? booking.getWorkerBufferMinutesSnapshot()
+                : workerAvailabilityService.getEffectiveBufferDurationMinutes(serviceId);
+
+        java.util.List<Worker> eligible = workerAvailabilityService.findEligibleWorkersForScheduledSlot(serviceId, subServiceId);
+        if (eligible == null || eligible.isEmpty()) {
+            return null;
+        }
+
+        Worker replacement = null;
+        for (Worker candidate : eligible) {
+            if (candidate == null || candidate.getWorkerId() == null || candidate.getWorkerId().equals(cancellingWorkerId)) {
+                continue;
+            }
+            if (workerAvailabilityService.isWorkerAvailableForWindow(
+                    candidate.getWorkerId(), start, end, bufferMins, booking.getSlotId())) {
+                replacement = candidate;
+                break;
+            }
+        }
+        if (replacement == null) {
+            return null;
+        }
+
+        BookingStage previousStage = booking.getStatus();
+        Instant now = Instant.now();
+        booking.setWorker(replacement);
+        booking.setStatus(BookingStage.CONFIRMED);
+        booking.setWorkerAssignedAt(now);
+        Booking saved = bookingRepository.saveAndFlush(booking);
+
+        // Move linked BookingSlot(s) to the replacement worker so slot conflict protection transfers atomically
+        final Worker newWorker = replacement;
+        java.util.Set<UUID> movedSlotIds = new java.util.HashSet<>();
+        if (saved.getSlotId() != null) {
+            slotRepository.findById(saved.getSlotId()).ifPresent(slot -> {
+                slot.setWorker(newWorker);
+                slot.setStatus("CONFIRMED");
+                slotRepository.save(slot);
+                movedSlotIds.add(slot.getSlotId());
+            });
+        }
+        java.util.List<BookingSlot> linkedSlots = slotRepository.findByBooking_BookingId(saved.getBookingId());
+        if (linkedSlots != null) {
+            for (BookingSlot slot : linkedSlots) {
+                if (slot != null && !movedSlotIds.contains(slot.getSlotId())
+                        && ("RESERVED".equals(slot.getStatus()) || "CONFIRMED".equals(slot.getStatus()))) {
+                    slot.setWorker(newWorker);
+                    slot.setStatus("CONFIRMED");
+                    slotRepository.save(slot);
+                }
+            }
+        }
+
+        domainEventService.recordEvent(
+                saved,
+                BookingEventType.PARTNER_REASSIGNED,
+                previousStage,
+                BookingStage.CONFIRMED,
+                BookingActorType.WORKER,
+                callerUserId
+        );
+
+        logger.info("SCHEDULED_REASSIGNED: bookingId={}, fromWorker={}, toWorker={}, reason={}",
+                saved.getBookingId(), cancellingWorkerId, replacement.getWorkerId(), reason);
+
+        final Booking reassignedBooking = saved;
+        runAfterCommit(() -> {
+            if (workerAvailabilityService != null) {
+                workerAvailabilityService.invalidateCalendarCache();
+            }
+            notificationService.notifyBookingConfirmed(reassignedBooking);
+        });
+
+        return saved;
+    }
+
+    private void runAfterCommit(Runnable action) {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            action.run();
+                        }
+                    });
+        } else {
+            action.run();
+        }
     }
 
     private void invalidateSlotCache(UUID serviceId, java.time.LocalDate date) {
