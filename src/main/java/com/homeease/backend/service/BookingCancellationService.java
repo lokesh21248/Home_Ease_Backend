@@ -71,16 +71,6 @@ public class BookingCancellationService {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
 
-        if (booking.getStatus() == BookingStage.COMPLETED) {
-            throw new IllegalStateException("Completed bookings cannot be cancelled.");
-        }
-        if (booking.getStatus() == BookingStage.IN_PROGRESS) {
-            throw new IllegalStateException("Service is already in progress and cannot be cancelled directly. Please contact support.");
-        }
-        if (booking.getStatus() == BookingStage.CANCELLED) {
-            return mapToResponse(booking); // Idempotent
-        }
-
         User caller = userRepository.findById(callerUserId).orElse(null);
         boolean isCustomer = booking.getUser() != null && booking.getUser().getUserId().equals(callerUserId);
         boolean isWorker = booking.getWorker() != null && booking.getWorker().getUser() != null &&
@@ -89,6 +79,16 @@ public class BookingCancellationService {
 
         if (!isCustomer && !isWorker && !isAdmin) {
             throw new SecurityException("User " + callerUserId + " is not authorized to cancel booking " + bookingId);
+        }
+
+        if (booking.getStatus() == BookingStage.COMPLETED) {
+            throw new IllegalStateException("Completed bookings cannot be cancelled.");
+        }
+        if (booking.getStatus() == BookingStage.IN_PROGRESS) {
+            throw new IllegalStateException("Service is already in progress and cannot be cancelled directly. Please contact support.");
+        }
+        if (booking.getStatus() == BookingStage.CANCELLED) {
+            return mapToResponse(booking); // Idempotent for authorized participants only
         }
 
         // Scheduled worker cancellation requires a mandatory reason and attempts controlled reassignment
