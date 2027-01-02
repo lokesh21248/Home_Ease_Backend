@@ -274,11 +274,6 @@ public class TrackingService {
         if (fixes.size() > 120) {
             throw new IllegalArgumentException("fixes batch exceeds maximum of 120 buffered points");
         }
-        Booking batchBooking = bookingRepository.findById(bookingId).orElse(null);
-        if (batchBooking != null && batchBooking.getBookingType() == BookingType.SCHEDULED) {
-            throw new TrackingApiException(TrackingApiException.Code.INVALID_BOOKING_STATE,
-                    "Live tracking is disabled for scheduled bookings.");
-        }
 
         List<LocationUpdateRequest> sorted = new ArrayList<>(fixes);
         sorted.removeIf(Objects::isNull);
@@ -692,9 +687,6 @@ public class TrackingService {
         if (bookingId == null || state == null || state == DeviceGpsState.OK || state == DeviceGpsState.UNKNOWN) {
             return;
         }
-        if (facts != null && facts.bookingType() == BookingType.SCHEDULED) {
-            return;
-        }
         trackingMetrics.recordDeviceGpsDisabled();
 
         UUID workerUserId = facts != null && facts.workerUserId() != null ? facts.workerUserId() : reporterUserId;
@@ -760,13 +752,6 @@ public class TrackingService {
         if (bookingId == null) {
             return;
         }
-        Booking booking = bookingRepository.findById(bookingId).orElse(null);
-        if (booking != null && booking.getBookingType() == BookingType.SCHEDULED) {
-            clearLocalTrackingState(bookingId);
-            evictRouteCache(bookingId);
-            deleteStrayTrackingKeysSilently(bookingId);
-            return;
-        }
         TrackingSessionDto previous = getSession(bookingId);
         UUID customerId = previous != null ? previous.getCustomerUserId() : null;
 
@@ -801,14 +786,9 @@ public class TrackingService {
     }
 
     public TrackingSessionDto handleArrival(UUID bookingId, UUID workerUserId) {
-        Booking booking = bookingRepository.findById(bookingId).orElse(null);
-        if (booking != null && booking.getBookingType() == BookingType.SCHEDULED) {
-            clearLocalTrackingState(bookingId);
-            evictRouteCache(bookingId);
-            return null;
-        }
         TrackingSessionDto session = getSession(bookingId);
         if (session == null) {
+            Booking booking = bookingRepository.findById(bookingId).orElse(null);
             if (booking != null) {
                 session = createTrackingSession(booking);
             }
@@ -884,13 +864,6 @@ public class TrackingService {
     }
 
     public TrackingSessionDto stopTracking(UUID bookingId, String reason) {
-        Booking booking = bookingRepository.findById(bookingId).orElse(null);
-        if (booking != null && booking.getBookingType() == BookingType.SCHEDULED) {
-            clearLocalTrackingState(bookingId);
-            evictRouteCache(bookingId);
-            deleteStrayTrackingKeysSilently(bookingId);
-            return null;
-        }
         TrackingSessionDto session = getSession(bookingId);
         if (session == null) {
             session = TrackingSessionDto.builder()
@@ -1195,7 +1168,7 @@ public class TrackingService {
                 return;
             }
             Booking booking = bookingRepository.findById(bookingId).orElse(null);
-            if (booking == null || booking.getBookingType() == BookingType.SCHEDULED) {
+            if (booking == null) {
                 return;
             }
             if (!hasCustomer && booking.getUser() != null) {
@@ -1212,7 +1185,6 @@ public class TrackingService {
                 map.put("customerLng", booking.getUserLng());
             }
             map.put("bookingId", bookingId.toString());
-            map.put("bookingType", booking.getBookingType() != null ? booking.getBookingType().name() : BookingType.INSTANT.name());
             redisTemplate.opsForValue().set(
                     REDIS_ASSIGNMENT_PREFIX + bookingId,
                     objectMapper.writeValueAsString(map),
@@ -1220,19 +1192,6 @@ public class TrackingService {
             logger.info("Restored participant identity in tracking assignment for booking {}", bookingId);
         } catch (Exception e) {
             logger.warn("Could not restore tracking assignment identity for booking {}: {}", bookingId, e.getMessage());
-        }
-    }
-
-    private void deleteStrayTrackingKeysSilently(UUID bookingId) {
-        try {
-            redisTemplate.delete(REDIS_SESSION_PREFIX + bookingId);
-            redisTemplate.delete(REDIS_ASSIGNMENT_PREFIX + bookingId);
-            redisTemplate.delete(REDIS_BOOKING_PREFIX + bookingId);
-            redisTemplate.delete(REDIS_HOMEEASE_LOCATION_PREFIX + bookingId + REDIS_HOMEEASE_LOCATION_SUFFIX);
-            redisTemplate.delete(REDIS_HOMEEASE_LOCATION_PREFIX + bookingId + REDIS_HOMEEASE_ROUTE_SUFFIX);
-            redisTemplate.delete(REDIS_SEQ_PREFIX + bookingId);
-            redisTemplate.delete(REDIS_DEVICE_PREFIX + bookingId);
-        } catch (Exception ignored) {
         }
     }
 
@@ -1245,7 +1204,6 @@ public class TrackingService {
                 });
             }
             map.put("bookingId", bookingId.toString());
-            map.putIfAbsent("bookingType", BookingType.INSTANT.name());
             map.put("status", status);
             map.put("trackingActive", trackingActive);
             map.put("updatedAt", Instant.now().toString());

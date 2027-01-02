@@ -142,9 +142,9 @@ public class TrackingSnapshotService {
         body.put("lastUpdateAt", fix.map(x -> Instant.ofEpochMilli(x.receivedAtMs()).toString()).orElse(null));
         body.put("lastUpdateAgeSeconds", r.lastFixAgeMs() == null ? null : r.lastFixAgeMs() / 1000);
         body.put("deviceGpsState", device.name());
-        body.put("recommendedPollIntervalMs", isScheduled ? null : 6000);
-        body.put("recommendedUploadIntervalMs", isScheduled ? null : (r.phase() == TrackingPhase.PARTNER_NEARBY ? 3000 : 5000));
-        body.put("recommendedAnimationMs", isScheduled ? null : (r.phase() == TrackingPhase.PARTNER_NEARBY ? 650 : 850));
+        body.put("recommendedPollIntervalMs", 6000);
+        body.put("recommendedUploadIntervalMs", r.phase() == TrackingPhase.PARTNER_NEARBY ? 3000 : 5000);
+        body.put("recommendedAnimationMs", r.phase() == TrackingPhase.PARTNER_NEARBY ? 650 : 850);
         body.put("retryBackoffSeconds", RetryBackoffPolicy.scheduleSeconds());
 
         if (fix.isPresent()) {
@@ -190,20 +190,8 @@ public class TrackingSnapshotService {
     }
 
     public Map<String, Object> history(UUID bookingId, VerifiedCaller caller, int limit) {
-        BookingFacts f = requireParticipant(bookingId, caller);
+        requireParticipant(bookingId, caller);
         int bounded = Math.max(1, Math.min(limit, 2_000));
-        if (f.bookingType() == BookingType.SCHEDULED) {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("bookingId", bookingId);
-            body.put("bookingType", BookingType.SCHEDULED.name());
-            body.put("trackingDisabled", true);
-            body.put("trackingDisabledReason", "SCHEDULED_BOOKING");
-            body.put("count", 0);
-            body.put("limit", bounded);
-            body.put("source", "disabled");
-            body.put("points", List.of());
-            return body;
-        }
         List<Map<String, Object>> points = historyRepository.findForBooking(bookingId, PageRequest.of(0, bounded))
                 .stream()
                 .map(h -> {

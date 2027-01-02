@@ -32,7 +32,7 @@ public class TrackingStompSecurityInterceptor implements ChannelInterceptor {
     private static final Logger logger = LoggerFactory.getLogger(TrackingStompSecurityInterceptor.class);
 
     public static final String ATTR_VERIFIED = "tracking.jwtVerified";
-    public static final String ATTR_ROLE = "tracking.role";
+    static final String ATTR_ROLE = "tracking.role";
 
     private static final String[] BOOKING_TOPIC_PREFIXES = {
             "/topic/tracking/", "/topic/track/", "/topic/tracking.", "/topic/track.",

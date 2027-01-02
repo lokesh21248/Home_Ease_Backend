@@ -1274,46 +1274,42 @@ public class BookingAssignmentService {
         // Broadcast arrival status to customer & worker
         broadcastBookingUpdate(booking, "WORKER_ARRIVED");
 
-        // Scheduled bookings never use live travel tracking, tracking:assignment Redis keys,
-        // or /topic/tracking/* broadcasts. Preserve live tracking teardown strictly for INSTANT.
-        if (booking.getBookingType() != BookingType.SCHEDULED) {
-            // F1 Fix: Update tracking:assignment Redis key to ARRIVED status
-            // trackingActive is explicitly false so customer tracking stops immediately
-            try {
-                String assignmentKey = "tracking:assignment:" + bookingId;
-                String existingJson = redisTemplate.opsForValue().get(assignmentKey);
-                java.util.Map<String, Object> map = new java.util.HashMap<>();
-                if (existingJson != null && !existingJson.isBlank()) {
-                    map = objectMapper.readValue(existingJson,
-                            new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {
-                            });
-                }
-                map.put("status", "ARRIVED");
-                map.put("arrivedAt", arrivedAt.toString());
-                map.put("trackingActive", false);
-                redisTemplate.opsForValue().set(assignmentKey, objectMapper.writeValueAsString(map), Duration.ofHours(24));
-
-                // Broadcast ARRIVED tracking event so customer app reacts instantly via
-                // WebSocket
-                java.util.Map<String, Object> event = new java.util.HashMap<>();
-                event.put("bookingId", bookingId.toString());
-                event.put("status", "ARRIVED");
-                event.put("trackingActive", false);
-                event.put("message", "Partner has arrived at your location.");
-                messagingTemplate.convertAndSend("/topic/track/" + bookingId, event);
-                messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, event);
-            } catch (Exception e) {
-                logger.warn("Redis tracking assignment ARRIVED update failed for booking {}: {}", bookingId,
-                        e.getMessage());
+        // F1 Fix: Update tracking:assignment Redis key to ARRIVED status
+        // trackingActive is explicitly false so customer tracking stops immediately
+        try {
+            String assignmentKey = "tracking:assignment:" + bookingId;
+            String existingJson = redisTemplate.opsForValue().get(assignmentKey);
+            java.util.Map<String, Object> map = new java.util.HashMap<>();
+            if (existingJson != null && !existingJson.isBlank()) {
+                map = objectMapper.readValue(existingJson,
+                        new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {
+                        });
             }
+            map.put("status", "ARRIVED");
+            map.put("arrivedAt", arrivedAt.toString());
+            map.put("trackingActive", false);
+            redisTemplate.opsForValue().set(assignmentKey, objectMapper.writeValueAsString(map), Duration.ofHours(24));
 
-            // Authoritative tracking auto-stop & session transition to ARRIVED
-            if (trackingService != null) {
-                try {
-                    trackingService.handleArrival(bookingId, workerUserId);
-                } catch (Exception e) {
-                    logger.warn("TrackingService handleArrival failed for booking {}: {}", bookingId, e.getMessage());
-                }
+            // Broadcast ARRIVED tracking event so customer app reacts instantly via
+            // WebSocket
+            java.util.Map<String, Object> event = new java.util.HashMap<>();
+            event.put("bookingId", bookingId.toString());
+            event.put("status", "ARRIVED");
+            event.put("trackingActive", false);
+            event.put("message", "Partner has arrived at your location.");
+            messagingTemplate.convertAndSend("/topic/track/" + bookingId, event);
+            messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, event);
+        } catch (Exception e) {
+            logger.warn("Redis tracking assignment ARRIVED update failed for booking {}: {}", bookingId,
+                    e.getMessage());
+        }
+
+        // Authoritative tracking auto-stop & session transition to ARRIVED
+        if (trackingService != null) {
+            try {
+                trackingService.handleArrival(bookingId, workerUserId);
+            } catch (Exception e) {
+                logger.warn("TrackingService handleArrival failed for booking {}: {}", bookingId, e.getMessage());
             }
         }
 
@@ -2339,13 +2335,9 @@ public class BookingAssignmentService {
     }
 
     private void cacheTrackingAssignment(Booking booking, Worker worker) {
-        if (booking == null || booking.getBookingType() == BookingType.SCHEDULED) {
-            return;
-        }
         try {
             Map<String, Object> assignment = new HashMap<>();
             assignment.put("bookingId", booking.getBookingId().toString());
-            assignment.put("bookingType", booking.getBookingType() != null ? booking.getBookingType().name() : BookingType.INSTANT.name());
             assignment.put("workerId", worker.getWorkerId().toString());
             assignment.put("userId", worker.getUser() != null ? worker.getUser().getUserId().toString() : "");
             assignment.put("customerId", booking.getUser() != null ? booking.getUser().getUserId().toString() : "");

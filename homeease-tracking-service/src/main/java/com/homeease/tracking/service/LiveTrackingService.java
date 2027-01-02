@@ -565,14 +565,6 @@ public class LiveTrackingService {
                     throw new SecurityException("Authenticated user is not assigned to booking " + bookingId);
                 }
 
-                if ("SCHEDULED".equalsIgnoreCase(assignmentNode.path("bookingType").asText(""))) {
-                    evictBookingState(bookingId);
-                    trackingMetrics.recordRejected("inactive");
-                    logger.info("[TRACKING_DIAG] stage=SCHEDULED_NO_TRACKING bookingId={}", bookingId);
-                    throw new TrackingNotActiveException("SCHEDULED_NO_TRACKING",
-                            "Live tracking is disabled for scheduled bookings.");
-                }
-
                 String bookingStatus = assignmentNode.path("status").asText("").trim();
                 String normalizedStatus = bookingStatus.toUpperCase(Locale.ROOT);
                 boolean trackingActiveFlag = assignmentNode.has("trackingActive")
@@ -1331,15 +1323,6 @@ public class LiveTrackingService {
                         !callerId.equalsIgnoreCase(assignmentNode.path("userId").asText("")) &&
                         !callerId.equalsIgnoreCase(assignmentNode.path("workerId").asText(""))) {
                     throw new SecurityException("Caller is no longer assigned to this booking");
-                }
-                if ("SCHEDULED".equalsIgnoreCase(assignmentNode.path("bookingType").asText(""))) {
-                    evictBookingState(bookingId);
-                    return LocationPayload.builder()
-                            .bookingId(bookingId)
-                            .trackingActive(false)
-                            .status("SCHEDULED_NO_TRACKING")
-                            .message("Live tracking is disabled for scheduled bookings.")
-                            .build();
                 }
                 String status = assignmentNode.path("status").asText("").trim();
                 String normalizedStatus = status.toUpperCase(Locale.ROOT);

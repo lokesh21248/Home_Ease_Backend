@@ -532,11 +532,7 @@ class FullApplicationBookingFlowPostgresTest {
         // browsing and slot selection need no sign-in at all
         mockMvc.perform(get("/api/v1/services")).andExpect(status().isOk());
         mockMvc.perform(get("/api/v1/serviceability/check").param("pincode", PINCODE)).andExpect(status().isOk());
-        java.time.LocalDate nextWorkday = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")).plusDays(1);
-        if (nextWorkday.getDayOfWeek() == java.time.DayOfWeek.SUNDAY) {
-            nextWorkday = nextWorkday.plusDays(1);
-        }
-        String tomorrow = nextWorkday.toString();
+        String tomorrow = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")).plusDays(1).toString();
         mockMvc.perform(get("/api/v1/slots").param("serviceId", f.service().getServiceId().toString())
                 .param("pincode", PINCODE).param("date", tomorrow)).andExpect(status().isOk());
         mockMvc.perform(post("/api/v1/slot-holds").contentType(MediaType.APPLICATION_JSON)

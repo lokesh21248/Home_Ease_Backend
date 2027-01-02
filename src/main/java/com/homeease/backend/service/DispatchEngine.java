@@ -253,30 +253,25 @@ public class DispatchEngine {
                 "Worker " + worker.getUser().getFullName() + " accepted your booking request. Your 4-digit start PIN appears in the app when your partner arrives."
         );
 
-        // Cache active tracking assignment in Redis for live tracking verification (INSTANT bookings only)
-        if (booking.getBookingType() != com.homeease.backend.model.enums.BookingType.SCHEDULED) {
-            try {
-                Map<String, Object> assignment = new HashMap<>();
-                assignment.put("bookingId", bookingId.toString());
-                assignment.put("bookingType", booking.getBookingType() != null
-                        ? booking.getBookingType().name()
-                        : com.homeease.backend.model.enums.BookingType.INSTANT.name());
-                assignment.put("workerId", worker.getWorkerId().toString());
-                assignment.put("userId", worker.getUser().getUserId().toString());
-                assignment.put("customerId", booking.getUser().getUserId().toString());
-                assignment.put("status", "ACCEPTED");
-                assignment.put("trackingActive", false);
-                assignment.put("acceptedAt", Instant.now().toString());
-                if (booking.getUserLocation() != null) {
-                    assignment.put("customerLat", booking.getUserLocation().getY());
-                    assignment.put("customerLng", booking.getUserLocation().getX());
-                }
-
-                String json = objectMapper.writeValueAsString(assignment);
-                redisTemplate.opsForValue().set("tracking:assignment:" + bookingId, json, java.time.Duration.ofHours(24));
-            } catch (Exception e) {
-                logger.warn("Could not cache active booking tracking assignment in Redis for booking {}: {}", bookingId, e.getMessage());
+        // Cache active tracking assignment in Redis for live tracking verification
+        try {
+            Map<String, Object> assignment = new HashMap<>();
+            assignment.put("bookingId", bookingId.toString());
+            assignment.put("workerId", worker.getWorkerId().toString());
+            assignment.put("userId", worker.getUser().getUserId().toString());
+            assignment.put("customerId", booking.getUser().getUserId().toString());
+            assignment.put("status", "ACCEPTED");
+            assignment.put("trackingActive", false);
+            assignment.put("acceptedAt", Instant.now().toString());
+            if (booking.getUserLocation() != null) {
+                assignment.put("customerLat", booking.getUserLocation().getY());
+                assignment.put("customerLng", booking.getUserLocation().getX());
             }
+
+            String json = objectMapper.writeValueAsString(assignment);
+            redisTemplate.opsForValue().set("tracking:assignment:" + bookingId, json, java.time.Duration.ofHours(24));
+        } catch (Exception e) {
+            logger.warn("Could not cache active booking tracking assignment in Redis for booking {}: {}", bookingId, e.getMessage());
         }
 
         return booking;

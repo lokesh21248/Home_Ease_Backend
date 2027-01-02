@@ -257,15 +257,9 @@ public class InstantAcceptService {
     }
 
     private void cacheTrackingAssignment(Booking booking, Worker worker) {
-        if (booking == null || booking.getBookingType() == com.homeease.backend.model.enums.BookingType.SCHEDULED) {
-            return;
-        }
         try {
             Map<String, Object> assignment = new HashMap<>();
             assignment.put("bookingId", booking.getBookingId().toString());
-            assignment.put("bookingType", booking.getBookingType() != null
-                    ? booking.getBookingType().name()
-                    : com.homeease.backend.model.enums.BookingType.INSTANT.name());
             assignment.put("workerId", worker.getWorkerId().toString());
             assignment.put("userId", worker.getUser() != null ? worker.getUser().getUserId().toString() : "");
             assignment.put("customerId", booking.getUser() != null ? booking.getUser().getUserId().toString() : "");

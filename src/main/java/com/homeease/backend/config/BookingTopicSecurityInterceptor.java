@@ -1,6 +1,5 @@
 package com.homeease.backend.config;
 
-import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.routing.BookingRouteContextLoader;
 import com.homeease.backend.routing.RouteContext;
 import com.homeease.backend.security.JwtService;
@@ -101,21 +100,6 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
         if (destination.startsWith("/app/track") && verifiedUser(accessor) == null) {
             throw new SecurityException("A verified sign-in is required to send location updates.");
         }
-        if (destination.startsWith("/app/track")) {
-            Matcher m = UUID_PATTERN.matcher(destination);
-            if (m.find()) {
-                try {
-                    UUID bookingId = UUID.fromString(m.group());
-                    Optional<RouteContext> ctx = contextLoader.getObject().load(bookingId);
-                    if (ctx.isPresent() && ctx.get().bookingType() == BookingType.SCHEDULED) {
-                        log.warn("Rejected client SEND to live tracking destination '{}' for scheduled booking {}",
-                                destination, bookingId);
-                        throw new SecurityException("Live tracking is disabled for scheduled bookings.");
-                    }
-                } catch (IllegalArgumentException ignored) {
-                }
-            }
-        }
     }
 
     private void authorizePartnerTopic(StompHeaderAccessor accessor, String segment) {
@@ -182,8 +166,7 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
             // one booking credential, that booking's topics, nothing else
             for (String family : BOOKING_FAMILIES) {
                 if (destination.equalsIgnoreCase(family + scope)) {
-                    boolean trackingTopic = isLiveTrackingTopicFamily(family);
-                    authorizeBookingTopic(accessor, scope.toString(), trackingTopic);
+                    authorizeBookingTopic(accessor, scope.toString());
                     return;
                 }
             }
@@ -221,7 +204,7 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
                 String sub = destination.substring(family.length()).trim();
                 Matcher m = UUID_PATTERN.matcher(sub);
                 String bookingIdRaw = m.find() ? m.group() : sub;
-                authorizeBookingTopic(accessor, bookingIdRaw, isLiveTrackingTopicFamily(family));
+                authorizeBookingTopic(accessor, bookingIdRaw);
                 return;
             }
         }
@@ -258,11 +241,7 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
         return -1;
     }
 
-    private static boolean isLiveTrackingTopicFamily(String family) {
-        return "/topic/tracking/".equals(family) || "/topic/track/".equals(family);
-    }
-
-    private void authorizeBookingTopic(StompHeaderAccessor accessor, String bookingIdRaw, boolean trackingTopic) {
+    private void authorizeBookingTopic(StompHeaderAccessor accessor, String bookingIdRaw) {
         UUID user = verifiedUser(accessor);
         if (user == null) {
             throw new SecurityException("A verified sign-in is required to subscribe to booking updates.");
@@ -273,15 +252,10 @@ public class BookingTopicSecurityInterceptor implements ChannelInterceptor {
         } catch (IllegalArgumentException e) {
             throw new SecurityException("Unknown booking topic.");
         }
-        boolean isAdmin = Boolean.TRUE.equals(accessor.getSessionAttributes().get(ATTR_ADMIN));
-        Optional<RouteContext> ctx = contextLoader.getObject().load(bookingId);
-        if (trackingTopic && ctx.isPresent() && ctx.get().bookingType() == BookingType.SCHEDULED) {
-            log.warn("Denied live tracking topic subscription for scheduled booking {} (user {})", bookingId, user);
-            throw new SecurityException("Live tracking is disabled for scheduled bookings.");
-        }
-        if (isAdmin) {
+        if (Boolean.TRUE.equals(accessor.getSessionAttributes().get(ATTR_ADMIN))) {
             return;
         }
+        Optional<RouteContext> ctx = contextLoader.getObject().load(bookingId);
         boolean participant = ctx.isPresent()
                 && (user.equals(ctx.get().customerUserId())
                 || user.equals(ctx.get().workerUserId())
