@@ -1,5 +1,7 @@
 package com.homeease.backend.service;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homeease.backend.dto.BookingDto.AvailableDateDto;
 import com.homeease.backend.dto.BookingDto.AvailableSlotDto;
 import com.homeease.backend.dto.WorkerDto.*;
@@ -58,6 +60,15 @@ public class WorkerAvailabilityService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ServiceDurationRepository serviceDurationRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkerDateAvailabilityRepository dateAvailabilityRepository;
+
+    private final ObjectMapper dateSlotMapper = new ObjectMapper();
+
+    void setDateAvailabilityRepository(WorkerDateAvailabilityRepository dateAvailabilityRepository) {
+        this.dateAvailabilityRepository = dateAvailabilityRepository;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public WorkerAvailabilityService(WorkerAvailabilityRepository availabilityRepository,
@@ -169,7 +180,162 @@ public class WorkerAvailabilityService {
             availabilityRepository.save(wa);
         }
 
+        scheduleCalendarCacheInvalidationAfterCommit();
         return getWorkerAvailability(workerId);
+    }
+
+    /**
+     * Get per-date slot availability overrides for a worker.
+     */
+    @Transactional(readOnly = true)
+    public List<DateAvailabilityResponse> getWorkerDateAvailability(UUID workerId, LocalDate startDate, LocalDate endDate) {
+        if (dateAvailabilityRepository == null) {
+            return Collections.emptyList();
+        }
+        LocalDate effectiveStart = startDate != null ? startDate : LocalDate.now(IST_ZONE);
+        LocalDate effectiveEnd = endDate != null ? endDate : effectiveStart.plusDays(30);
+        if (effectiveEnd.isBefore(effectiveStart)) {
+            throw new IllegalArgumentException("endDate cannot be before startDate.");
+        }
+        return dateAvailabilityRepository
+                .findByWorker_WorkerIdAndAvailabilityDateBetweenOrderByAvailabilityDateAsc(
+                        workerId, effectiveStart, effectiveEnd)
+                .stream()
+                .map(this::toDateAvailabilityResponse)
+                .toList();
+    }
+
+    /**
+     * Persist per-date slot windows (or explicitly clear a single date) and invalidate calendar cache after commit.
+     */
+    @Transactional
+    public DateAvailabilityResponse saveWorkerDateAvailability(
+            UUID workerId, LocalDate date, DateAvailabilityRequest request) {
+        if (dateAvailabilityRepository == null) {
+            throw new IllegalStateException("Per-date availability storage is not configured.");
+        }
+        if (date == null) {
+            throw new IllegalArgumentException("Availability date is required.");
+        }
+        Worker worker = workerRepository.findById(workerId)
+                .orElseThrow(() -> new ResourceNotFoundException("Worker not found: " + workerId));
+
+        List<DateSlotWindowDto> rawSlots = (request != null && request.getSlots() != null)
+                ? request.getSlots()
+                : Collections.emptyList();
+
+        List<DateSlotWindowDto> normalized = new ArrayList<>();
+        for (DateSlotWindowDto slot : rawSlots) {
+            if (slot == null) continue;
+            LocalTime s = parseStrictTime(slot.getStartTime(), "startTime");
+            LocalTime e = parseStrictTime(slot.getEndTime(), "endTime");
+            if (!s.isBefore(e)) {
+                throw new IllegalArgumentException(
+                        "Invalid slot window: startTime (" + s + ") must be before endTime (" + e + ").");
+            }
+            normalized.add(DateSlotWindowDto.builder()
+                    .startTime(s.format(TIME_24_FORMATTER))
+                    .endTime(e.format(TIME_24_FORMATTER))
+                    .build());
+        }
+        normalized.sort(Comparator.comparing(DateSlotWindowDto::getStartTime)
+                .thenComparing(DateSlotWindowDto::getEndTime));
+
+        String json;
+        try {
+            json = dateSlotMapper.writeValueAsString(normalized);
+        } catch (Exception ex) {
+            throw new IllegalStateException("Could not serialize slot windows.", ex);
+        }
+
+        WorkerDateAvailability entity = dateAvailabilityRepository
+                .findByWorker_WorkerIdAndAvailabilityDate(workerId, date)
+                .orElseGet(() -> WorkerDateAvailability.builder()
+                        .worker(worker)
+                        .availabilityDate(date)
+                        .build());
+
+        entity.setServiceId(request != null ? request.getServiceId() : null);
+        entity.setTimezone((request != null && request.getTimezone() != null && !request.getTimezone().isBlank())
+                ? request.getTimezone().trim()
+                : "Asia/Kolkata");
+        entity.setIsExplicitlyCleared(normalized.isEmpty());
+        entity.setSlotsJson(json);
+
+        WorkerDateAvailability saved = dateAvailabilityRepository.save(entity);
+        scheduleCalendarCacheInvalidationAfterCommit();
+        return toDateAvailabilityResponse(saved);
+    }
+
+    private DateAvailabilityResponse toDateAvailabilityResponse(WorkerDateAvailability entity) {
+        return DateAvailabilityResponse.builder()
+                .dateAvailabilityId(entity.getDateAvailabilityId())
+                .date(entity.getAvailabilityDate().toString())
+                .serviceId(entity.getServiceId())
+                .timezone(entity.getTimezone())
+                .isExplicitlyCleared(Boolean.TRUE.equals(entity.getIsExplicitlyCleared()))
+                .slots(parseSlotWindows(entity.getSlotsJson()))
+                .updatedAt(entity.getUpdatedAt())
+                .build();
+    }
+
+    private List<DateSlotWindowDto> parseSlotWindows(String json) {
+        if (json == null || json.isBlank()) {
+            return Collections.emptyList();
+        }
+        try {
+            List<DateSlotWindowDto> parsed = dateSlotMapper.readValue(
+                    json, new TypeReference<List<DateSlotWindowDto>>() {});
+            return parsed != null ? parsed : Collections.emptyList();
+        } catch (Exception ex) {
+            logger.warn("Could not parse worker_date_availability.slots_json: {}", ex.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private LocalTime parseStrictTime(String raw, String fieldName) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException(fieldName + " is required in HH:mm format.");
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() == 5) {
+            try {
+                return LocalTime.parse(trimmed, TIME_24_FORMATTER);
+            } catch (Exception ignored) {
+                throw new IllegalArgumentException("Invalid " + fieldName + " format: " + raw + " (expected HH:mm).");
+            }
+        }
+        try {
+            return LocalTime.parse(trimmed);
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("Invalid " + fieldName + " format: " + raw + " (expected HH:mm).");
+        }
+    }
+
+    private boolean isWindowCoveredByDateSlots(List<DateSlotWindowDto> slots, LocalTime start, LocalTime end) {
+        for (DateSlotWindowDto slot : slots) {
+            if (slot == null) continue;
+            LocalTime ws = parseTime(slot.getStartTime(), null);
+            LocalTime we = parseTime(slot.getEndTime(), null);
+            if (ws != null && we != null && !start.isBefore(ws) && !end.isAfter(we)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void scheduleCalendarCacheInvalidationAfterCommit() {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            invalidateCalendarCache();
+                        }
+                    });
+        } else {
+            invalidateCalendarCache();
+        }
     }
 
     /**
@@ -208,6 +374,7 @@ public class WorkerAvailabilityService {
                 .build();
 
         timeOff = timeOffRepository.save(timeOff);
+        scheduleCalendarCacheInvalidationAfterCommit();
 
         return TimeOffResponse.builder()
                 .timeOffId(timeOff.getTimeOffId())
@@ -229,6 +396,7 @@ public class WorkerAvailabilityService {
             throw new SecurityException("Cannot delete time-off of another worker");
         }
         timeOffRepository.delete(timeOff);
+        scheduleCalendarCacheInvalidationAfterCommit();
     }
 
     public BookingSettings getEffectiveSettings(UUID serviceId) {
@@ -478,13 +646,42 @@ public class WorkerAvailabilityService {
 
         // 6. Collect worker availability rules for this day of week
         Map<UUID, WorkerAvailability> workerAvailMap = new HashMap<>();
+        Map<UUID, WorkerDateAvailability> workerDateOverrideMap = new HashMap<>();
+        if (dateAvailabilityRepository != null && !eligibleWorkers.isEmpty()) {
+            List<UUID> eligibleIds = eligibleWorkers.stream()
+                    .map(Worker::getWorkerId)
+                    .filter(Objects::nonNull)
+                    .toList();
+            List<WorkerDateAvailability> overrides = dateAvailabilityRepository
+                    .findByWorker_WorkerIdInAndAvailabilityDate(eligibleIds, date);
+            if (overrides != null) {
+                for (WorkerDateAvailability wda : overrides) {
+                    if (wda != null && wda.getWorker() != null && wda.getWorker().getWorkerId() != null) {
+                        workerDateOverrideMap.put(wda.getWorker().getWorkerId(), wda);
+                    }
+                }
+            }
+        }
         for (Worker w : eligibleWorkers) {
-            Optional<WorkerAvailability> waOpt = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(w.getWorkerId(), dayOfWeek);
+            UUID wId = w.getWorkerId();
+            WorkerDateAvailability dateOverride = workerDateOverrideMap.get(wId);
+            if (dateOverride != null) {
+                if (!Boolean.TRUE.equals(dateOverride.getIsExplicitlyCleared())
+                        && !parseSlotWindows(dateOverride.getSlotsJson()).isEmpty()) {
+                    workerAvailMap.put(wId, WorkerAvailability.builder()
+                            .worker(w)
+                            .dayOfWeek(dayOfWeek)
+                            .isAvailable(true)
+                            .build());
+                }
+                continue;
+            }
+            Optional<WorkerAvailability> waOpt = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(wId, dayOfWeek);
             if (waOpt.isPresent() && Boolean.TRUE.equals(waOpt.get().getIsAvailable())) {
-                workerAvailMap.put(w.getWorkerId(), waOpt.get());
+                workerAvailMap.put(wId, waOpt.get());
             } else if (waOpt.isEmpty() && dayOfWeek <= 6) {
                 // Default schedule if unconfigured
-                workerAvailMap.put(w.getWorkerId(), WorkerAvailability.builder()
+                workerAvailMap.put(wId, WorkerAvailability.builder()
                         .worker(w)
                         .dayOfWeek(dayOfWeek)
                         .isAvailable(true)
@@ -574,15 +771,25 @@ public class WorkerAvailabilityService {
             int availableCount = 0;
             if (!isBusinessBreak && !isBlockedWindow) {
                 for (UUID workerId : activeWorkerIds) {
-                    WorkerAvailability wa = workerAvailMap.get(workerId);
-                    // Check if slot falls in worker's shift
-                    if (slotStart.isBefore(wa.getStartTime()) || slotEnd.isAfter(wa.getEndTime())) {
-                        continue;
-                    }
-                    // Check if slot overlaps with worker's break
-                    if (wa.getBreakStartTime() != null && wa.getBreakEndTime() != null) {
-                        if (slotStart.isBefore(wa.getBreakEndTime()) && slotEnd.isAfter(wa.getBreakStartTime())) {
+                    WorkerDateAvailability dateOverride = workerDateOverrideMap.get(workerId);
+                    if (dateOverride != null) {
+                        List<DateSlotWindowDto> savedWindows = parseSlotWindows(dateOverride.getSlotsJson());
+                        if (Boolean.TRUE.equals(dateOverride.getIsExplicitlyCleared())
+                                || savedWindows.isEmpty()
+                                || !isWindowCoveredByDateSlots(savedWindows, slotStart, slotEnd)) {
                             continue;
+                        }
+                    } else {
+                        WorkerAvailability wa = workerAvailMap.get(workerId);
+                        // Check if slot falls in worker's shift
+                        if (slotStart.isBefore(wa.getStartTime()) || slotEnd.isAfter(wa.getEndTime())) {
+                            continue;
+                        }
+                        // Check if slot overlaps with worker's break
+                        if (wa.getBreakStartTime() != null && wa.getBreakEndTime() != null) {
+                            if (slotStart.isBefore(wa.getBreakEndTime()) && slotEnd.isAfter(wa.getBreakStartTime())) {
+                                continue;
+                            }
                         }
                     }
                     // Buffer-aware check against worker's active bookings
@@ -681,9 +888,31 @@ public class WorkerAvailabilityService {
                     "Partner has blocked time off on " + date + "."));
         }
 
-        // 2. Weekly schedule
+        // 1b. Per-date slot override (takes precedence over recurring weekly schedule for this specific date)
+        boolean matchedDateOverride = false;
+        if (dateAvailabilityRepository != null) {
+            Optional<WorkerDateAvailability> dateOverrideOpt =
+                    dateAvailabilityRepository.findByWorker_WorkerIdAndAvailabilityDate(workerId, date);
+            if (dateOverrideOpt.isPresent()) {
+                WorkerDateAvailability wda = dateOverrideOpt.get();
+                List<DateSlotWindowDto> windows = parseSlotWindows(wda.getSlotsJson());
+                if (Boolean.TRUE.equals(wda.getIsExplicitlyCleared()) || windows.isEmpty()) {
+                    return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                            "Partner has no available slots configured on " + date + "."));
+                }
+                if (!isWindowCoveredByDateSlots(windows, startTime, endTime)) {
+                    return Optional.of(new com.homeease.backend.exception.ScheduleConflictException(
+                            "Requested time is outside partner's selected slots on " + date + "."));
+                }
+                matchedDateOverride = true;
+            }
+        }
+
+        // 2. Weekly schedule (used when no per-date override exists for this date)
         int dayOfWeek = date.getDayOfWeek().getValue();
-        Optional<WorkerAvailability> waOpt = availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(workerId, dayOfWeek);
+        Optional<WorkerAvailability> waOpt = matchedDateOverride
+                ? Optional.empty()
+                : availabilityRepository.findByWorker_WorkerIdAndDayOfWeek(workerId, dayOfWeek);
         if (waOpt.isPresent()) {
             WorkerAvailability wa = waOpt.get();
             if (!Boolean.TRUE.equals(wa.getIsAvailable())) {

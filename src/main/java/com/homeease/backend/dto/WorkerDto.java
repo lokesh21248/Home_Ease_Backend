@@ -587,4 +587,44 @@ public class WorkerDto {
         private Boolean eligible;
         private List<String> rejectionReasons;
     }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class DateSlotWindowDto {
+        @NotBlank(message = "startTime is required")
+        private String startTime;
+        @NotBlank(message = "endTime is required")
+        private String endTime;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class DateAvailabilityRequest {
+        private String date;
+        private UUID serviceId;
+        private String timezone;
+        private List<DateSlotWindowDto> slots;
+    }
+
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class DateAvailabilityResponse {
+        private UUID dateAvailabilityId;
+        private String date;
+        private UUID serviceId;
+        private String timezone;
+        private Boolean isExplicitlyCleared;
+        private List<DateSlotWindowDto> slots;
+        private Instant updatedAt;
+    }
 }

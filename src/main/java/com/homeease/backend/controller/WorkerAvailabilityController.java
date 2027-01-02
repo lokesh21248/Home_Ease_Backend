@@ -120,6 +120,50 @@ public class WorkerAvailabilityController {
     }
 
     /**
+     * GET /api/v1/workers/availability/dates
+     * Fetch per-date slot availability overrides for the authenticated worker.
+     */
+    @GetMapping("/availability/dates")
+    public ResponseEntity<ApiResponse<List<DateAvailabilityResponse>>> getDateAvailability(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @RequestParam(value = "startDate", required = false) String startDate,
+            @RequestParam(value = "endDate", required = false) String endDate) {
+        LocalDate start = (startDate != null && !startDate.isBlank()) ? LocalDate.parse(startDate.trim()) : null;
+        LocalDate end = (endDate != null && !endDate.isBlank()) ? LocalDate.parse(endDate.trim()) : null;
+        Optional<UUID> workerIdOpt = findExistingWorkerId(headerUserId, queryUserId);
+        List<DateAvailabilityResponse> dates = workerIdOpt
+                .map(workerId -> availabilityService.getWorkerDateAvailability(workerId, start, end))
+                .orElseGet(List::of);
+        return ResponseEntity.ok(ApiResponse.<List<DateAvailabilityResponse>>builder()
+                .status("SUCCESS")
+                .data(dates)
+                .build());
+    }
+
+    /**
+     * PUT /api/v1/workers/availability/dates/{date}
+     * Persist exact slot windows for a single date (or clear that date with an empty slots list).
+     */
+    @PutMapping("/availability/dates/{date}")
+    public ResponseEntity<ApiResponse<DateAvailabilityResponse>> saveDateAvailability(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestHeader(value = "X-User-Id", required = false) UUID headerUserId,
+            @RequestParam(value = "userId", required = false) UUID queryUserId,
+            @PathVariable("date") String date,
+            @RequestBody(required = false) DateAvailabilityRequest request) {
+        LocalDate parsedDate = LocalDate.parse(date.trim());
+        UUID workerId = resolveOrEnsureWorkerId(headerUserId, queryUserId);
+        DateAvailabilityResponse saved = availabilityService.saveWorkerDateAvailability(workerId, parsedDate, request);
+        return ResponseEntity.ok(ApiResponse.<DateAvailabilityResponse>builder()
+                .status("SUCCESS")
+                .message("Date availability updated successfully.")
+                .data(saved)
+                .build());
+    }
+
+    /**
      * GET /api/v1/workers/time-off
      * Get blocked dates / time off.
      */
