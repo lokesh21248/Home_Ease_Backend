@@ -244,6 +244,7 @@ public class CartCheckoutService {
         if (req.getIdempotencyKey() != null && !req.getIdempotencyKey().isBlank()) {
             Optional<Booking> existing = bookingRepository.findByIdempotencyKey(req.getIdempotencyKey().trim());
             if (existing.isPresent()) {
+                IdempotentReplay.requireSameCustomer(existing.get(), userId);
                 log.info("Returning existing booking for idempotencyKey: {}", req.getIdempotencyKey());
                 return new CheckoutResult(mapToBookingResponse(existing.get()), existing.get().getBookingId(), null, false);
             }
@@ -547,9 +548,6 @@ public class CartCheckoutService {
             if (workerAvailabilityService != null) {
                 workerAvailabilityService.scheduleCalendarCacheInvalidation();
             }
-            if (bookingNotificationService != null) {
-                bookingNotificationService.notifyBookingConfirmed(booking);
-            }
         }
 
         // 9. Save Line Items & Resolve Canonical SubServices Deterministically
@@ -597,7 +595,7 @@ public class CartCheckoutService {
         BookingStatusHistory history = BookingStatusHistory.builder()
                 .booking(booking)
                 .fromStatus(null)
-                .toStatus(BookingStage.REQUESTED.name())
+                .toStatus(initialStage.name())
                 .changedBy("CUSTOMER")
                 .reason("Booking placed successfully from cart checkout.")
                 .build();
@@ -615,13 +613,18 @@ public class CartCheckoutService {
                 booking,
                 BookingEventType.BOOKING_CREATED,
                 null,
-                BookingStage.REQUESTED,
+                initialStage,
                 BookingActorType.CUSTOMER,
                 userId,
                 req.getIdempotencyKey(),
                 null,
                 null
         );
+
+        // 13b. Notify customer + assigned worker strictly after all booking rows are saved & tx commits
+        if (bType == BookingType.SCHEDULED && assignedScheduledWorker != null && bookingNotificationService != null) {
+            bookingNotificationService.notifyBookingConfirmed(booking);
+        }
 
         // 14. Clear the user's cart (worker matching runs after this transaction commits, see checkout())
         cartItemRepository.deleteByCart_CartId(cart.getCartId());

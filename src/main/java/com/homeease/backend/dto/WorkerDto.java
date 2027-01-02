@@ -474,17 +474,22 @@ public class WorkerDto {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class WorkerScheduleSlotDto {
         private UUID bookingId;
+        private UUID serviceId;
         private String serviceName;
         private String customerName;
         private String customerPhone;
         private String address;
+        private String servicePincode;
         private String timeWindow;
         private String status;
         private Instant scheduledAt;
         private Instant scheduledEndAt;
         private Integer durationMinutes;
+        private Integer confirmedDurationMinutes;
+        private Integer extendedDurationMinutes;
         private Integer workerBufferMinutes;
         private BigDecimal workerPayout;
+        private String paymentMethod;
         private String bookingType;
     }
 

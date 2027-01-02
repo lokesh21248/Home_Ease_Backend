@@ -5,6 +5,7 @@ import com.homeease.backend.model.enums.AssignmentStatus;
 import com.homeease.backend.model.enums.BookingActorType;
 import com.homeease.backend.model.enums.BookingEventType;
 import com.homeease.backend.model.enums.BookingStage;
+import com.homeease.backend.model.enums.BookingType;
 import com.homeease.backend.repository.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -77,7 +78,9 @@ public class ReassignmentService {
         booking.setWorker(null);
         booking.setStatus(BookingStage.SEARCHING);
         booking = bookingRepository.save(booking);
-        assignmentService.clearTrackingStateForReassignment(bookingId);
+        if (booking.getBookingType() != BookingType.SCHEDULED) {
+            assignmentService.clearTrackingStateForReassignment(bookingId);
+        }
 
         // 3. Append booking_event (Non-negotiable Rule #8)
         try {
@@ -100,8 +103,10 @@ public class ReassignmentService {
         // SEARCHING with no worker and no outstanding offer, which dispatchInstantBookingById accepts.
         UUID subServiceId = null;
         UUID dispatchBookingId = booking.getBookingId();
-        AfterCommit.run("reassignment dispatch " + dispatchBookingId,
-                () -> assignmentService.dispatchInstantBookingById(dispatchBookingId, subServiceId));
+        if (booking.getBookingType() != BookingType.SCHEDULED) {
+            AfterCommit.run("reassignment dispatch " + dispatchBookingId,
+                    () -> assignmentService.dispatchInstantBookingById(dispatchBookingId, subServiceId));
+        }
     }
 
     /**
@@ -114,10 +119,13 @@ public class ReassignmentService {
     public void scanAndTriggerAutomatedReassignments() {
         Instant now = Instant.now();
 
-        // Check 1: NO_TRAVEL_AT_T_MINUS_30
+        // Check 1: NO_TRAVEL_AT_T_MINUS_30 (Instant bookings only — scheduled bookings do not use live travel tracking)
         Instant tMinus30Threshold = now.plus(30, ChronoUnit.MINUTES);
         List<Booking> upcomingBookings = bookingRepository.findByStatus(BookingStage.CONFIRMED);
         for (Booking b : upcomingBookings) {
+            if (b.getBookingType() == BookingType.SCHEDULED) {
+                continue;
+            }
             if (b.getScheduledAt() != null && b.getScheduledAt().isBefore(tMinus30Threshold) && b.getWorker() != null) {
                 logger.warn("Booking {} reached T-30 without worker starting travel. Triggering reassignment.", b.getBookingId());
                 triggerReassignment(
@@ -129,10 +137,13 @@ public class ReassignmentService {
             }
         }
 
-        // Check 2: STALE_GPS_TELEMETRY
+        // Check 2: STALE_GPS_TELEMETRY (Instant bookings only)
         List<Booking> travellingBookings = bookingRepository.findByStatus(BookingStage.ON_THE_WAY);
         Instant staleGpsCutoff = now.minus(15, ChronoUnit.MINUTES);
         for (Booking b : travellingBookings) {
+            if (b.getBookingType() == BookingType.SCHEDULED) {
+                continue;
+            }
             if (b.getWorker() != null && b.getWorker().getLastLocationUpdatedAt() != null) {
                 if (b.getWorker().getLastLocationUpdatedAt().isBefore(staleGpsCutoff)) {
                     logger.warn("Booking {} worker has stale GPS (>15m). Triggering reassignment.", b.getBookingId());

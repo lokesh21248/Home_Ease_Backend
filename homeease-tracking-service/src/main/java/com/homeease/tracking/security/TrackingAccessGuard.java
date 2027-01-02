@@ -146,10 +146,13 @@ public class TrackingAccessGuard {
         if (bookingId == null || !UUID_PATTERN.matcher(bookingId).matches()) {
             throw new IllegalArgumentException("Invalid bookingId.");
         }
+        JsonNode assignment = readAssignment(bookingId);
+        if (assignment != null && "SCHEDULED".equalsIgnoreCase(assignment.path("bookingType").asText(""))) {
+            throw new SecurityException("Live tracking is disabled for scheduled bookings.");
+        }
         if (caller.isAdmin()) {
             return caller;
         }
-        JsonNode assignment = readAssignment(bookingId);
         boolean worker = assignment != null
                 && (matches(assignment, "userId", caller.userId()) || matches(assignment, "workerId", caller.userId()));
         if (!worker) {
@@ -175,10 +178,14 @@ public class TrackingAccessGuard {
         if (bookingId == null || !UUID_PATTERN.matcher(bookingId).matches()) {
             throw new IllegalArgumentException("Invalid bookingId.");
         }
+        JsonNode assignment = readAssignment(bookingId);
+        if (assignment != null && "SCHEDULED".equalsIgnoreCase(assignment.path("bookingType").asText(""))) {
+            logger.warn("Denied tracking access to scheduled booking {} for user {}", bookingId, caller.userId());
+            throw new SecurityException("Live tracking is disabled for scheduled bookings.");
+        }
         if (caller.isAdmin()) {
             return;
         }
-        JsonNode assignment = readAssignment(bookingId);
         if (assignment == null) {
             logger.warn("Denied tracking access to booking {} for user {}: no assignment record", bookingId, caller.userId());
             throw new SecurityException("You are not authorized to view live tracking for this booking.");

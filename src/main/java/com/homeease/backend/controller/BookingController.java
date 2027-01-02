@@ -726,7 +726,11 @@ public class BookingController {
             return ResponseEntity.ok(Collections.emptyList());
         }
         List<Booking> bookings = bookingRepository.findByWorker_WorkerId(worker.getWorkerId());
-        return ResponseEntity.ok(bookings.stream().map(bookingStateMachine::mapToBookingResponse).toList());
+        return ResponseEntity.ok(bookings.stream().map(b -> {
+            BookingResponse resp = bookingStateMachine.mapToBookingResponse(b);
+            resp.setPinCode(null); // Never expose customer start PIN to worker
+            return resp;
+        }).toList());
     }
 
     @GetMapping({"/workers/me/requests", "/workers/bookings/requests", "/workers/requests"})
