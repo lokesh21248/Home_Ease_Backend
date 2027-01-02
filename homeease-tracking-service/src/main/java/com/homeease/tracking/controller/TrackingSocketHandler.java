@@ -65,12 +65,23 @@ public class TrackingSocketHandler {
             @DestinationVariable("bookingId") String bookingId,
             Principal principal,
             SimpMessageHeaderAccessor headerAccessor) {
-        if (resolveVerifiedUserId(principal, headerAccessor) == null) {
+        String verifiedUserId = resolveVerifiedUserId(principal, headerAccessor);
+        if (verifiedUserId == null) {
             logger.warn("Rejected unverified STOMP snapshot request for booking {}", bookingId);
             return;
         }
-        LocationPayload latest = trackingService.getLatestLocation(bookingId);
-        if (latest != null) {
+        Map<String, Object> session = headerAccessor != null ? headerAccessor.getSessionAttributes() : null;
+        boolean isAdmin = session != null && "ADMIN".equalsIgnoreCase(
+                String.valueOf(session.get(TrackingStompSecurityInterceptor.ATTR_ROLE)));
+        LocationPayload latest;
+        try {
+            latest = trackingService.getLatestLocation(bookingId, verifiedUserId, isAdmin);
+        } catch (SecurityException e) {
+            logger.warn("Rejected unauthorized STOMP snapshot request for booking {} by {}", bookingId, verifiedUserId);
+            return;
+        }
+        if (latest != null && Boolean.TRUE.equals(latest.getTrackingActive())
+                && !"SCHEDULED_NO_TRACKING".equalsIgnoreCase(latest.getStatus())) {
             messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, latest);
             messagingTemplate.convertAndSend("/topic/track/" + bookingId, latest);
             logger.info("Sent reconnection snapshot for booking {}", bookingId);

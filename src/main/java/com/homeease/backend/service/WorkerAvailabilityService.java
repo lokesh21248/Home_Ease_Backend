@@ -1368,6 +1368,9 @@ public class WorkerAvailabilityService {
         int completed = 0;
 
         for (Booking b : todayBookings) {
+            if (b == null || b.getScheduledAt() == null) {
+                continue;
+            }
             if (b.getStatus() == BookingStage.COMPLETED) {
                 completed++;
             }
@@ -1380,24 +1383,29 @@ public class WorkerAvailabilityService {
 
             slots.add(WorkerScheduleSlotDto.builder()
                     .bookingId(b.getBookingId())
+                    .serviceId(b.getService() != null ? b.getService().getServiceId() : null)
                     .serviceName(b.getServiceNameSnapshot() != null ? b.getServiceNameSnapshot() : (b.getService() != null ? b.getService().getName() : "Service"))
                     .customerName(b.contactName() != null ? b.contactName() : "Customer")
                     .customerPhone(b.contactPhone() != null ? b.contactPhone() : "")
                     .address(b.getRecipientAddress() != null ? b.getRecipientAddress() : "Customer Doorstep")
+                    .servicePincode(b.getServicePincode())
                     .timeWindow(timeWindow)
-                    .status(b.getStatus().name())
+                    .status(b.getStatus() != null ? b.getStatus().name() : "CONFIRMED")
                     .scheduledAt(b.getScheduledAt())
                     .scheduledEndAt(b.getExpectedCompletionAt() != null ? b.getExpectedCompletionAt() : b.getScheduledEndAt())
                     .durationMinutes(b.getDurationMinutes())
+                    .confirmedDurationMinutes(b.getConfirmedDurationMinutes() != null ? b.getConfirmedDurationMinutes() : b.getDurationMinutes())
+                    .extendedDurationMinutes(b.getExtendedDurationMinutes() != null ? b.getExtendedDurationMinutes() : 0)
                     .workerBufferMinutes(b.getWorkerBufferMinutesSnapshot())
                     .workerPayout(b.getWorkerPayoutSnapshot())
+                    .paymentMethod(b.getPaymentMethod() != null ? b.getPaymentMethod().name() : null)
                     .bookingType(b.getBookingType() != null ? b.getBookingType().name() : "SCHEDULED")
                     .build());
         }
 
         return WorkerTodayScheduleResponse.builder()
                 .date(today.toString())
-                .totalJobsToday(todayBookings.size())
+                .totalJobsToday(slots.size())
                 .completedCount(completed)
                 .schedule(slots)
                 .build();
@@ -1415,7 +1423,9 @@ public class WorkerAvailabilityService {
         List<Booking> upcoming = bookingRepository.findByWorker_WorkerIdAndScheduledAtBetweenOrderByScheduledAtAsc(
                 workerId, startInstant, endInstant);
 
-        return upcoming.stream().map(b -> {
+        return upcoming.stream()
+                .filter(b -> b != null && b.getScheduledAt() != null)
+                .map(b -> {
             LocalTime start = b.getScheduledAt().atZone(IST_ZONE).toLocalTime();
             LocalTime end = b.getScheduledEndAt() != null
                     ? b.getScheduledEndAt().atZone(IST_ZONE).toLocalTime()
@@ -1425,17 +1435,22 @@ public class WorkerAvailabilityService {
 
             return WorkerScheduleSlotDto.builder()
                     .bookingId(b.getBookingId())
+                    .serviceId(b.getService() != null ? b.getService().getServiceId() : null)
                     .serviceName(b.getServiceNameSnapshot() != null ? b.getServiceNameSnapshot() : (b.getService() != null ? b.getService().getName() : "Service"))
                     .customerName(b.contactName() != null ? b.contactName() : "Customer")
                     .customerPhone(b.contactPhone() != null ? b.contactPhone() : "")
                     .address(b.getRecipientAddress() != null ? b.getRecipientAddress() : "Customer Doorstep")
+                    .servicePincode(b.getServicePincode())
                     .timeWindow(timeWindow)
-                    .status(b.getStatus().name())
+                    .status(b.getStatus() != null ? b.getStatus().name() : "CONFIRMED")
                     .scheduledAt(b.getScheduledAt())
                     .scheduledEndAt(b.getExpectedCompletionAt() != null ? b.getExpectedCompletionAt() : b.getScheduledEndAt())
                     .durationMinutes(b.getDurationMinutes())
+                    .confirmedDurationMinutes(b.getConfirmedDurationMinutes() != null ? b.getConfirmedDurationMinutes() : b.getDurationMinutes())
+                    .extendedDurationMinutes(b.getExtendedDurationMinutes() != null ? b.getExtendedDurationMinutes() : 0)
                     .workerBufferMinutes(b.getWorkerBufferMinutesSnapshot())
                     .workerPayout(b.getWorkerPayoutSnapshot())
+                    .paymentMethod(b.getPaymentMethod() != null ? b.getPaymentMethod().name() : null)
                     .bookingType(b.getBookingType() != null ? b.getBookingType().name() : "SCHEDULED")
                     .build();
         }).toList();

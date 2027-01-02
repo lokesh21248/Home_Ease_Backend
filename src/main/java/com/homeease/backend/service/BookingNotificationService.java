@@ -21,6 +21,12 @@ public class BookingNotificationService {
     private static final Logger logger = LoggerFactory.getLogger(BookingNotificationService.class);
     private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
     private static final DateTimeFormatter DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("dd MMM yyyy, hh:mm a");
+    private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("hh:mm a");
+    private static final long CONFIRM_DEDUP_WINDOW_MS = 60_000L;
+
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> recentConfirmNotifications =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     private final FcmNotificationService fcmNotificationService;
     private final SimpMessagingTemplate messagingTemplate;
@@ -86,8 +92,14 @@ public class BookingNotificationService {
         payload.put("userLat", booking.getUserLat());
         payload.put("userLng", booking.getUserLng());
         payload.put("status", booking.getStatus() != null ? booking.getStatus().name() : "REQUESTED");
+        if (booking.getWorker() != null && booking.getWorker().getWorkerId() != null) {
+            payload.put("workerId", booking.getWorker().getWorkerId().toString());
+        }
         if (booking.getScheduledAt() != null) {
+            var zdt = booking.getScheduledAt().atZone(IST_ZONE);
             payload.put("scheduledAt", booking.getScheduledAt().toString());
+            payload.put("scheduledDate", DATE_FORMATTER.format(zdt));
+            payload.put("scheduledTime", TIME_FORMATTER.format(zdt));
         }
         if (booking.getScheduledEndAt() != null) {
             payload.put("scheduledEndAt", booking.getScheduledEndAt().toString());
@@ -151,44 +163,92 @@ public class BookingNotificationService {
         }
     }
 
+    private Map<String, String> buildFcmBookingData(Booking booking, String eventType) {
+        Map<String, String> data = new HashMap<>();
+        if (eventType != null) data.put("type", eventType);
+        if (booking.getBookingId() != null) data.put("bookingId", booking.getBookingId().toString());
+        if (booking.getBookingType() != null) data.put("bookingType", booking.getBookingType().name());
+        if (booking.getService() != null && booking.getService().getName() != null) {
+            data.put("serviceName", booking.getService().getName());
+        }
+        if (booking.getStatus() != null) data.put("status", booking.getStatus().name());
+        if (booking.getScheduledAt() != null) {
+            var zdt = booking.getScheduledAt().atZone(IST_ZONE);
+            data.put("scheduledAt", booking.getScheduledAt().toString());
+            data.put("scheduledDate", DATE_FORMATTER.format(zdt));
+            data.put("scheduledTime", TIME_FORMATTER.format(zdt));
+        }
+        return data;
+    }
+
+    private boolean isDuplicateConfirmation(java.util.UUID bookingId, java.util.UUID workerId) {
+        if (bookingId == null) return false;
+        long now = System.currentTimeMillis();
+        recentConfirmNotifications.entrySet().removeIf(e -> now - e.getValue() > CONFIRM_DEDUP_WINDOW_MS);
+        String key = bookingId + ":" + (workerId != null ? workerId : "NONE");
+        Long prev = recentConfirmNotifications.putIfAbsent(key, now);
+        return prev != null && (now - prev) <= CONFIRM_DEDUP_WINDOW_MS;
+    }
+
     public void notifyBookingConfirmed(Booking booking) {
-        if (booking.getUser() == null) return;
+        if (booking == null || booking.getUser() == null) return;
+        final java.util.UUID bookingId = booking.getBookingId();
+        final Worker assignedWorker = booking.getWorker();
+        final java.util.UUID workerId = assignedWorker != null ? assignedWorker.getWorkerId() : null;
+        final java.util.UUID workerUserId = (assignedWorker != null && assignedWorker.getUser() != null)
+                ? assignedWorker.getUser().getUserId() : null;
+        final var customerUser = booking.getUser();
+        final java.util.UUID customerUserId = customerUser.getUserId();
+
         String timeStr = booking.getScheduledAt() != null
                 ? DATE_TIME_FORMATTER.format(booking.getScheduledAt().atZone(IST_ZONE))
                 : "soon";
+        String serviceName = booking.getServiceNameSnapshot() != null
+                ? booking.getServiceNameSnapshot()
+                : (booking.getService() != null ? booking.getService().getName() : "Home Service");
 
-        String title = "Booking Confirmed!";
-        String body = "Your scheduled service is confirmed for " + timeStr + ". Your 4-digit start PIN appears in the app when your partner arrives.";
+        String customerTitle = "Booking Confirmed!";
+        String customerBody = "Your scheduled service is confirmed for " + timeStr + ". Your 4-digit start PIN appears in the app when your partner arrives.";
+        String workerTitle = "Scheduled Booking Confirmed";
+        String workerBody = "New scheduled job: " + serviceName + " on " + timeStr + ".";
 
-        fcmNotificationService.sendPushNotification(booking.getUser().getUserId(), title, body);
+        Map<String, String> fcmData = buildFcmBookingData(booking, "SCHEDULED_BOOKING_CONFIRMED");
+        Map<String, Object> wsPayload = buildWorkerBookingPayload(booking, "SCHEDULED_BOOKING_CONFIRMED");
 
-        if (booking.getWorker() != null && booking.getWorker().getUser() != null) {
-            java.util.UUID workerId = booking.getWorker().getWorkerId();
-            java.util.UUID workerUserId = booking.getWorker().getUser().getUserId();
-            Map<String, Object> wsPayload = buildWorkerBookingPayload(booking, "SCHEDULED_BOOKING_CONFIRMED");
+        // Send BOTH FCM push and STOMP WebSocket strictly after DB transaction commits so workers never receive
+        // phantom notifications for rolled-back bookings.
+        AfterCommit.run(transactionManager, "scheduled booking notifications " + bookingId, () -> {
+            if (isDuplicateConfirmation(bookingId, workerId)) {
+                logger.debug("Skipping duplicate SCHEDULED_BOOKING_CONFIRMED notification for booking={} worker={}",
+                        bookingId, workerId);
+                return;
+            }
+            try {
+                fcmNotificationService.sendPushNotification(customerUserId, customerUser, null, customerTitle, customerBody, fcmData);
+            } catch (Exception e) {
+                logger.warn("Customer FCM notification failed for scheduled booking {}: {}", bookingId, e.getMessage());
+            }
 
-            fcmNotificationService.sendPushNotification(
-                    workerUserId,
-                    "Scheduled Booking Confirmed",
-                    "You have a confirmed job scheduled for " + timeStr + "."
-            );
+            if (assignedWorker != null && workerUserId != null) {
+                try {
+                    fcmNotificationService.sendPushNotification(workerUserId, assignedWorker.getUser(), assignedWorker, workerTitle, workerBody, fcmData);
+                } catch (Exception e) {
+                    logger.warn("Worker FCM notification failed for scheduled booking {}: {}", bookingId, e.getMessage());
+                }
 
-            AfterCommit.run(transactionManager, "scheduled booking WS alert " + booking.getBookingId(), () -> {
                 try {
                     if (workerId != null) {
                         messagingTemplate.convertAndSend("/topic/worker/" + workerId + "/requests", wsPayload);
                         messagingTemplate.convertAndSend("/topic/worker/" + workerId + "/stream", wsPayload);
                         messagingTemplate.convertAndSend("/topic/workers/" + workerId + "/bookings", wsPayload);
                     }
-                    if (workerUserId != null) {
-                        messagingTemplate.convertAndSend("/topic/worker/" + workerUserId + "/requests", wsPayload);
-                        messagingTemplate.convertAndSend("/topic/worker/" + workerUserId + "/stream", wsPayload);
-                    }
+                    messagingTemplate.convertAndSend("/topic/worker/" + workerUserId + "/requests", wsPayload);
+                    messagingTemplate.convertAndSend("/topic/worker/" + workerUserId + "/stream", wsPayload);
                 } catch (Exception e) {
-                    logger.debug("Scheduled WebSocket broadcast skipped: {}", e.getMessage());
+                    logger.warn("Scheduled WebSocket broadcast failed for booking {}: {}", bookingId, e.getMessage());
                 }
-            });
-        }
+            }
+        });
     }
 
     public void notifyWorkerRejected(Worker worker, Booking booking) {
@@ -278,40 +338,77 @@ public class BookingNotificationService {
     }
 
     public void notifyWorkerReassigned(Booking booking, Worker oldWorker, String reason) {
-        String workerName = booking.getWorker() != null && booking.getWorker().getUser() != null
-                ? booking.getWorker().getUser().getFullName() : "a new service professional";
+        if (booking == null) return;
+        final java.util.UUID bookingId = booking.getBookingId();
+        final Worker newWorker = booking.getWorker();
+        String workerName = newWorker != null && newWorker.getUser() != null
+                ? newWorker.getUser().getFullName() : "a new service professional";
 
         String title = "Service Partner Updated";
         String body = "Your booking has been reassigned to " + workerName + ". Reason: " + (reason != null ? reason : "Partner reassignment");
+        Map<String, String> fcmData = buildFcmBookingData(booking, "WORKER_REASSIGNED");
+        Map<String, Object> newWorkerWsPayload = buildWorkerBookingPayload(booking, "SCHEDULED_BOOKING_CONFIRMED");
+        newWorkerWsPayload.put("reassigned", true);
 
-        if (booking.getUser() != null) {
-            fcmNotificationService.sendPushNotification(booking.getUser().getUserId(), title, body);
-        }
-        if (oldWorker != null && oldWorker.getUser() != null) {
-            fcmNotificationService.sendPushNotification(
-                    oldWorker.getUser().getUserId(),
-                    "Job Reassigned",
-                    "Booking #" + booking.getBookingId().toString().substring(0, 8) + " has been reassigned to another partner."
-            );
-        }
-        if (booking.getWorker() != null && booking.getWorker().getUser() != null) {
-            fcmNotificationService.sendPushNotification(
-                    booking.getWorker().getUser().getUserId(),
-                    "New Job Assigned",
-                    "You have been assigned to booking #" + booking.getBookingId().toString().substring(0, 8) + "."
-            );
-        }
+        Map<String, Object> bookingPayload = new HashMap<>();
+        bookingPayload.put("type", "WORKER_REASSIGNED");
+        bookingPayload.put("bookingId", bookingId.toString());
+        bookingPayload.put("workerId", newWorker != null ? newWorker.getWorkerId().toString() : null);
+        bookingPayload.put("workerName", workerName);
 
-        try {
-            Map<String, Object> payload = new HashMap<>();
-            payload.put("type", "WORKER_REASSIGNED");
-            payload.put("bookingId", booking.getBookingId().toString());
-            payload.put("workerId", booking.getWorker() != null ? booking.getWorker().getWorkerId().toString() : null);
-            payload.put("workerName", workerName);
-            messagingTemplate.convertAndSend("/topic/booking/" + booking.getBookingId(), payload);
-        } catch (Exception e) {
-            logger.debug("WebSocket broadcast skipped: {}", e.getMessage());
-        }
+        AfterCommit.run(transactionManager, "worker reassigned notifications " + bookingId, () -> {
+            if (booking.getUser() != null) {
+                try {
+                    fcmNotificationService.sendPushNotification(booking.getUser().getUserId(), booking.getUser(), null, title, body, fcmData);
+                } catch (Exception e) {
+                    logger.warn("Customer reassign FCM failed for {}: {}", bookingId, e.getMessage());
+                }
+            }
+            if (oldWorker != null && oldWorker.getUser() != null) {
+                try {
+                    fcmNotificationService.sendPushNotification(
+                            oldWorker.getUser().getUserId(),
+                            oldWorker.getUser(),
+                            oldWorker,
+                            "Job Reassigned",
+                            "Booking #" + bookingId.toString().substring(0, 8) + " has been reassigned to another partner.",
+                            fcmData
+                    );
+                } catch (Exception e) {
+                    logger.warn("Old worker reassign FCM failed for {}: {}", bookingId, e.getMessage());
+                }
+            }
+            if (newWorker != null && newWorker.getUser() != null) {
+                try {
+                    fcmNotificationService.sendPushNotification(
+                            newWorker.getUser().getUserId(),
+                            newWorker.getUser(),
+                            newWorker,
+                            "New Job Assigned",
+                            "You have been assigned to booking #" + bookingId.toString().substring(0, 8) + ".",
+                            buildFcmBookingData(booking, "SCHEDULED_BOOKING_CONFIRMED")
+                    );
+                } catch (Exception e) {
+                    logger.warn("New worker reassign FCM failed for {}: {}", bookingId, e.getMessage());
+                }
+                try {
+                    if (newWorker.getWorkerId() != null) {
+                        messagingTemplate.convertAndSend("/topic/worker/" + newWorker.getWorkerId() + "/requests", newWorkerWsPayload);
+                        messagingTemplate.convertAndSend("/topic/worker/" + newWorker.getWorkerId() + "/stream", newWorkerWsPayload);
+                        messagingTemplate.convertAndSend("/topic/workers/" + newWorker.getWorkerId() + "/bookings", newWorkerWsPayload);
+                    }
+                    messagingTemplate.convertAndSend("/topic/worker/" + newWorker.getUser().getUserId() + "/requests", newWorkerWsPayload);
+                    messagingTemplate.convertAndSend("/topic/worker/" + newWorker.getUser().getUserId() + "/stream", newWorkerWsPayload);
+                } catch (Exception e) {
+                    logger.warn("New worker reassign WS broadcast failed for {}: {}", bookingId, e.getMessage());
+                }
+            }
+            try {
+                messagingTemplate.convertAndSend("/topic/booking/" + bookingId, bookingPayload);
+            } catch (Exception e) {
+                logger.debug("WebSocket broadcast skipped: {}", e.getMessage());
+            }
+        });
     }
 }
 
