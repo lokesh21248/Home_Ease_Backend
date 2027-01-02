@@ -35,7 +35,8 @@ public class LocationHistoryRecorder {
     private static final Logger log = LoggerFactory.getLogger(LocationHistoryRecorder.class);
     static final String INSERT_SQL = "INSERT INTO booking_location_history "
             + "(booking_id, worker_id, lat, lng, accuracy_m, speed_mps, heading_deg, recorded_at, received_at) "
-            + "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM bookings b WHERE b.booking_id = ?)";
+            + "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM bookings b WHERE b.booking_id = ? "
+            + "AND (b.booking_type IS NULL OR b.booking_type <> 'SCHEDULED'))";
     private static final int MAX_TRACKED = 5_000;
 
     record Pending(UUID bookingId, UUID workerId, GpsFix fix, long receivedAtMs) {

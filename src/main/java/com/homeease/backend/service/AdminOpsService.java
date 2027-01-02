@@ -143,7 +143,7 @@ public class AdminOpsService {
         booking.setStatus(BookingStage.ACCEPTED);
         booking.setWorkerAssignedAt(Instant.now());
         bookingRepository.save(booking);
-        if (bookingAssignmentService != null) {
+        if (bookingAssignmentService != null && booking.getBookingType() != com.homeease.backend.model.enums.BookingType.SCHEDULED) {
             bookingAssignmentService.clearTrackingStateForReassignment(bookingId);
         }
 

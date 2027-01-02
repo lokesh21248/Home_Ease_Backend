@@ -104,7 +104,9 @@ public class TrackingSocketHandler {
             return;
         }
         var latest = trackingService.getLatestLocation(bookingId);
-        if (latest != null && Boolean.TRUE.equals(latest.getFound())) {
+        if (latest != null && Boolean.TRUE.equals(latest.getFound())
+                && Boolean.TRUE.equals(latest.getTrackingActive())
+                && !"SCHEDULED_NO_TRACKING".equalsIgnoreCase(latest.getStatus())) {
             messagingTemplate.convertAndSend("/topic/tracking/" + bookingId, latest);
             messagingTemplate.convertAndSend("/topic/track/" + bookingId, latest);
         }

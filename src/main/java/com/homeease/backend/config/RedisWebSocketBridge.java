@@ -144,7 +144,8 @@ public class RedisWebSocketBridge {
                 JsonNode assignment = objectMapper.readTree(state.get(0));
                 JsonNode latest = objectMapper.readTree(state.get(1));
                 String generation = assignment.path("updatedAt").asText(assignment.path("acceptedAt").asText(""));
-                if (!"ON_THE_WAY".equals(assignment.path("status").asText()) ||
+                if ("SCHEDULED".equalsIgnoreCase(assignment.path("bookingType").asText("")) ||
+                        !"ON_THE_WAY".equals(assignment.path("status").asText()) ||
                         !assignment.path("trackingActive").asBoolean(false) ||
                         !assignment.path("workerId").asText().equals(payloadNode.path("assignmentWorkerId").asText()) ||
                         !generation.equals(payloadNode.path("assignmentVersion").asText()) ||

@@ -198,7 +198,7 @@ public class ServiceSessionService {
 
         broadcastSessionEvent("SERVICE_COMPLETED", booking, session, completedAt);
 
-        if (trackingService != null) {
+        if (trackingService != null && booking.getBookingType() != com.homeease.backend.model.enums.BookingType.SCHEDULED) {
             try {
                 trackingService.stopTracking(booking.getBookingId(), "COMPLETED");
             } catch (Exception e) {
@@ -324,8 +324,10 @@ public class ServiceSessionService {
             payload.put("finalPrice", session.getFinalPrice());
 
             messagingTemplate.convertAndSend("/topic/booking/" + booking.getBookingId(), payload);
-            messagingTemplate.convertAndSend("/topic/track/" + booking.getBookingId(), payload);
-            messagingTemplate.convertAndSend("/topic/tracking/" + booking.getBookingId(), payload);
+            if (booking.getBookingType() != com.homeease.backend.model.enums.BookingType.SCHEDULED) {
+                messagingTemplate.convertAndSend("/topic/track/" + booking.getBookingId(), payload);
+                messagingTemplate.convertAndSend("/topic/tracking/" + booking.getBookingId(), payload);
+            }
             if (booking.getUser() != null) {
                 messagingTemplate.convertAndSend("/topic/customer/" + booking.getUser().getUserId() + "/booking", payload);
             }

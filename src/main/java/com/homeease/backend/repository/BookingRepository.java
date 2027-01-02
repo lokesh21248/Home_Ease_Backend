@@ -34,9 +34,10 @@ public interface BookingRepository extends JpaRepository<Booking, UUID>, JpaSpec
     long countByServicePincodeAndStatusIn(@Param("pincode") String pincode,
                                           @Param("statuses") Collection<BookingStage> statuses);
 
-    /** Bounded recovery scan: only committed bookings whose travel phase has ended recently. */
+    /** Bounded recovery scan: only committed INSTANT bookings whose travel phase has ended recently. */
     @Query("SELECT b FROM Booking b JOIN FETCH b.user LEFT JOIN FETCH b.worker w LEFT JOIN FETCH w.user " +
-           "WHERE b.status IN :statuses AND (b.arrivedAt >= :since OR b.completedAt >= :since OR b.cancelledAt >= :since) " +
+           "WHERE (b.bookingType IS NULL OR b.bookingType <> com.homeease.backend.model.enums.BookingType.SCHEDULED) " +
+           "AND b.status IN :statuses AND (b.arrivedAt >= :since OR b.completedAt >= :since OR b.cancelledAt >= :since) " +
            "ORDER BY COALESCE(b.cancelledAt, b.completedAt, b.arrivedAt) DESC, b.bookingId")
     List<Booking> findRecentTrackingClosures(@Param("statuses") Collection<BookingStage> statuses,
             @Param("since") Instant since, org.springframework.data.domain.Pageable pageable);
